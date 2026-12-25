@@ -555,21 +555,54 @@ struct ProviderModelFetch {
     ApiConfig api;
     std::vector<ModelInfo> models;
     std::string error;
+    std::string notice;
 };
 
+// 本地/回环地址上的服务（Ollama、LM Studio、vLLM 等）通常无需 API Key。
+bool is_loopback_base_url(const std::string& base_url) {
+    std::string lower = lower_ascii(trim(base_url));
+    const std::size_t scheme = lower.find("://");
+    std::string authority = scheme == std::string::npos ? lower : lower.substr(scheme + 3);
+    authority = authority.substr(0, authority.find_first_of("/?#"));
+    if (const std::size_t at = authority.rfind('@'); at != std::string::npos) authority = authority.substr(at + 1);
+    if (!authority.empty() && authority.front() == '[') {
+        const std::size_t end = authority.find(']');
+        const std::string host = end == std::string::npos ? authority.substr(1) : authority.substr(1, end - 1);
+        return host == "::1";
+    }
+    const std::size_t colon = authority.find(':');
+    const std::string host = colon == std::string::npos ? authority : authority.substr(0, colon);
+    return host == "localhost" || host == "0.0.0.0" || host.starts_with("127.") || host.ends_with(".localhost");
+}
+
 // 并发拉取所有已配置供应商的模型列表（每个供应商用各自 Base URL / API Key）。
+// 当前供应商排在最前；未配置 API Key 的远程供应商直接跳过，避免不可达地址把整个列表拖住。
 std::vector<ProviderModelFetch> fetch_provider_models(const AppConfig& config) {
-    std::vector<ProviderModelFetch> results;
-    results.reserve(config.providers.size());
+    std::vector<const ProviderConfig*> ordered;
+    const ProviderConfig* active = config.find_provider(config.api.provider);
+    if (active) ordered.push_back(active);
     for (const ProviderConfig& provider : config.providers) {
+        if (&provider != active) ordered.push_back(&provider);
+    }
+    std::vector<ProviderModelFetch> results;
+    results.reserve(ordered.size());
+    for (const ProviderConfig* provider : ordered) {
         ProviderModelFetch item;
-        item.provider = provider.name;
-        item.api = config.api_config_for(provider);
+        item.provider = provider->name;
+        item.api = config.api_config_for(*provider);
+        // /models 是列表/诊断请求：限制单次等待时间且不自动重试，避免某个慢供应商让界面长时间空白。
+        item.api.timeout = std::min(item.api.timeout, 12);
+        item.api.max_retries = 0;
+        const bool has_key = !item.api.resolved_api_key().empty();
+        if (!has_key && !is_loopback_base_url(item.api.base_url)) {
+            item.notice = "[" + provider->name + "] 未配置 API Key，已跳过联网获取模型列表（仍显示预置模型）";
+        }
         results.push_back(std::move(item));
     }
     std::vector<std::future<void>> tasks;
     tasks.reserve(results.size());
     for (std::size_t index = 0; index < results.size(); ++index) {
+        if (!results[index].notice.empty()) continue;
         tasks.push_back(std::async(std::launch::async, [&results, index]() {
             try {
                 OpenAIClient client(results[index].api);
@@ -583,11 +616,12 @@ std::vector<ProviderModelFetch> fetch_provider_models(const AppConfig& config) {
     return results;
 }
 
-// 汇总全部供应商模型：联网获取的模型 + 配置中预置的 models（去重），按供应商配置顺序分组、组内按名称排序。
-std::vector<ModelEntry> collect_model_entries(const AppConfig& config, std::vector<std::string>& errors) {
+// 汇总全部供应商模型：联网获取的模型 + 配置中预置的 models（去重），按供应商顺序（当前供应商优先）分组、组内按名称排序。
+std::vector<ModelEntry> collect_model_entries(const AppConfig& config, std::vector<std::string>& errors, std::vector<std::string>* notices = nullptr) {
     std::vector<ModelEntry> entries;
     for (ProviderModelFetch& fetch : fetch_provider_models(config)) {
         if (!fetch.error.empty()) errors.push_back("[" + fetch.provider + "] " + fetch.error);
+        if (!fetch.notice.empty() && notices) notices->push_back(fetch.notice);
         const std::size_t begin = entries.size();
         std::vector<std::string> seen;
         auto add = [&](const std::string& id, const std::string& owned_by) {
@@ -609,6 +643,20 @@ std::vector<ModelEntry> collect_model_entries(const AppConfig& config, std::vect
         });
     }
     return entries;
+}
+
+std::size_t count_model_providers(const std::vector<ModelEntry>& entries) {
+    std::vector<std::string> seen;
+    for (const ModelEntry& entry : entries) {
+        const bool exists = std::any_of(seen.begin(), seen.end(), [&](const std::string& name) { return iequals(name, entry.provider); });
+        if (!exists) seen.push_back(entry.provider);
+    }
+    return seen.size();
+}
+
+void print_model_fetch_report(const std::vector<std::string>& errors, const std::vector<std::string>& notices) {
+    for (const std::string& notice : notices) out_line(yellow("提示：") + notice);
+    for (const std::string& error : errors) out_line(yellow("未能获取模型列表：") + error);
 }
 
 std::vector<ModelEntry> filter_model_entries(const std::vector<ModelEntry>& entries, const std::string& query, int limit) {
@@ -668,9 +716,10 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
     };
     out(dim("正在获取模型列表…"));
     std::vector<std::string> fetch_errors;
-    std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
+    std::vector<std::string> fetch_notices;
+    std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors, &fetch_notices);
     clear_line();
-    for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+    print_model_fetch_report(fetch_errors, fetch_notices);
     if (all.empty()) {
         out_line(yellow("没有可用模型（未配置预置模型，且供应商 /models 请求失败或返回为空）。"));
         return false;
@@ -691,7 +740,7 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         const std::size_t begin = page * static_cast<std::size_t>(page_size);
         const std::size_t end = std::min(matched.size(), begin + static_cast<std::size_t>(page_size));
         out("\n");
-        std::string header = bold("模型列表") + dim(" · 共 " + std::to_string(matched.size()) + " 个 · 来自 " + std::to_string(config.providers.size()) + " 个供应商");
+        std::string header = bold("模型列表") + dim(" · 共 " + std::to_string(matched.size()) + " 个 · 来自 " + std::to_string(count_model_providers(matched)) + " 个供应商");
         if (!filter.empty()) header += dim(" · 筛选 “" + filter + "”");
         header += dim(" · 第 " + std::to_string(page + 1) + "/" + std::to_string(total_pages) + " 页");
         out_line(header);
@@ -729,9 +778,10 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         } else if (choice == "r" || choice == "refresh") {
             out(dim("正在刷新模型列表…"));
             fetch_errors.clear();
-            all = collect_model_entries(config, fetch_errors);
+            fetch_notices.clear();
+            all = collect_model_entries(config, fetch_errors, &fetch_notices);
             clear_line();
-            for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+            print_model_fetch_report(fetch_errors, fetch_notices);
             positioned = false;
         } else if (choice.starts_with("/")) {
             filter = trim(choice.substr(1));
@@ -764,8 +814,9 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
 
 void print_models_plain(AppConfig& config, const std::string& query, int limit, bool select) {
     std::vector<std::string> fetch_errors;
-    const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
-    for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+    std::vector<std::string> fetch_notices;
+    const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors, &fetch_notices);
+    print_model_fetch_report(fetch_errors, fetch_notices);
     const std::vector<ModelEntry> models = filter_model_entries(all, query, limit > 0 ? limit : 50);
     if (models.empty()) {
         out_line("未找到匹配模型：" + (query.empty() ? "(全部)" : query));
@@ -1219,8 +1270,9 @@ void print_model_panel(AppConfig& config) {
         const std::string query = trim(answer.substr(1));
         try {
             std::vector<std::string> fetch_errors;
-            const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
-            for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+            std::vector<std::string> fetch_notices;
+            const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors, &fetch_notices);
+            print_model_fetch_report(fetch_errors, fetch_notices);
             const std::vector<ModelEntry> models = filter_model_entries(all, query, 30);
             if (models.empty()) { out_line(yellow("未找到匹配的模型。")); return; }
             out_line(bold("搜索结果") + dim("（" + std::to_string(models.size()) + " 个）") + "：");
