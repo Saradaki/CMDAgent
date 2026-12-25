@@ -4,6 +4,7 @@
     "api_key_env": "CMDAGENT_API_KEY",
     "base_url": "https://api.openai.com/v1",
     "model": "gpt-4o-mini",
+    "recent_models": ["gpt-4o-mini"],
     "timeout": 120,
     "max_tokens": 4096,
     "temperature": 0.2,
@@ -12,7 +13,8 @@
   },
   "agent": {
     "max_iterations": 16,
-    "max_tool_output_chars": 16000
+    "max_tool_output_chars": 16000,
+    "max_history_chars": 200000
   },
   "workspaces": [
     {
@@ -21,6 +23,19 @@
       "write": true
     }
   ],
+  "permissions": {
+    "mode": "ask",
+    "smart_model": "",
+    "always_allow": []
+  },
+  "context": {
+    "files": ["CMDAGENT.md", "AGENTS.md"],
+    "max_file_chars": 8000
+  },
+  "session": {
+    "persist": true,
+    "dir": "sessions"
+  },
   "commands": {
     "default_shell": "cmd",
     "allowed_shells": ["cmd", "powershell"],

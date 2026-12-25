@@ -2,8 +2,34 @@
 
 #include <cctype>
 #include <cwctype>
+#include <ctime>
 
 namespace cmdagent {
+
+namespace {
+std::atomic<bool> g_cancel_requested{false};
+
+bool handle_is_console(DWORD which) {
+    HANDLE handle = GetStdHandle(which);
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = 0;
+    return GetConsoleMode(handle, &mode) != 0;
+}
+} // namespace
+
+bool cancel_requested() { return g_cancel_requested.load(); }
+void set_cancel_requested(bool value) { g_cancel_requested.store(value); }
+bool stdin_is_console() { return handle_is_console(STD_INPUT_HANDLE); }
+bool stdout_is_console() { return handle_is_console(STD_OUTPUT_HANDLE); }
+
+std::string local_time_string(const char* format) {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char buffer[64] = {};
+    std::strftime(buffer, sizeof(buffer), format ? format : "%Y-%m-%d %H:%M:%S", &local);
+    return buffer;
+}
 
 std::string utf8_from_wide(std::wstring_view value) {
     if (value.empty()) return {};

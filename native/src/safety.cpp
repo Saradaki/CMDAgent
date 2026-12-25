@@ -108,7 +108,8 @@ void add_risk(std::vector<Risk>& risks, const char* category, const char* title,
 
 } // namespace
 
-CommandValidator::CommandValidator(const CommandPolicy& policy, const WorkspaceManager& workspace) : policy_(policy), workspace_(workspace) {
+CommandValidator::CommandValidator(const CommandPolicy& policy, const WorkspaceManager& workspace, const PermissionManager& permissions)
+    : policy_(policy), workspace_(workspace), permissions_(permissions) {
     for (const std::string& item : policy.allowed_executables) allowed_.insert(lower_ascii(trim(item)));
     for (const std::string& item : policy.blocked_executables) blocked_.insert(lower_ascii(trim(item)));
 }
@@ -119,47 +120,96 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
         throw PermissionDenied("Shell [" + shell + "] 未在 allowed_shells 中启用。");
     }
     if (trim(command).empty()) throw PermissionDenied("命令不能为空。");
-    if (!policy_.allow_script_blocks && contains_unquoted_brace(command)) {
-        throw PermissionDenied("默认禁止未检查的脚本块 { ... }；请改用脚本文件或调整 allow_script_blocks。");
-    }
+    ValidationResult result;
+    if (permissions_.is_full()) return result;
+
+    const bool script_block = !policy_.allow_script_blocks && contains_unquoted_brace(command);
     const std::vector<std::string> segments = split_command_chains(command, shell);
     if (segments.empty() || std::any_of(segments.begin(), segments.end(), [](const std::string& item) { return trim(item).empty(); })) {
         throw PermissionDenied("命令包含空的连接段，已拒绝执行。");
     }
-    std::vector<Risk> risks;
+    auto add_issue = [&](ValidationIssue issue) {
+        for (const ValidationIssue& existing : result.issues) {
+            if (existing.kind == issue.kind && existing.path == issue.path && existing.access == issue.access) return;
+        }
+        result.issues.push_back(std::move(issue));
+    };
+    bool first_segment = true;
     for (const std::string& segment : segments) {
         const std::vector<std::string> tokens = tokenize(segment);
         if (tokens.empty()) throw PermissionDenied("命令包含无法解析的片段。");
         const std::string executable = canonical_executable(tokens.front());
-        if (blocked_.contains(executable)) throw PermissionDenied("命令 [" + tokens.front() + "] 在 blocked_executables 中被明确禁止。");
-        if (shell_executables().contains(executable) && !policy_.allow_nested_shell) {
-            throw PermissionDenied("默认禁止嵌套 Shell，以防绕过命令检查。");
+        if (first_segment) {
+            result.primary_executable = executable;
+            first_segment = false;
         }
-        if (!allowed_.contains(executable)) throw PermissionDenied("命令 [" + tokens.front() + "] 不在 allowed_executables 允许列表中。");
-        if (!policy_.allow_inline_code) {
-            static const std::map<std::string, std::set<std::string>> inline_options = {
-                {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
-                {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
-            };
-            const auto found = inline_options.find(executable);
-            if (found != inline_options.end() && std::any_of(tokens.begin() + 1, tokens.end(), [&](const std::string& token) { return found->second.contains(lower_ascii(token)); })) {
-                throw PermissionDenied("默认禁止 [" + tokens.front() + "] 内联代码参数，以防绕过路径检查。");
+        const bool ruled = permissions_.command_rule_matches(executable);
+        if (ruled) {
+            // 用户已选择「始终允许」该程序：跳过程序级检查与风险确认，但仍执行路径边界检查。
+        } else {
+            result.has_unruled_segments = true;
+            if (script_block) {
+                ValidationIssue issue;
+                issue.kind = "script_block";
+                issue.message = "检测到未检查的脚本块 { ... }";
+                add_issue(std::move(issue));
             }
+            bool program_flagged = false;
+            if (blocked_.contains(executable)) {
+                ValidationIssue issue;
+                issue.kind = "blocked_executable";
+                issue.message = "命令 [" + tokens.front() + "] 在 blocked_executables 禁止列表中";
+                add_issue(std::move(issue));
+                program_flagged = true;
+            }
+            if (shell_executables().contains(executable) && !policy_.allow_nested_shell) {
+                ValidationIssue issue;
+                issue.kind = "nested_shell";
+                issue.message = "检测到嵌套 Shell 调用 [" + tokens.front() + "]";
+                add_issue(std::move(issue));
+                program_flagged = true;
+            }
+            if (!program_flagged && !allowed_.contains(executable)) {
+                ValidationIssue issue;
+                issue.kind = "not_allowed";
+                issue.message = "命令 [" + tokens.front() + "] 不在 allowed_executables 允许列表中";
+                add_issue(std::move(issue));
+            }
+            if (!policy_.allow_inline_code) {
+                static const std::map<std::string, std::set<std::string>> inline_options = {
+                    {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
+                    {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
+                };
+                const auto found = inline_options.find(executable);
+                if (found != inline_options.end() && std::any_of(tokens.begin() + 1, tokens.end(), [&](const std::string& token) { return found->second.contains(lower_ascii(token)); })) {
+                    ValidationIssue issue;
+                    issue.kind = "inline_code";
+                    issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
+                    add_issue(std::move(issue));
+                }
+            }
+            const auto command_risks = classify_risks(executable, segment, tokens);
+            result.risks.insert(result.risks.end(), command_risks.begin(), command_risks.end());
         }
-        auto command_risks = classify_risks(executable, segment, tokens);
-        risks.insert(risks.end(), command_risks.begin(), command_risks.end());
-        if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd);
+        if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues);
     }
     std::vector<Risk> unique;
     std::set<std::pair<std::string, std::string>> seen;
-    for (Risk risk : risks) {
+    for (Risk risk : result.risks) {
         const auto key = std::make_pair(risk.category, risk.title);
         if (seen.insert(key).second) unique.push_back(std::move(risk));
     }
-    return {unique};
+    result.risks = std::move(unique);
+    return result;
 }
 
-void CommandValidator::validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd) const {
+void CommandValidator::validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues) const {
+    auto add_issue = [&](ValidationIssue issue) {
+        for (const ValidationIssue& existing : issues) {
+            if (existing.kind == issue.kind && existing.path == issue.path && existing.access == issue.access) return;
+        }
+        issues.push_back(std::move(issue));
+    };
     std::string redirection_access;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const std::string& token = tokens[index];
@@ -178,9 +228,32 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
         if (token.find("://") != std::string::npos) continue;
         const std::string expanded = expand_path_variables(token);
         if (!looks_like_path(expanded, executable, redirection_target)) continue;
-        if (has_unresolved_dynamic_path(expanded)) throw PermissionDenied("无法静态确认动态路径 [" + token + "]，已拒绝执行。");
+        if (has_unresolved_dynamic_path(expanded)) {
+            ValidationIssue issue;
+            issue.kind = "dynamic_path";
+            issue.message = "无法静态确认动态路径 [" + token + "]";
+            add_issue(std::move(issue));
+            continue;
+        }
         const std::string required = !access.empty() ? access : (write_commands().contains(executable) ? "write" : "read");
-        workspace_.authorize(expanded, required, cwd);
+        const fs::path candidate = workspace_.resolve(expanded, cwd);
+        const PathCheck check = workspace_.check_path(candidate, required, cwd);
+        if (check.allowed || permissions_.path_allowed(candidate, required)) continue;
+        fs::path rule_dir;
+        if (check.root_denied && !check.matched_root.empty()) rule_dir = check.matched_root;
+        else if (fs::is_directory(candidate)) rule_dir = candidate;
+        else rule_dir = candidate.parent_path().empty() ? candidate : candidate.parent_path();
+        ValidationIssue issue;
+        issue.kind = "path";
+        issue.path = path_text(candidate);
+        issue.access = required;
+        issue.rule_dir = path_text(rule_dir);
+        issue.root_denied = check.root_denied;
+        issue.matched_root = check.root_denied ? path_text(check.matched_root) : "";
+        issue.message = check.root_denied
+            ? "工作区 [" + path_text(check.matched_root) + "] 不允许" + access_label(required) + "：" + path_text(candidate)
+            : "路径超出已授权工作区：" + path_text(candidate);
+        add_issue(std::move(issue));
     }
 }
 

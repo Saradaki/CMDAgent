@@ -2,6 +2,7 @@
 
 namespace cmdagent {
 namespace {
+
 int positive_int(const json& object, const char* key, int fallback, const std::string& name) {
     const int value = object.value(key, fallback);
     if (value <= 0) throw ConfigError(name + " 必须大于 0。");
@@ -18,6 +19,17 @@ std::map<std::string, std::string> string_map(const json& value, const std::stri
     for (auto it = value.begin(); it != value.end(); ++it) result[it.key()] = it.value().get<std::string>();
     return result;
 }
+std::vector<std::string> string_list(const json& object, const char* key, const std::vector<std::string>& fallback) {
+    if (!object.contains(key)) return fallback;
+    const auto& value = object.at(key);
+    if (!value.is_array()) throw ConfigError(std::string(key) + " 必须是字符串数组。");
+    std::vector<std::string> result;
+    for (const auto& item : value) {
+        if (!item.is_string()) throw ConfigError(std::string(key) + " 必须是字符串数组。");
+        result.push_back(item.get<std::string>());
+    }
+    return result;
+}
 const json& section(const json& data, const char* key) {
     static const json empty = json::object();
     if (!data.contains(key)) return empty;
@@ -25,6 +37,31 @@ const json& section(const json& data, const char* key) {
     if (!value.is_object()) throw ConfigError(std::string(key) + " 必须是 JSON 对象。");
     return value;
 }
+
+} // namespace
+
+const char* permission_mode_name(PermissionMode mode) {
+    switch (mode) {
+        case PermissionMode::Smart: return "smart";
+        case PermissionMode::Full: return "full";
+        default: return "ask";
+    }
+}
+
+const char* permission_mode_label(PermissionMode mode) {
+    switch (mode) {
+        case PermissionMode::Smart: return "智能审批";
+        case PermissionMode::Full: return "完全权限";
+        default: return "询问授权";
+    }
+}
+
+std::optional<PermissionMode> parse_permission_mode(const std::string& text) {
+    const std::string value = lower_ascii(trim(text));
+    if (value == "ask" || value == "default" || value == "询问") return PermissionMode::Ask;
+    if (value == "smart" || value == "auto" || value == "智能" || value == "智能审批") return PermissionMode::Smart;
+    if (value == "full" || value == "yolo" || value == "bypass" || value == "完全" || value == "完全权限") return PermissionMode::Full;
+    return std::nullopt;
 }
 
 const std::vector<std::string>& default_allowed_executables() {
@@ -62,9 +99,14 @@ void AppConfig::set_model(const std::string& model) {
     if (selected.empty()) throw ConfigError("模型 ID 不能为空。");
     api.model = selected;
     data["api"]["model"] = selected;
+    auto& recent = api.recent_models;
+    recent.erase(std::remove_if(recent.begin(), recent.end(), [&](const std::string& item) { return iequals(item, selected); }), recent.end());
+    recent.insert(recent.begin(), selected);
+    if (recent.size() > 10) recent.resize(10);
+    data["api"]["recent_models"] = recent;
 }
 
-void AppConfig::save() const {
+bool AppConfig::save() const {
     fs::create_directories(path.parent_path());
     fs::path temporary = path;
     temporary += L".tmp";
@@ -73,6 +115,18 @@ void AppConfig::save() const {
         std::error_code ignored;
         fs::remove(temporary, ignored);
         throw ConfigError(windows_last_error("无法保存配置"));
+    }
+    return true;
+}
+
+bool AppConfig::persist() {
+    data["api"]["model"] = api.model;
+    data["api"]["recent_models"] = api.recent_models;
+    data["permissions"]["always_allow"] = permissions.always_allow;
+    try {
+        return save();
+    } catch (const std::exception&) {
+        return false;
     }
 }
 
@@ -93,6 +147,10 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     else result.api.temperature = api.value("temperature", 0.2);
     result.api.max_retries = nonnegative_int(api, "max_retries", 2, "api.max_retries");
     result.api.extra_headers = string_map(api.value("extra_headers", json::object()), "api.extra_headers");
+    result.api.recent_models = string_list(api, "recent_models", {});
+    if (!result.api.recent_models.empty() && !iequals(result.api.recent_models.front(), result.api.model)) {
+        result.api.recent_models.erase(result.api.recent_models.begin());
+    }
     if (!result.api.base_url.starts_with("http://") && !result.api.base_url.starts_with("https://")) {
         throw ConfigError("api.base_url 必须是 http:// 或 https:// URL。");
     }
@@ -101,6 +159,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     const auto& agent = section(input, "agent");
     result.agent.max_iterations = positive_int(agent, "max_iterations", 16, "agent.max_iterations");
     result.agent.max_tool_output_chars = positive_int(agent, "max_tool_output_chars", 16000, "agent.max_tool_output_chars");
+    result.agent.max_history_chars = nonnegative_int(agent, "max_history_chars", 200000, "agent.max_history_chars");
 
     const json workspaces = input.value("workspaces", json::array({json{{"path", "."}, {"read", true}, {"write", true}}}));
     if (!workspaces.is_array() || workspaces.empty()) throw ConfigError("workspaces 必须是非空数组。");
@@ -138,6 +197,23 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.safety.confirm_categories = safety.value("confirm_categories", std::vector<std::string>{"delete", "overwrite", "format", "permission", "system"});
     if (result.safety.confirmation_text.empty()) throw ConfigError("safety.confirmation_text 不能为空。");
 
+    const auto& permissions = section(input, "permissions");
+    const std::string mode_text = permissions.value("mode", "ask");
+    const auto parsed_mode = parse_permission_mode(mode_text);
+    if (!parsed_mode.has_value()) throw ConfigError("permissions.mode 仅支持 ask、smart 或 full。");
+    result.permissions.mode = *parsed_mode;
+    result.permissions.smart_model = permissions.value("smart_model", "");
+    result.permissions.always_allow = string_list(permissions, "always_allow", {});
+
+    const auto& context = section(input, "context");
+    result.context.files = string_list(context, "files", {"CMDAGENT.md", "AGENTS.md"});
+    result.context.max_file_chars = positive_int(context, "max_file_chars", 8000, "context.max_file_chars");
+
+    const auto& session = section(input, "session");
+    result.session.persist = session.value("persist", true);
+    result.session.dir = session.value("dir", "sessions");
+    if (trim(result.session.dir).empty()) result.session.dir = "sessions";
+
     const auto& skills = section(input, "skills");
     result.skills.paths = skills.value("paths", std::vector<std::string>{"skills"});
     result.skills.max_chars_per_skill = positive_int(skills, "max_chars_per_skill", 16000, "skills.max_chars_per_skill");
@@ -155,9 +231,9 @@ fs::path default_config_path() {
 json default_config_data(const fs::path& workspace, const fs::path& skill_path) {
     return json{
         {"api", {{"api_key", ""}, {"api_key_env", "CMDAGENT_API_KEY"}, {"base_url", "https://api.openai.com/v1"},
-                 {"model", "gpt-4o-mini"}, {"timeout", 120}, {"max_tokens", 4096}, {"temperature", 0.2},
+                 {"model", "gpt-4o-mini"}, {"recent_models", json::array()}, {"timeout", 120}, {"max_tokens", 4096}, {"temperature", 0.2},
                  {"max_retries", 2}, {"extra_headers", json::object()}}},
-        {"agent", {{"max_iterations", 16}, {"max_tool_output_chars", 16000}}},
+        {"agent", {{"max_iterations", 16}, {"max_tool_output_chars", 16000}, {"max_history_chars", 200000}}},
         {"workspaces", json::array({json{{"path", path_text(normalized_path(workspace))}, {"read", true}, {"write", true}}})},
         {"commands", {{"default_shell", "cmd"}, {"allowed_shells", {"cmd", "powershell"}},
                       {"allowed_executables", default_allowed_executables()}, {"blocked_executables", default_blocked_executables()},
@@ -165,6 +241,9 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
                       {"restrict_paths_to_workspace", true}, {"allow_nested_shell", false}, {"allow_inline_code", false},
                       {"allow_script_blocks", false}, {"environment", json::object()}}},
         {"safety", {{"confirmation_text", "YES"}, {"confirm_categories", {"delete", "overwrite", "format", "permission", "system"}}}},
+        {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()}}},
+        {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
+        {"session", {{"persist", true}, {"dir", "sessions"}}},
         {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}}
     };
 }
@@ -182,6 +261,31 @@ AppConfig create_default_config(const fs::path& path, const fs::path& workspace,
     AppConfig config = AppConfig::from_json(path, default_config_data(workspace, skill_path));
     config.save();
     return config;
+}
+
+fs::path detect_project_root(const fs::path& start) {
+    const fs::path origin = normalized_path(start);
+    fs::path current = origin;
+    for (int depth = 0; depth < 5; ++depth) {
+        std::error_code error;
+        if (fs::exists(current / L".git", error)) return current;
+        const fs::path parent = current.parent_path();
+        if (parent == current) break;
+        current = parent;
+    }
+    current = origin;
+    for (int depth = 0; depth < 4; ++depth) {
+        std::error_code error;
+        if (fs::exists(current / L"CMakeLists.txt", error) || fs::exists(current / L"pyproject.toml", error) ||
+            fs::exists(current / L"package.json", error) || fs::exists(current / L"Cargo.toml", error) ||
+            fs::exists(current / L"go.mod", error)) {
+            return current;
+        }
+        const fs::path parent = current.parent_path();
+        if (parent == current) break;
+        current = parent;
+    }
+    return origin;
 }
 
 } // namespace cmdagent

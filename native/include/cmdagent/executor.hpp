@@ -5,8 +5,6 @@
 
 namespace cmdagent {
 
-using Confirmer = std::function<bool(const std::string& description, const std::vector<Risk>& risks)>;
-
 struct ExecutionResult {
     std::string command;
     std::string shell;
@@ -21,13 +19,13 @@ struct ExecutionResult {
 
 class CommandExecutor {
 public:
-    CommandExecutor(const AppConfig& config, const WorkspaceManager& workspace, Confirmer confirmer);
+    CommandExecutor(AppConfig& config, WorkspaceManager& workspace, PermissionManager& permissions);
     ExecutionResult execute(const std::string& command, std::string shell, const std::string& cwd = {}, int timeout = 0) const;
 
 private:
-    const AppConfig& config_;
-    const WorkspaceManager& workspace_;
-    Confirmer confirmer_;
+    AppConfig& config_;
+    WorkspaceManager& workspace_;
+    PermissionManager& permissions_;
     CommandValidator validator_;
 };
 

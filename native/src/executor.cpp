@@ -142,24 +142,66 @@ json ExecutionResult::to_json(int max_output_chars) const {
     };
 }
 
-CommandExecutor::CommandExecutor(const AppConfig& config, const WorkspaceManager& workspace, Confirmer confirmer)
-    : config_(config), workspace_(workspace), confirmer_(std::move(confirmer)), validator_(config.commands, workspace) {}
+CommandExecutor::CommandExecutor(AppConfig& config, WorkspaceManager& workspace, PermissionManager& permissions)
+    : config_(config), workspace_(workspace), permissions_(permissions), validator_(config.commands, workspace, permissions) {}
 
 ExecutionResult CommandExecutor::execute(const std::string& command, std::string shell, const std::string& cwd, int timeout) const {
     shell = lower_ascii(trim(shell.empty() ? config_.commands.default_shell : shell));
-    const fs::path working_directory = workspace_.authorize_path(cwd.empty() ? fs::path(L".") : fs::path(wide_from_utf8(cwd)), "read");
+    if (shell != "cmd" && shell != "powershell") throw PermissionDenied("不支持的 Shell：" + shell);
+    const fs::path working_directory = permissions_.authorize_path(workspace_, cwd.empty() ? "." : cwd, "read");
     if (!fs::is_directory(working_directory)) throw PermissionDenied("命令工作目录不是有效目录：" + path_text(working_directory));
-    const ValidationResult validation = validator_.validate(command, shell, working_directory);
-    std::vector<Risk> risks;
-    for (const Risk& risk : validation.risks) {
-        if (std::find(config_.safety.confirm_categories.begin(), config_.safety.confirm_categories.end(), risk.category) != config_.safety.confirm_categories.end()) {
-            risks.push_back(risk);
+
+    if (!permissions_.is_full()) {
+        const ValidationResult validation = validator_.validate(command, shell, working_directory);
+        std::vector<Risk> pending_risks;
+        for (const Risk& risk : validation.risks) {
+            if (std::find(config_.safety.confirm_categories.begin(), config_.safety.confirm_categories.end(), risk.category) != config_.safety.confirm_categories.end()) {
+                pending_risks.push_back(risk);
+            }
+        }
+        const bool confirm_all = config_.commands.confirm_all_commands && validation.has_unruled_segments;
+        if (!validation.issues.empty() || !pending_risks.empty() || confirm_all) {
+            PermissionRequest request;
+            request.kind = "command";
+            request.title = "执行命令";
+            request.detail = "[" + shell + "] " + command + "\n工作目录：" + path_text(working_directory);
+            bool command_level = confirm_all || !pending_risks.empty();
+            for (const ValidationIssue& issue : validation.issues) {
+                request.reasons.push_back(issue.message);
+                if (issue.kind != "path") command_level = true;
+            }
+            if (confirm_all) request.reasons.push_back("策略 confirm_all_commands 要求所有命令都需确认");
+            request.risks = pending_risks;
+            std::vector<std::string> rules;
+            std::vector<std::string> labels;
+            if (command_level && !validation.primary_executable.empty()) {
+                rules.push_back("cmd:" + validation.primary_executable);
+                labels.push_back("以 " + validation.primary_executable + " 开头的命令");
+            }
+            for (const ValidationIssue& issue : validation.issues) {
+                if (issue.kind != "path" || issue.rule_dir.empty()) continue;
+                const std::string rule = "path:" + issue.access + ":" + issue.rule_dir;
+                if (std::find(rules.begin(), rules.end(), rule) != rules.end()) continue;
+                rules.push_back(rule);
+                labels.push_back((issue.access == "write" ? "写入 " : "读取 ") + issue.rule_dir + " 及子目录");
+            }
+            request.session_rules = rules;
+            request.always_rules = rules;
+            for (const std::string& label : labels) {
+                if (!request.remember_label.empty()) request.remember_label += "；";
+                request.remember_label += label;
+            }
+            request.judge_context = "当前工作区：\n" + workspace_.describe();
+            const PermissionResult result = permissions_.request(request);
+            if (!result.allowed) {
+                throw OperationCancelled(result.comment.empty()
+                    ? "用户拒绝了本次命令执行；未启动任何进程。"
+                    : "用户拒绝了本次命令执行：" + result.comment);
+            }
         }
     }
-    const std::string description = "即将在 " + path_text(working_directory) + " 的 " + shell + " 中执行：\n" + command;
-    if ((!risks.empty() || config_.commands.confirm_all_commands) && !confirmer_(description, risks)) {
-        throw OperationCancelled("用户拒绝了本次命令执行；未启动任何进程。");
-    }
+
+    if (cancel_requested()) throw CancelledByUser("命令已被用户取消。");
     const int timeout_seconds = timeout > 0 ? std::min(timeout, config_.commands.max_timeout) : config_.commands.default_timeout;
     Pipe stdout_pipe = make_pipe();
     Pipe stderr_pipe = make_pipe();
@@ -200,14 +242,27 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
     std::thread stderr_reader(read_pipe, stderr_pipe.read.get(), std::ref(stderr_bytes));
     const auto started = std::chrono::steady_clock::now();
     bool timed_out = false;
-    const DWORD wait_result = WaitForSingleObject(process_handle.get(), static_cast<DWORD>(timeout_seconds) * 1000);
-    if (wait_result == WAIT_TIMEOUT) {
-        timed_out = true;
-        terminate_job(job_handle.get());
-        WaitForSingleObject(process_handle.get(), 10000);
+    bool cancelled = false;
+    const auto limit = std::chrono::seconds(timeout_seconds);
+    while (true) {
+        const DWORD wait_result = WaitForSingleObject(process_handle.get(), 100);
+        if (wait_result == WAIT_OBJECT_0) break;
+        if (cancel_requested()) {
+            cancelled = true;
+            terminate_job(job_handle.get());
+            WaitForSingleObject(process_handle.get(), 5000);
+            break;
+        }
+        if (std::chrono::steady_clock::now() - started >= limit) {
+            timed_out = true;
+            terminate_job(job_handle.get());
+            WaitForSingleObject(process_handle.get(), 10000);
+            break;
+        }
     }
     stdout_reader.join();
     stderr_reader.join();
+    if (cancelled) throw CancelledByUser("命令已被用户取消。");
     DWORD exit_code = 1;
     GetExitCodeProcess(process_handle.get(), &exit_code);
     const double duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

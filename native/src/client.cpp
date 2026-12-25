@@ -32,13 +32,46 @@ std::string extract_error(const std::string& raw) {
             if (parsed.contains("error") && parsed.at("error").is_object() && parsed.at("error").contains("message")) {
                 return parsed.at("error").at("message").get<std::string>().substr(0, 2000);
             }
+            if (parsed.contains("error") && parsed.at("error").is_string()) {
+                return parsed.at("error").get<std::string>().substr(0, 2000);
+            }
             return compact_json(parsed);
         }
     } catch (...) {}
     return raw.substr(0, 2000);
 }
 
-std::tuple<std::wstring, std::wstring, INTERNET_PORT, bool> parse_url(const std::string& url) {
+std::string build_url(const std::string& base_url, const std::string& endpoint, const std::map<std::string, std::string>* query) {
+    std::string url = base_url + endpoint;
+    if (query && !query->empty()) {
+        url.push_back(url.find('?') == std::string::npos ? '?' : '&');
+        bool first = true;
+        for (const auto& [key, value] : *query) {
+            if (!first) url.push_back('&');
+            first = false;
+            char escaped[4];
+            for (unsigned char c : key) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
+                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
+            }
+            url.push_back('=');
+            for (unsigned char c : value) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
+                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
+            }
+        }
+    }
+    return url;
+}
+
+struct URLParts {
+    std::wstring host;
+    std::wstring path;
+    INTERNET_PORT port = 0;
+    bool secure = false;
+};
+
+URLParts parse_url(const std::string& url) {
     const std::wstring wide = wide_from_utf8(url);
     URL_COMPONENTSW components{};
     components.dwStructSize = sizeof(components);
@@ -49,38 +82,277 @@ std::tuple<std::wstring, std::wstring, INTERNET_PORT, bool> parse_url(const std:
     if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &components)) {
         throw OpenAIError("无效 API URL：" + url);
     }
+    URLParts parts;
     std::wstring scheme;
     if (components.lpszScheme && components.dwSchemeLength) scheme.assign(components.lpszScheme, components.dwSchemeLength);
-    std::wstring host;
-    if (components.lpszHostName && components.dwHostNameLength) host.assign(components.lpszHostName, components.dwHostNameLength);
-    std::wstring path;
-    if (components.lpszUrlPath && components.dwUrlPathLength) path.assign(components.lpszUrlPath, components.dwUrlPathLength);
-    std::wstring query;
-    if (components.lpszExtraInfo && components.dwExtraInfoLength) query.assign(components.lpszExtraInfo, components.dwExtraInfoLength);
-    const bool secure = lower_ascii(utf8_from_wide(scheme)) == "https";
-    return {host, path + query, components.nPort, secure};
+    if (components.lpszHostName && components.dwHostNameLength) parts.host.assign(components.lpszHostName, components.dwHostNameLength);
+    if (components.lpszUrlPath && components.dwUrlPathLength) parts.path.assign(components.lpszUrlPath, components.dwUrlPathLength);
+    if (components.lpszExtraInfo && components.dwExtraInfoLength) parts.path.append(components.lpszExtraInfo, components.dwExtraInfoLength);
+    parts.secure = lower_ascii(utf8_from_wide(scheme)) == "https";
+    parts.port = components.nPort;
+    return parts;
+}
+
+struct StreamAccumulator {
+    std::string content;
+    std::string reasoning;
+    std::map<int, json> tool_calls;
+    json usage;
+    bool has_usage = false;
+};
+
+void absorb_stream_chunk(const json& chunk, StreamAccumulator& acc, const ChatCallbacks& callbacks) {
+    if (!chunk.is_object()) return;
+    if (chunk.contains("usage") && chunk.at("usage").is_object()) {
+        acc.usage = chunk.at("usage");
+        acc.has_usage = true;
+    }
+    if (!chunk.contains("choices") || !chunk.at("choices").is_array()) return;
+    for (const json& choice : chunk.at("choices")) {
+        if (!choice.is_object()) continue;
+        if (!choice.contains("delta") || !choice.at("delta").is_object()) continue;
+        const json& delta = choice.at("delta");
+        if (delta.contains("content") && delta.at("content").is_string()) {
+            const std::string text = delta.at("content").get<std::string>();
+            if (!text.empty()) {
+                acc.content += text;
+                if (callbacks.on_text) callbacks.on_text(text);
+            }
+        }
+        for (const char* key : {"reasoning", "reasoning_content"}) {
+            if (delta.contains(key) && delta.at(key).is_string()) {
+                const std::string text = delta.at(key).get<std::string>();
+                if (!text.empty()) {
+                    acc.reasoning += text;
+                    if (callbacks.on_reasoning) callbacks.on_reasoning(text);
+                }
+            }
+        }
+        if (delta.contains("tool_calls") && delta.at("tool_calls").is_array()) {
+            for (const json& item : delta.at("tool_calls")) {
+                if (!item.is_object()) continue;
+                const int index = item.value("index", 0);
+                auto found = acc.tool_calls.find(index);
+                if (found == acc.tool_calls.end()) {
+                    json slot = {{"id", ""}, {"type", "function"}, {"function", {{"name", ""}, {"arguments", ""}}}};
+                    found = acc.tool_calls.emplace(index, std::move(slot)).first;
+                }
+                json& slot = found->second;
+                if (item.contains("id") && item.at("id").is_string()) slot["id"] = item.at("id");
+                if (item.contains("type") && item.at("type").is_string()) slot["type"] = item.at("type");
+                if (item.contains("function") && item.at("function").is_object()) {
+                    const json& function = item.at("function");
+                    if (function.contains("name") && function.at("name").is_string()) {
+                        slot["function"]["name"] = slot["function"]["name"].get<std::string>() + function.at("name").get<std::string>();
+                    }
+                    if (function.contains("arguments")) {
+                        if (function.at("arguments").is_string()) {
+                            slot["function"]["arguments"] = slot["function"]["arguments"].get<std::string>() + function.at("arguments").get<std::string>();
+                        } else if (!function.at("arguments").is_null()) {
+                            slot["function"]["arguments"] = dump_json(function.at("arguments"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+json finish_stream_message(StreamAccumulator& acc) {
+    json message = {{"role", "assistant"}};
+    message["content"] = acc.content.empty() ? json(nullptr) : json(acc.content);
+    if (!acc.tool_calls.empty()) {
+        json calls = json::array();
+        for (auto& [index, call] : acc.tool_calls) {
+            if (call.at("id").get<std::string>().empty()) call["id"] = "call_" + std::to_string(index);
+            calls.push_back(call);
+        }
+        message["tool_calls"] = calls;
+    }
+    if (acc.has_usage) message["_usage"] = acc.usage;
+    return message;
+}
+
+json message_from_response(const json& response) {
+    if (!response.is_object() || !response.contains("choices") || !response.at("choices").is_array() || response.at("choices").empty()) {
+        throw OpenAIError("供应商响应缺少 choices[0].message：" + compact_json(response));
+    }
+    const json& choice = response.at("choices").at(0);
+    if (!choice.is_object() || !choice.contains("message") || !choice.at("message").is_object()) {
+        throw OpenAIError("供应商返回的 choice 缺少 message 对象：" + compact_json(response));
+    }
+    json message = choice.at("message");
+    if (response.contains("usage") && response.at("usage").is_object()) message["_usage"] = response.at("usage");
+    return message;
+}
+
+// 读取一个已收到响应头的 chat 响应。返回 nullopt 表示读取失败且没有任何可用输出（可重试）。
+std::optional<json> read_chat_response(HANDLE request_handle, bool sse_hint, const ChatCallbacks& callbacks, std::string& last_error) {
+    bool sse = sse_hint;
+    bool first_chunk = true;
+    std::string raw;
+    std::string line_buffer;
+    StreamAccumulator acc;
+    while (true) {
+        if (cancel_requested()) throw CancelledByUser("已取消等待模型响应。");
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request_handle, &available)) {
+            last_error = windows_last_error("读取 API 响应失败");
+            if (acc.content.empty() && acc.tool_calls.empty() && !acc.has_usage) return std::nullopt;
+            break;
+        }
+        if (available == 0) break;
+        std::string chunk(available, '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(request_handle, chunk.data(), available, &read) || read == 0) {
+            last_error = windows_last_error("读取 API 响应失败");
+            if (acc.content.empty() && acc.tool_calls.empty() && !acc.has_usage) return std::nullopt;
+            break;
+        }
+        chunk.resize(read);
+        if (first_chunk) {
+            first_chunk = false;
+            const auto position = chunk.find_first_not_of(" \t\r\n");
+            if (position != std::string::npos) {
+                const char lead = chunk[position];
+                if (lead == '{' || lead == '[') sse = false;
+                else if (lead == 'd' || lead == 'e' || lead == ':') sse = true;
+            }
+        }
+        if (!sse) {
+            raw += chunk;
+            continue;
+        }
+        line_buffer += chunk;
+        std::size_t newline = std::string::npos;
+        while ((newline = line_buffer.find('\n')) != std::string::npos) {
+            std::string line = line_buffer.substr(0, newline);
+            line_buffer.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line.front() == ':') continue;
+            if (!line.starts_with("data:")) continue;
+            const std::string data = trim(line.substr(5));
+            if (data.empty() || data == "[DONE]") continue;
+            try {
+                absorb_stream_chunk(json::parse(data), acc, callbacks);
+            } catch (const json::exception&) {
+                // 单个分片解析失败时忽略，继续读取后续分片。
+            }
+        }
+    }
+    if (!sse) {
+        const std::string cleaned = trim(raw);
+        if (cleaned.empty()) {
+            if (last_error.empty()) last_error = "供应商返回了空响应。";
+            return std::nullopt;
+        }
+        try {
+            return message_from_response(json::parse(cleaned));
+        } catch (const json::exception& error) {
+            throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
+        }
+    }
+    return finish_stream_message(acc);
 }
 
 } // namespace
 
 OpenAIClient::OpenAIClient(const ApiConfig& config) : config_(config) {}
 
-json OpenAIClient::chat(const json& messages, const json& tools) {
+json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallbacks& callbacks) {
     if (config_.resolved_api_key().empty()) {
-        throw OpenAIError("未配置 API Key。请设置环境变量 " + config_.api_key_env + "，或在配置文件的 api.api_key 中填写。");
+        throw OpenAIError("未配置 API Key。请设置环境变量 " + config_.api_key_env + "，或在配置文件的 api.api_key 中填写；也可以在 REPL 输入 /setup 快速配置。");
     }
     json payload = {
-        {"model", config_.model}, {"messages", messages}, {"tools", tools},
-        {"tool_choice", "auto"}, {"max_tokens", config_.max_tokens}
+        {"model", config_.model}, {"messages", messages},
+        {"stream", true}, {"max_tokens", config_.max_tokens}, {"tool_choice", "auto"}
     };
+    if (tools.is_array() && !tools.empty()) payload["tools"] = tools;
     if (config_.temperature.has_value()) payload["temperature"] = *config_.temperature;
-    const json response = request_json("POST", "/chat/completions", &payload, nullptr);
-    if (!response.contains("choices") || !response.at("choices").is_array() || response.at("choices").empty()) {
-        throw OpenAIError("供应商响应缺少 choices[0].message：" + compact_json(response));
+    return request_chat(payload, callbacks);
+}
+
+json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks& callbacks) {
+    const std::string url = config_.base_url + "/chat/completions";
+    const URLParts parts = parse_url(url);
+    json payload = initial_payload;
+    bool stream_requested = payload.contains("stream") && payload.at("stream").is_boolean() && payload.at("stream").get<bool>();
+    std::string body = dump_json(payload);
+
+    UniqueHandle session(WinHttpOpen(L"CMDAgent/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) throw OpenAIError(windows_last_error("无法初始化 WinHTTP"));
+    WinHttpSetTimeouts(session.get(), config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000);
+    UniqueHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
+    if (!connection) throw OpenAIError(redact(windows_last_error("无法连接 API 供应商")));
+
+    const DWORD request_flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
+    auto open_request = [&]() {
+        return UniqueHandle(WinHttpOpenRequest(connection.get(), L"POST", parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
+    };
+    UniqueHandle request(open_request());
+    if (!request) throw OpenAIError(redact(windows_last_error("无法创建 API 请求")));
+
+    std::string headers = "Accept: text/event-stream, application/json\r\nContent-Type: application/json\r\n";
+    const std::string api_key = config_.resolved_api_key();
+    if (!api_key.empty()) headers += "Authorization: Bearer " + api_key + "\r\n";
+    for (const auto& [key, value] : config_.extra_headers) headers += key + ": " + value + "\r\n";
+    const std::wstring request_headers = wide_from_utf8(headers);
+
+    std::string last_error;
+    int attempt = 0;
+    bool fallback_used = false;
+    while (true) {
+        if (cancel_requested()) throw CancelledByUser("已取消请求。");
+        bool retryable = false;
+        if (!WinHttpSendRequest(request.get(), request_headers.c_str(), -1, static_cast<LPVOID>(body.data()), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0)) {
+            last_error = windows_last_error("发送 API 请求失败");
+            retryable = true;
+        } else if (!WinHttpReceiveResponse(request.get(), nullptr)) {
+            last_error = windows_last_error("接收 API 响应失败");
+            retryable = true;
+        } else {
+            DWORD status = 0;
+            DWORD status_size = sizeof(status);
+            WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+            if (status >= 200 && status < 300) {
+                std::string content_type;
+                wchar_t type_buffer[256] = {};
+                DWORD type_size = sizeof(type_buffer);
+                if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, type_buffer, &type_size, WINHTTP_NO_HEADER_INDEX)) {
+                    const std::size_t length = std::min<std::size_t>(type_size / sizeof(wchar_t), 255);
+                    content_type = lower_ascii(utf8_from_wide(std::wstring(type_buffer, length)));
+                }
+                const bool sse_hint = content_type.empty() || content_type.find("text/event-stream") != std::string::npos;
+                const std::optional<json> result = read_chat_response(request.get(), sse_hint, callbacks, last_error);
+                if (result.has_value()) return *result;
+                retryable = true;
+            } else {
+                const std::string response_body = read_response_body(request.get());
+                last_error = "HTTP " + std::to_string(status) + "：" + extract_error(response_body);
+                const bool stream_related = lower_ascii(response_body).find("stream") != std::string::npos;
+                if (stream_requested && !fallback_used && stream_related &&
+                    (status == 400 || status == 404 || status == 415 || status == 422 || status == 501)) {
+                    // 少数供应商不支持流式输出：退回普通 JSON 响应重试一次。
+                    fallback_used = true;
+                    stream_requested = false;
+                    payload.erase("stream");
+                    body = dump_json(payload);
+                    request.reset();
+                    request = UniqueHandle(open_request());
+                    if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
+                    continue;
+                }
+                retryable = status == 408 || status == 429 || (status >= 500 && status < 600);
+            }
+        }
+        if (!retryable || attempt >= config_.max_retries) break;
+        ++attempt;
+        Sleep(std::min(1 << (attempt - 1), 4) * 1000);
+        request.reset();
+        request = UniqueHandle(open_request());
+        if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
     }
-    const json& message = response.at("choices").at(0).at("message");
-    if (!message.is_object()) throw OpenAIError("供应商返回的 message 不是对象。");
-    return message;
+    throw OpenAIError(redact("请求 " + url + " 失败：" + last_error));
 }
 
 std::vector<ModelInfo> OpenAIClient::list_models() {
@@ -125,35 +397,17 @@ std::vector<ModelInfo> OpenAIClient::search_models(const std::string& query, int
 }
 
 json OpenAIClient::request_json(const std::string& method, const std::string& endpoint, const json* payload, const std::map<std::string, std::string>* query) {
-    std::string url = config_.base_url + endpoint;
-    if (query && !query->empty()) {
-        url.push_back(url.find('?') == std::string::npos ? '?' : '&');
-        bool first = true;
-        for (const auto& [key, value] : *query) {
-            if (!first) url.push_back('&');
-            first = false;
-            char escaped[4];
-            for (unsigned char c : key) {
-                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
-                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
-            }
-            url.push_back('=');
-            for (unsigned char c : value) {
-                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
-                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
-            }
-        }
-    }
-    const auto [host, object_path, port, secure] = parse_url(url);
-    UniqueHandle session(WinHttpOpen(L"CMDAgent/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    const std::string url = build_url(config_.base_url, endpoint, query);
+    const URLParts parts = parse_url(url);
+    UniqueHandle session(WinHttpOpen(L"CMDAgent/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) throw OpenAIError(windows_last_error("无法初始化 WinHTTP"));
     WinHttpSetTimeouts(session.get(), config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000);
-    UniqueHandle connection(WinHttpConnect(session.get(), host.c_str(), port, 0));
+    UniqueHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
     if (!connection) throw OpenAIError(redact(windows_last_error("无法连接 API 供应商")));
     const wchar_t* verb = method == "POST" ? L"POST" : method == "GET" ? L"GET" : nullptr;
     if (!verb) throw OpenAIError("不支持的 HTTP 方法：" + method);
-    const DWORD request_flags = secure ? WINHTTP_FLAG_SECURE : 0;
-    UniqueHandle request(WinHttpOpenRequest(connection.get(), verb, object_path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
+    const DWORD request_flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
+    UniqueHandle request(WinHttpOpenRequest(connection.get(), verb, parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
     if (!request) throw OpenAIError(redact(windows_last_error("无法创建 API 请求")));
 
     std::string body;
@@ -188,11 +442,11 @@ json OpenAIClient::request_json(const std::string& method, const std::string& en
                     throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
                 }
             }
-            last_error = "HTTP " + std::to_string(status) + ": " + extract_error(response_body);
+            last_error = "HTTP " + std::to_string(status) + "：" + extract_error(response_body);
             if (!retryable) break;
         }
         if (attempt < config_.max_retries) Sleep(std::min(1 << attempt, 4) * 1000);
-        request.reset(WinHttpOpenRequest(connection.get(), verb, object_path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
+        request.reset(WinHttpOpenRequest(connection.get(), verb, parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
         if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
     }
     throw OpenAIError(redact("请求 " + url + " 失败：" + last_error));

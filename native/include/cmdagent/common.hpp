@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -37,7 +38,16 @@ public:
 class ConfigError : public AgentError { public: using AgentError::AgentError; };
 class PermissionDenied : public AgentError { public: using AgentError::AgentError; };
 class OperationCancelled : public AgentError { public: using AgentError::AgentError; };
+class CancelledByUser : public AgentError { public: using AgentError::AgentError; };
 class OpenAIError : public AgentError { public: using AgentError::AgentError; };
+
+// 进程级取消标志：Ctrl+C 处理函数置位，Agent / 客户端 / 命令执行在检查点抛出 CancelledByUser。
+bool cancel_requested();
+void set_cancel_requested(bool value);
+
+bool stdin_is_console();
+bool stdout_is_console();
+std::string local_time_string(const char* format = "%Y-%m-%d %H:%M:%S");
 
 std::string utf8_from_wide(std::wstring_view value);
 std::wstring wide_from_utf8(std::string_view value);

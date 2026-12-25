@@ -8,31 +8,58 @@ namespace cmdagent {
 
 using EventHandler = std::function<void(const std::string& event, const json& data)>;
 
+struct UsageStats {
+    long long prompt_tokens = 0;
+    long long completion_tokens = 0;
+    int requests = 0;
+};
+
 class Agent {
 public:
-    Agent(const AppConfig& config, std::unique_ptr<IApiClient> client, const WorkspaceManager& workspace, const SkillManager& skills, Confirmer confirmer, EventHandler event_handler = {});
+    Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
+          PermissionManager& permissions, EventHandler event_handler = {});
     void reset();
     void reload_skills();
     std::string run(const std::string& user_input, int max_iterations = 0);
+    // 把当前对话压缩成摘要，替换历史（类似 /compact）。
+    std::string compact(const std::string& instructions = "");
     std::string call_tool(const std::string& name, const json& arguments);
+    // 载入历史消息（会话恢复）：替换系统提示为当前版本，其余消息保留。
+    void set_messages(json messages);
     const json& messages() const { return messages_; }
     IApiClient& client() { return *client_; }
+    const UsageStats& usage() const { return usage_; }
+    void reset_usage() { usage_ = {}; }
+    WorkspaceManager& workspace() { return workspace_; }
+    // 当前加载的项目上下文文件名（如 CMDAGENT.md）；未加载时为空。
+    const std::string& project_context_source() const;
 
 private:
     const AppConfig& config_;
-    std::unique_ptr<IApiClient> client_;
-    const WorkspaceManager& workspace_;
-    const SkillManager& skills_;
-    Confirmer confirmer_;
+    std::shared_ptr<IApiClient> client_;
+    WorkspaceManager& workspace_;
+    SkillManager& skills_;
+    PermissionManager& permissions_;
     EventHandler event_handler_;
     CommandExecutor executor_;
     json messages_;
+    UsageStats usage_;
+    mutable std::string project_context_cache_;
+    mutable std::string project_context_source_;
+    mutable bool project_context_loaded_ = false;
 
     std::string system_prompt() const;
+    const std::string& project_context() const;
+    fs::path authorize_path(const std::string& value, const std::string& access, const fs::path& cwd = {});
     std::string read_file(const json& arguments);
     std::string write_file(const json& arguments);
+    std::string edit_file(const json& arguments);
     std::string list_directory(const json& arguments);
     std::string make_directory(const json& arguments);
+    std::string glob_files(const json& arguments);
+    std::string grep_files(const json& arguments);
+    void trim_history();
+    void record_usage(const json& message);
     void emit(const std::string& event, const json& data) const;
 };
 

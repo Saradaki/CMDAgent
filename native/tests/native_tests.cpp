@@ -4,6 +4,7 @@
 #include "cmdagent/executor.hpp"
 #include "cmdagent/permissions.hpp"
 #include "cmdagent/safety.hpp"
+#include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
 #include <iostream>
@@ -36,7 +37,8 @@ void run_test(const std::string& name, const Function& function) {
 
 fs::path temporary_directory() {
     static std::random_device device;
-    const fs::path base = fs::temp_directory_path() / (L"cmdagent-native-tests-" + std::to_wstring(device()));
+    static int counter = 0;
+    const fs::path base = fs::temp_directory_path() / (L"cmdagent-native-tests-" + std::to_wstring(device()) + L"-" + std::to_wstring(++counter));
     fs::create_directories(base);
     return base;
 }
@@ -49,27 +51,87 @@ class FakeClient final : public IApiClient {
 public:
     std::vector<json> responses;
     int calls = 0;
+    json last_messages;
+    json last_tools;
+    bool stream_via_callbacks = false;
 
-    json chat(const json&, const json&) override {
+    json chat(const json& messages, const json& tools, const ChatCallbacks& callbacks) override {
         ++calls;
+        last_messages = messages;
+        last_tools = tools;
         if (responses.empty()) throw OpenAIError("没有模拟响应");
         json response = responses.front();
         responses.erase(responses.begin());
+        if (stream_via_callbacks && callbacks.on_text && response.contains("content") && response.at("content").is_string()) {
+            callbacks.on_text(response.at("content").get<std::string>());
+        }
         return response;
     }
-    std::vector<ModelInfo> list_models() override { return {{"gpt-4o-mini", "vendor"}, {"claude-sonnet", "vendor"}}; }
+    std::vector<ModelInfo> list_models() override { return {{"gpt-4o-mini", "vendor"}, {"vendor/model-a", "vendor"}, {"claude-sonnet", "vendor"}}; }
     std::vector<ModelInfo> search_models(const std::string& query, int limit) override { return filter_models(list_models(), query, limit); }
 };
 
-void test_config_and_model_filter(const fs::path& base, const fs::path& workspace) {
-    AppConfig config = test_config(base, workspace);
-    check(config.api.base_url == "https://api.openai.com/v1", "配置默认 Base URL 保持一致");
-    check(config.commands.default_shell == "cmd", "配置默认 Shell 保持一致");
+struct ApprovalScript {
+    std::vector<ApprovalResult> answers;
+    std::vector<PermissionRequest> requests;
+    std::vector<std::string> smart_comments;
+
+    Approver approver() {
+        return [this](const PermissionRequest& request, const std::string& smart_comment) -> ApprovalResult {
+            requests.push_back(request);
+            smart_comments.push_back(smart_comment);
+            if (answers.empty()) return {ApprovalDecision::Deny, "测试脚本默认拒绝"};
+            ApprovalResult result = answers.front();
+            answers.erase(answers.begin());
+            return result;
+        };
+    }
+};
+
+bool has_issue(const ValidationResult& result, const std::string& kind) {
+    return std::any_of(result.issues.begin(), result.issues.end(), [&](const ValidationIssue& issue) { return issue.kind == kind; });
+}
+
+bool has_risk(const ValidationResult& result, const std::string& category) {
+    return std::any_of(result.risks.begin(), result.risks.end(), [&](const Risk& risk) { return risk.category == category; });
+}
+
+// ---------------------------------------------------------------------------
+
+void test_config_defaults(const fs::path& base, const fs::path& workspace) {
+    const fs::path path = base / L"config.json";
+    AppConfig config = AppConfig::from_json(path, default_config_data(workspace, workspace / L"skills"));
+    check(std::string(permission_mode_name(config.permissions.mode)) == "ask", "默认权限模式为 ask");
+    check(config.agent.max_history_chars == 200000, "默认历史长度上限");
+    check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
+    check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
+    check(parse_permission_mode("ask") == PermissionMode::Ask && parse_permission_mode("smart") == PermissionMode::Smart &&
+          parse_permission_mode("auto") == PermissionMode::Smart && parse_permission_mode("yolo") == PermissionMode::Full &&
+          parse_permission_mode("完全") == PermissionMode::Full && parse_permission_mode("智能") == PermissionMode::Smart &&
+          !parse_permission_mode("bogus").has_value(), "权限模式解析支持别名");
+
     config.set_model("vendor/model-a");
-    config.save();
+    config.set_model("vendor/model-b");
+    config.set_model("vendor/model-a");
+    check(config.api.recent_models.size() == 2 && config.api.recent_models[0] == "vendor/model-a" && config.api.recent_models[1] == "vendor/model-b",
+          "最近模型去重并前插");
+    config.permissions.always_allow = {"cmd:whoami"};
+    check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
-    check(reloaded.api.model == "vendor/model-a", "模型选择会持久化");
-    check(reloaded.agent.max_iterations == 16, "保存模型时不丢失其他配置");
+    check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 2, "模型与最近模型持久化");
+    check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
+    check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
+
+    json legacy = default_config_data(workspace, workspace / L"skills");
+    legacy.erase("permissions");
+    legacy.erase("context");
+    legacy.erase("session");
+    legacy["agent"].erase("max_history_chars");
+    legacy["api"].erase("recent_models");
+    AppConfig parsed = AppConfig::from_json(base / L"legacy.json", legacy);
+    check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
+          parsed.context.files.size() == 2 && parsed.session.persist, "不含新配置段的旧配置保持兼容");
+
     const std::vector<ModelInfo> matched = filter_models({
         {"other-gpt-4o", "vendor"}, {"gpt-4o-mini", "vendor"}, {"claude-sonnet", "vendor"}
     }, "GPT 4o", 50);
@@ -77,33 +139,86 @@ void test_config_and_model_filter(const fs::path& base, const fs::path& workspac
     check(matched.front().id == "gpt-4o-mini", "模型搜索结果排序稳定");
 }
 
-void test_workspace_and_safety(const fs::path& base, const fs::path& workspace) {
+void test_workspace_and_validator(const fs::path& base, const fs::path& workspace) {
     AppConfig config = test_config(base, workspace);
     WorkspaceManager manager(config);
-    const fs::path inside = manager.authorize_path("folder/file.txt", "write");
-    check(path_is_within(inside, workspace), "工作区内路径允许写入");
-    bool denied = false;
-    try {
-        manager.authorize_path(base / L"outside.txt", "read");
-    } catch (const PermissionDenied&) {
-        denied = true;
+    const fs::path inside = manager.resolve("folder/file.txt");
+    check(manager.check_path(inside, "write").allowed, "工作区内路径允许写入");
+    bool strict_denied = false;
+    try { manager.authorize_path(base / L"outside.txt", "read"); } catch (const PermissionDenied&) { strict_denied = true; }
+    check(strict_denied, "严格授权接口仍拒绝工作区外路径");
+    const PathCheck outside = manager.check_path(base / L"outside.txt", "read");
+    check(!outside.allowed && !outside.root_denied, "工作区外路径标记为 outside");
+
+    PermissionManager permissions(config, Approver{});
+    CommandValidator validator(config.commands, manager, permissions);
+
+    ValidationResult result = validator.validate("dir", "cmd");
+    check(result.issues.empty() && result.risks.empty() && result.primary_executable == "dir", "安全 CMD 命令无问题");
+    result = validator.validate("Get-ChildItem | Select-Object Name", "powershell");
+    check(result.issues.empty() && result.risks.empty(), "安全 PowerShell 管道无问题");
+    result = validator.validate("del /q sample.txt", "cmd");
+    check(has_risk(result, "delete"), "删除命令标记为高危");
+    result = validator.validate("Set-Content -Path note.txt -Value changed", "powershell");
+    check(has_risk(result, "overwrite"), "覆盖命令标记为高危");
+    result = validator.validate("echo changed > note.txt", "cmd");
+    check(has_risk(result, "overwrite"), "重定向写入标记为高危");
+
+    result = validator.validate("dir & calc", "cmd");
+    check(has_issue(result, "not_allowed") && result.primary_executable == "dir", "未知程序段产生 not_allowed 问题");
+    result = validator.validate("cmd /c dir", "cmd");
+    check(has_issue(result, "blocked_executable") && has_issue(result, "nested_shell"), "嵌套 Shell 产生 blocked + nested 问题");
+    result = validator.validate("python -c \"print(1)\"", "cmd");
+    check(has_issue(result, "inline_code"), "Python 内联代码产生 inline_code 问题");
+
+    const fs::path outside_file = base / L"outside.txt";
+    write_text_file(outside_file, "secret");
+    result = validator.validate("type \"" + path_text(outside_file) + "\"", "cmd");
+    const auto path_issue = std::find_if(result.issues.begin(), result.issues.end(), [](const ValidationIssue& issue) { return issue.kind == "path"; });
+    check(path_issue != result.issues.end(), "越界路径产生 path 问题");
+    if (path_issue != result.issues.end()) {
+        check(iequals(path_issue->rule_dir, path_text(base)) && path_issue->access == "read" && !path_issue->root_denied, "越界路径问题带规则目录与访问类型");
     }
-    check(denied, "工作区外路径被拒绝");
-    CommandValidator validator(config.commands, manager);
-    check(validator.validate("dir", "cmd").risks.empty(), "安全 CMD 命令无风险");
-    check(validator.validate("Get-ChildItem | Select-Object Name", "powershell").risks.empty(), "安全 PowerShell 命令无风险");
-    check(validator.validate("del /q sample.txt", "cmd").risks.front().category == "delete", "删除命令标记为高危");
-    check(validator.validate("Set-Content -Path note.txt -Value changed", "powershell").risks.front().category == "overwrite", "覆盖命令标记为高危");
-    check(validator.validate("echo changed > note.txt", "cmd").risks.front().category == "overwrite", "重定向写入标记为高危");
-    denied = false;
-    try { validator.validate("dir & calc", "cmd"); } catch (const PermissionDenied&) { denied = true; }
-    check(denied, "链式命令逐段检查并拒绝");
-    denied = false;
-    try { validator.validate("cmd /c dir", "cmd"); } catch (const PermissionDenied&) { denied = true; }
-    check(denied, "嵌套 Shell 被拒绝");
-    denied = false;
-    try { validator.validate("python -c \"print(1)\"", "cmd"); } catch (const PermissionDenied&) { denied = true; }
-    check(denied, "Python 内联代码被拒绝");
+    result = validator.validate("type %CMDAGENT_SURELY_UNDEFINED_VAR_XYZ%\\secret.txt", "cmd");
+    check(has_issue(result, "dynamic_path"), "无法静态解析的动态路径产生 dynamic_path 问题");
+
+    // 只读根：写入被标记为 root_denied
+    const fs::path readonly_root = base / L"readonly";
+    fs::create_directories(readonly_root);
+    write_text_file(workspace / L"a.txt", "a");
+    json data = default_config_data(workspace, workspace / L"skills");
+    data["workspaces"].push_back({{"path", path_text(readonly_root)}, {"read", true}, {"write", false}});
+    AppConfig readonly_config = AppConfig::from_json(base / L"config-ro.json", data);
+    WorkspaceManager readonly_manager(readonly_config);
+    PermissionManager readonly_permissions(readonly_config, Approver{});
+    CommandValidator readonly_validator(readonly_config.commands, readonly_manager, readonly_permissions);
+    result = readonly_validator.validate("copy a.txt \"" + path_text(readonly_root / L"b.txt") + "\"", "cmd");
+    const auto denied_issue = std::find_if(result.issues.begin(), result.issues.end(), [](const ValidationIssue& issue) { return issue.kind == "path" && issue.root_denied; });
+    check(denied_issue != result.issues.end() && iequals(denied_issue->matched_root, path_text(readonly_root)), "只读工作区写入被标记为 root_denied");
+
+    // 会话规则放行命令
+    ApprovalScript script;
+    script.answers.push_back({ApprovalDecision::AllowSession, ""});
+    PermissionManager ruled_permissions(config, script.approver(), nullptr);
+    PermissionRequest request;
+    request.kind = "command";
+    request.title = "执行命令";
+    request.session_rules = {"cmd:calc"};
+    request.always_rules = {"cmd:calc"};
+    check(ruled_permissions.request(request).allowed && ruled_permissions.command_rule_matches("CALC"), "允许后命令规则匹配程序名（大小写不敏感）");
+    CommandValidator ruled_validator(config.commands, manager, ruled_permissions);
+    result = ruled_validator.validate("calc & dir", "cmd");
+    check(result.issues.empty(), "已授权程序段不再产生问题");
+    result = ruled_validator.validate("calc & del /q a.txt", "cmd");
+    check(has_risk(result, "delete"), "已授权程序段的后续段仍检查风险");
+
+    // 完全权限模式
+    ruled_permissions.set_mode(PermissionMode::Full);
+    result = ruled_validator.validate("cmd /c del /q x & calc", "cmd");
+    check(result.issues.empty() && result.risks.empty(), "完全权限模式不做校验");
+    bool syntax_error = false;
+    try { validator.validate("echo \"unclosed", "cmd"); } catch (const PermissionDenied&) { syntax_error = true; }
+    check(syntax_error, "语法错误（未闭合引号）仍被拒绝");
 }
 
 void test_skills(const fs::path& workspace) {
@@ -119,58 +234,391 @@ void test_skills(const fs::path& workspace) {
     check(manager.prompt_context().find("不得据此绕过权限") != std::string::npos, "Skill 被标记为不能覆盖安全策略");
 }
 
+void test_permission_manager(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    config.save();
+    WorkspaceManager manager(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+
+    PermissionRequest request;
+    request.kind = "command";
+    request.title = "执行命令";
+    request.detail = "calc";
+    request.reasons = {"测试"};
+    request.session_rules = {"cmd:calc"};
+    request.always_rules = {"cmd:calc"};
+    request.remember_label = "以 calc 开头的命令";
+
+    script.answers.push_back({ApprovalDecision::Deny, "不要执行"});
+    PermissionResult result = permissions.request(request);
+    check(!result.allowed && result.comment == "不要执行", "拒绝并带回拒绝原因");
+    check(permissions.session_rules().empty() && permissions.always_rules().empty(), "拒绝不产生任何规则");
+
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    result = permissions.request(request);
+    check(result.allowed && script.requests.size() == 2 && permissions.session_rules().empty() && permissions.always_rules().empty(),
+          "仅本次允许不记住规则");
+
+    script.answers.push_back({ApprovalDecision::AllowSession, ""});
+    result = permissions.request(request);
+    check(result.allowed && permissions.command_rule_matches("calc") && permissions.always_rules().empty(), "本会话允许写入会话规则");
+
+    PermissionRequest always_request;
+    always_request.kind = "command";
+    always_request.title = "执行命令";
+    always_request.session_rules = {"cmd:hostname"};
+    always_request.always_rules = {"cmd:hostname"};
+    script.answers.push_back({ApprovalDecision::AllowAlways, ""});
+    result = permissions.request(always_request);
+    check(result.allowed && permissions.command_rule_matches("hostname"), "永久允许写入规则");
+    AppConfig reloaded = load_config(config.path);
+    check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:hostname", "永久允许写回配置文件");
+
+    // 越界路径授权
+    const fs::path outside_dir = base / L"outside-dir";
+    fs::create_directories(outside_dir);
+    const fs::path outside_file = outside_dir / L"data.txt";
+    write_text_file(outside_file, "data");
+    PermissionManager path_permissions(config, script.approver(), nullptr);
+    script.answers.push_back({ApprovalDecision::Deny, "不给你读"});
+    bool cancelled = false;
+    try {
+        path_permissions.authorize_path(manager, path_text(outside_file), "read");
+    } catch (const OperationCancelled& error) {
+        cancelled = std::string(error.what()).find("不给你读") != std::string::npos;
+    }
+    check(cancelled, "拒绝越界路径抛出 OperationCancelled 并带原因");
+    check(script.requests.back().kind == "path" && script.requests.back().remember_label.find(path_text(outside_dir)) != std::string::npos,
+          "路径授权请求包含记住的目录");
+
+    script.answers.push_back({ApprovalDecision::AllowSession, ""});
+    const fs::path allowed_path = path_permissions.authorize_path(manager, path_text(outside_file), "read");
+    check(iequals(path_text(allowed_path), path_text(outside_file)), "允许后返回越界路径");
+    check(path_permissions.path_allowed(outside_file, "read") && !path_permissions.path_allowed(outside_file, "write"),
+          "path:read 规则允许读取但不允许写入");
+    const fs::path nested_outside = base / L"outside-other" / L"sub" / L"x.txt";
+    check(!path_permissions.path_allowed(nested_outside, "read"), "path 规则不匹配其他目录");
+
+    PermissionRequest overwrite_request;
+    overwrite_request.kind = "overwrite";
+    overwrite_request.title = "覆盖已有文件";
+    overwrite_request.session_rules = {"overwrite:" + path_text(outside_file)};
+    overwrite_request.always_rules = overwrite_request.session_rules;
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    check(path_permissions.request(overwrite_request).allowed && !path_permissions.overwrite_allowed(outside_file), "仅本次允许覆盖不记住文件规则");
+    script.answers.push_back({ApprovalDecision::AllowSession, ""});
+    check(path_permissions.request(overwrite_request).allowed && path_permissions.overwrite_allowed(outside_file), "本会话允许后覆盖规则精确匹配文件");
+    check(!path_permissions.overwrite_allowed(outside_dir / L"other.txt"), "覆盖规则不匹配其他文件");
+
+    path_permissions.clear_session_rules();
+    check(path_permissions.session_rules().empty() && !path_permissions.overwrite_allowed(outside_file), "清除会话规则生效");
+    check(path_permissions.command_rule_matches("hostname"), "清除会话规则不影响永久规则");
+    path_permissions.remove_always_rule(0);
+    check(!path_permissions.command_rule_matches("hostname") && load_config(config.path).permissions.always_allow.empty(),
+          "删除永久规则并写回配置");
+
+    // 非交互（无审批回调）自动拒绝
+    PermissionManager unattended(config, Approver{}, nullptr);
+    result = unattended.request(request);
+    check(!result.allowed, "没有审批回调时默认拒绝");
+}
+
+void test_smart_approval(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    config.permissions.mode = PermissionMode::Smart;
+    auto client = std::make_shared<FakeClient>();
+    ApprovalScript script;
+    std::vector<std::string> events;
+    PermissionManager permissions(config, script.approver(), client, [&](const std::string& event, const json&) { events.push_back(event); });
+    PermissionRequest request;
+    request.kind = "command";
+    request.title = "执行命令";
+    request.detail = "[cmd] del /q x";
+    request.risks = {Risk{"delete", "删除或清空", "可能删除文件"}};
+    request.session_rules = {"cmd:del"};
+
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "{\"allow\": true, \"reason\": \"只读查询\"}"}});
+    PermissionResult result = permissions.request(request);
+    check(result.allowed && result.smart_approved && script.requests.empty(), "智能审批允许时直接放行，不打扰用户");
+    check(events.size() == 2 && events.front() == "smart_review_start" && events[1] == "smart_approval", "智能审批发出开始与结果事件");
+    check(client->calls == 1 && client->last_tools.is_array() && client->last_tools.empty(), "智能审批请求不携带工具定义");
+
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "{\"allow\": false, \"reason\": \"删除文件风险过高\"}"}});
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    result = permissions.request(request);
+    check(result.allowed && !result.smart_approved && script.requests.size() == 1, "智能审批拒绝时转交用户确认");
+    check(script.smart_comments.back().find("删除文件风险过高") != std::string::npos, "用户看到智能审批的拒绝理由");
+
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "这不是 JSON"}});
+    script.answers.push_back({ApprovalDecision::Deny, "算了"});
+    result = permissions.request(request);
+    check(!result.allowed && script.smart_comments.back().find("不可用") != std::string::npos, "审批结果无法解析时回退到用户确认");
+
+    client->responses.clear();
+    script.answers.push_back({ApprovalDecision::Deny, ""});
+    result = permissions.request(request);
+    check(!result.allowed && script.smart_comments.back().find("不可用") != std::string::npos, "审批模型异常时回退到用户确认");
+
+    permissions.set_mode(PermissionMode::Full);
+    const int calls_before = client->calls;
+    result = permissions.request(request);
+    check(result.allowed && client->calls == calls_before, "完全权限模式不询问也不调用审批模型");
+}
+
 void test_agent_loop(const fs::path& base, const fs::path& workspace) {
     AppConfig config = test_config(base, workspace);
     fs::create_directories(workspace / L"folder");
     write_text_file(workspace / L"folder" / L"note.txt", "hello native agent");
     WorkspaceManager manager(config);
     SkillManager skills(config);
-    FakeClient* raw = new FakeClient();
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    FakeClient* raw = client.get();
     raw->responses = {
         json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({json{
-            {"id", "call-1"}, {"type", "function"}, {"function", {{"name", "read_file"}, {"arguments", "{\"path\":\"folder/note.txt\"}"}}
-        }}})}},
-        json{{"role", "assistant"}, {"content", "读取完成。"}}
+            {"id", "call-1"}, {"type", "function"}, {"function", {{"name", "read_file"}, {"arguments", "{\"path\":\"folder/note.txt\"}"}}}
+        }})}},
+        json{{"role", "assistant"}, {"content", "读取完成。"}, {"_usage", {{"prompt_tokens", 12}, {"completion_tokens", 5}}}}
     };
-    std::unique_ptr<IApiClient> client(raw);
-    Agent agent(config, std::move(client), manager, skills, [](const std::string&, const std::vector<Risk>&) { return false; });
+    std::vector<std::string> events;
+    Agent agent(config, client, manager, skills, permissions, [&](const std::string& event, const json&) { events.push_back(event); });
     const std::string result = agent.run("读取 note.txt", 4);
     check(result == "读取完成。", "Agent 使用工具结果继续下一轮");
     check(raw->calls == 2, "Agent 发起两轮模型请求");
     check(agent.messages().size() == 5, "保留 system/user/assistant/tool 消息");
     check(agent.messages().at(3).at("content").get<std::string>().find("hello native agent") != std::string::npos, "工具消息包含文件内容");
+    check(agent.messages().at(2).at("content").is_null() && agent.messages().at(2).contains("tool_calls"), "工具调用轮次保留 null content 与 tool_calls");
+    check(std::count(events.begin(), events.end(), "tool_call") == 1 && std::count(events.begin(), events.end(), "tool_result") == 1, "发出工具调用与结果事件");
+    check(std::count(events.begin(), events.end(), "iteration") == 2 && std::count(events.begin(), events.end(), "assistant_delta") >= 1, "发出迭代与文本事件");
+    check(agent.usage().requests == 2 && agent.usage().prompt_tokens == 12 && agent.usage().completion_tokens == 5, "统计 token 用量");
+    check(!agent.messages().at(4).contains("_usage") && !agent.messages().at(2).contains("_usage"), "用量字段不留在历史消息中");
+    check(!raw->last_tools.empty() && raw->last_tools.is_array(), "模型请求携带工具定义");
     bool stopped = false;
     try { agent.run("继续", -1); } catch (const ConfigError&) { stopped = true; }
     check(stopped, "非正迭代上限被拒绝");
+
+    write_text_file(workspace / L"CMDAGENT.md", "项目说明：测试专用标记 XYZ");
+    agent.reload_skills();
+    const std::string system_content = agent.messages().at(0).at("content").get<std::string>();
+    check(agent.project_context_source() == "CMDAGENT.md" && system_content.find("XYZ") != std::string::npos, "项目上下文文件注入系统提示");
+    check(system_content.find("edit_file") != std::string::npos && system_content.find("glob") != std::string::npos &&
+          system_content.find("grep") != std::string::npos, "系统提示列出新增工具");
+
+    // 流式回调：内容只应输出一次
+    auto streaming_client = std::make_shared<FakeClient>();
+    streaming_client->stream_via_callbacks = true;
+    streaming_client->responses.push_back(json{{"role", "assistant"}, {"content", "流式回答"}});
+    int delta_count = 0;
+    std::string streamed;
+    Agent streaming_agent(config, streaming_client, manager, skills, permissions, [&](const std::string& event, const json& data) {
+        if (event == "assistant_delta") {
+            ++delta_count;
+            streamed += data.value("text", "");
+        }
+    });
+    check(streaming_agent.run("你好", 2) == "流式回答" && delta_count == 1 && streamed == "流式回答", "流式回调只输出一次且内容一致");
 }
 
-void test_declined_file_overwrite(const fs::path& base, const fs::path& workspace) {
+void test_file_tools(const fs::path& base, const fs::path& workspace) {
     AppConfig config = test_config(base, workspace);
     WorkspaceManager manager(config);
     SkillManager skills(config);
-    FakeClient client;
-    const fs::path target = workspace / L"existing.txt";
-    write_text_file(target, "original");
-    Agent agent(config, std::make_unique<FakeClient>(), manager, skills, [](const std::string&, const std::vector<Risk>&) { return false; });
-    const json result = json::parse(agent.call_tool("write_file", {{"path", "existing.txt"}, {"content", "changed"}}));
-    check(result.value("type", "") == "cancelled", "拒绝覆盖时返回取消错误");
-    check(read_text_file(target) == "original", "拒绝覆盖不修改原文件");
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent agent(config, client, manager, skills, permissions);
+
+    write_text_file(workspace / L"lines.txt", "line1\nline2\nline3\nline4\nline5\n");
+    json result = json::parse(agent.call_tool("read_file", {{"path", "lines.txt"}, {"offset", 2}, {"limit", 2}}));
+    check(result.value("start_line", 0) == 2 && result.value("end_line", 0) == 3 && result.value("total_lines", 0) == 5, "read_file 返回行号分页");
+    check(result.value("content", "").find("line2") != std::string::npos && result.value("content", "").find("line3") != std::string::npos &&
+          result.value("content", "").find("line1") == std::string::npos, "read_file offset/limit 选取正确行");
+    result = json::parse(agent.call_tool("read_file", {{"path", "lines.txt"}, {"max_chars", 3}}));
+    check(result.value("truncated", false) && result.value("content", "").size() <= 3, "read_file max_chars 截断标记");
+
+    result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "alpha\nbeta\nalpha\n"}}));
+    check(fs::exists(workspace / L"new" / L"created.txt") && script.requests.empty(), "新建文件无需审批");
+    script.answers.push_back({ApprovalDecision::Deny, ""});
+    result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "changed"}}));
+    check(result.value("type", "") == "cancelled" && read_text_file(workspace / L"new" / L"created.txt").find("alpha") != std::string::npos,
+          "拒绝覆盖不修改原文件");
+    check(script.requests.size() == 1 && script.requests.back().kind == "overwrite" &&
+          script.requests.back().remember_label.find("created.txt") != std::string::npos, "覆盖已有文件发起 overwrite 审批");
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "alpha\nbeta\nalpha\n"}}));
+    check(result.value("overwritten", false) && script.requests.size() == 2, "允许后覆盖写入");
+
+    result = json::parse(agent.call_tool("edit_file", {{"path", "new/created.txt"}, {"old_string", "beta"}, {"new_string", "BETA"}}));
+    check(result.value("replaced", 0) == 1 && read_text_file(workspace / L"new" / L"created.txt").find("BETA") != std::string::npos, "edit_file 精确替换");
+    result = json::parse(agent.call_tool("edit_file", {{"path", "new/created.txt"}, {"old_string", "alpha"}, {"new_string", "x"}}));
+    check(result.value("type", "") == "tool_error" && result.value("error", "").find("2 处") != std::string::npos, "edit_file 多处匹配时报错");
+    result = json::parse(agent.call_tool("edit_file", {{"path", "new/created.txt"}, {"old_string", "nope"}, {"new_string", "x"}}));
+    check(result.value("type", "") == "tool_error", "edit_file 未找到时报错");
+    result = json::parse(agent.call_tool("edit_file", {{"path", "new/created.txt"}, {"old_string", "alpha"}, {"new_string", "x"}, {"replace_all", true}}));
+    check(result.value("replaced", 0) == 2 && read_text_file(workspace / L"new" / L"created.txt").find("alpha") == std::string::npos, "edit_file replace_all 全部替换");
+
+    fs::create_directories(workspace / L"sub" / L"deep");
+    write_text_file(workspace / L"sub" / L"deep" / L"item.txt", "nothing\nneedle here\n");
+    write_text_file(workspace / L"sub" / L"skip.md", "needle in md\n");
+    result = json::parse(agent.call_tool("glob", {{"pattern", "**/*.txt"}}));
+    bool has_deep = false;
+    for (const json& item : result.at("matches")) if (item.is_string() && item.get<std::string>() == "sub/deep/item.txt") has_deep = true;
+    check(result.value("count", 0) == 3 && has_deep, "glob 递归匹配并返回相对路径");
+    result = json::parse(agent.call_tool("glob", {{"pattern", "*.txt"}}));
+    check(result.value("count", 0) == 1 && result.at("matches").front().get<std::string>() == "lines.txt", "glob 单星号不跨目录");
+    result = json::parse(agent.call_tool("grep", {{"pattern", "needle"}, {"path", "sub"}, {"include", "*.txt"}}));
+    check(result.value("count", 0) == 1 && result.at("matches").at(0).value("file", "") == "deep/item.txt" &&
+          result.at("matches").at(0).value("line", 0) == 2, "grep 按 include 过滤并返回行号");
+    result = json::parse(agent.call_tool("grep", {{"pattern", "NEEDLE"}, {"path", "sub"}, {"include", "*.md"}, {"ignore_case", true}}));
+    check(result.value("count", 0) == 1 && result.at("matches").at(0).value("file", "") == "skip.md", "grep ignore_case 生效");
+}
+
+void test_trim_and_compact(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    config.agent.max_history_chars = 400;
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    PermissionManager permissions(config, Approver{});
+    auto client = std::make_shared<FakeClient>();
+    client->responses = {json{{"role", "assistant"}, {"content", "ok"}}};
+    Agent agent(config, client, manager, skills, permissions);
+    check(agent.compact().find("太短") != std::string::npos, "会话太短时 compact 直接返回提示");
+    const std::string big(2000, 'x');
+    agent.set_messages(json::array({
+        json{{"role", "system"}, {"content", "旧系统提示"}},
+        json{{"role", "user"}, {"content", big}},
+        json{{"role", "assistant"}, {"content", big}},
+        json{{"role", "user"}, {"content", "第二个问题"}}
+    }));
+    check(agent.messages().size() == 4 && agent.messages().at(0).at("content").get<std::string>() != "旧系统提示", "set_messages 忽略旧系统提示并重建");
+    const std::string result = agent.run("第三个问题", 2);
+    check(result == "ok", "裁剪历史后继续对话");
+    const std::string first_user = agent.messages().at(1).at("content").get<std::string>();
+    check(first_user.starts_with("（更早的") && first_user.find("第三个问题") != std::string::npos, "超出长度限制时丢弃最早轮次并加省略前缀");
+    check(agent.messages().size() == 3, "裁剪后仅保留系统提示与最新一轮");
+
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "这是摘要内容"}});
+    const std::string summary = agent.compact("保留文件路径");
+    check(summary == "这是摘要内容" && agent.messages().size() == 3, "compact 用摘要替换历史");
+    check(agent.messages().at(1).at("content").get<std::string>().find("这是摘要内容") != std::string::npos &&
+          agent.messages().at(1).at("content").get<std::string>().find("以下是此前对话的压缩摘要") != std::string::npos, "压缩后的历史包含摘要");
+    bool transcript_ok = false;
+    if (client->last_messages.is_array() && client->last_messages.size() == 2) {
+        const std::string content = client->last_messages.at(1).value("content", "");
+        transcript_ok = content.find("第三个问题") != std::string::npos && content.find("保留文件路径") != std::string::npos;
+    }
+    check(transcript_ok, "compact 请求包含历史记录与额外要求");
+    check(client->calls == 2, "compact 发起一次摘要请求");
+
+    // 历史里没有工具调用也能正常载入
+    agent.set_messages(agent.messages());
+    check(agent.messages().size() == 3 && agent.messages().at(0).value("role", "") == "system", "set_messages 重新载入保留消息");
 }
 
 void test_command_executor(const fs::path& base, const fs::path& workspace) {
     AppConfig config = test_config(base, workspace);
+    config.save();
     WorkspaceManager manager(config);
     SkillManager skills(config);
-    Agent agent(config, std::make_unique<FakeClient>(), manager, skills, [](const std::string&, const std::vector<Risk>&) { return false; });
-    const json declined = json::parse(agent.call_tool("run_command", {{"command", "echo forbidden > should-not-exist.txt"}, {"shell", "cmd"}}));
-    check(declined.value("type", "") == "cancelled", "拒绝高危重定向时不启动命令");
-    check(!fs::exists(workspace / L"should-not-exist.txt"), "拒绝高危重定向后文件不存在");
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent agent(config, client, manager, skills, permissions);
+
+    script.answers.push_back({ApprovalDecision::Deny, "不要写文件"});
+    json declined = json::parse(agent.call_tool("run_command", {{"command", "echo forbidden > should-not-exist.txt"}, {"shell", "cmd"}}));
+    check(declined.value("type", "") == "cancelled" && !fs::exists(workspace / L"should-not-exist.txt"), "拒绝高危重定向时不启动命令");
+    check(script.requests.size() == 1 && script.requests.back().kind == "command" &&
+          script.requests.back().remember_label.find("echo") != std::string::npos, "命令审批附带记住的规则说明");
+    check(declined.value("error", "").find("不要写文件") != std::string::npos, "命令被拒绝时带回拒绝原因");
+
     const json cmd_result = json::parse(agent.call_tool("run_command", {{"command", "echo hello"}, {"shell", "cmd"}}));
-    check(cmd_result.value("exit_code", -1) == 0, "CMD 命令执行成功");
-    check(cmd_result.value("stdout", "").find("hello") != std::string::npos, "捕获 CMD stdout");
+    check(cmd_result.value("exit_code", -1) == 0 && cmd_result.value("stdout", "").find("hello") != std::string::npos, "CMD 命令执行成功并捕获 stdout");
+    check(script.requests.size() == 1, "允许列表内的普通命令无需审批");
     const json powershell_result = json::parse(agent.call_tool("run_command", {{"command", "Write-Output hello"}, {"shell", "powershell"}}));
-    check(powershell_result.value("exit_code", -1) == 0, "PowerShell 命令执行成功");
-    check(powershell_result.value("stdout", "").find("hello") != std::string::npos, "捕获 PowerShell stdout");
+    check(powershell_result.value("exit_code", -1) == 0 && powershell_result.value("stdout", "").find("hello") != std::string::npos,
+          "PowerShell 命令执行成功并捕获 stdout");
+
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    const json allowed = json::parse(agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}}));
+    check(allowed.value("exit_code", -1) == 0 && !allowed.value("stdout", "").empty(), "不在允许列表的命令经单次授权后执行");
+    check(script.requests.size() == 2 && script.requests.back().remember_label.find("whoami") != std::string::npos, "发送 whoami 审批请求");
+
+    script.answers.push_back({ApprovalDecision::AllowSession, ""});
+    agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}});
+    check(permissions.command_rule_matches("whoami") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
+    script.answers.clear();
+    const json again = json::parse(agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}}));
+    check(again.value("exit_code", -1) == 0 && script.requests.size() == 3, "本会话允许后同程序不再询问");
+
+    const fs::path outside_dir = base / L"outside-cwd";
+    fs::create_directories(outside_dir);
+    script.answers.push_back({ApprovalDecision::Deny, ""});
+    const json cwd_result = json::parse(agent.call_tool("run_command", {{"command", "dir"}, {"shell", "cmd"}, {"cwd", path_text(outside_dir)}}));
+    check(cwd_result.value("type", "") == "cancelled", "越界工作目录需要授权，拒绝后不执行");
+
+    permissions.set_mode(PermissionMode::Full);
+    const int requests_before = static_cast<int>(script.requests.size());
+    const json full_result = json::parse(agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}}));
+    check(full_result.value("exit_code", -1) == 0 && static_cast<int>(script.requests.size()) == requests_before, "完全权限模式直接执行命令且不再询问");
+    const json nested = json::parse(agent.call_tool("run_command", {{"command", "cmd /c echo nested-ok"}, {"shell", "cmd"}}));
+    check(nested.value("exit_code", -1) == 0 && nested.value("stdout", "").find("nested-ok") != std::string::npos, "完全权限模式允许嵌套 cmd");
+
+    permissions.set_mode(PermissionMode::Ask);
+    script.answers.push_back({ApprovalDecision::Deny, ""});
+    const json ask_again = json::parse(agent.call_tool("run_command", {{"command", "cmd /c echo x"}, {"shell", "cmd"}}));
+    check(ask_again.value("type", "") == "cancelled", "切回 ask 模式后嵌套 Shell 重新需要授权");
+}
+
+void test_session_store(const fs::path& base, const fs::path& workspace) {
+    const fs::path directory = base / L"sessions";
+    SessionStore store(directory);
+    const json messages = json::array({
+        json{{"role", "system"}, {"content", "sys"}},
+        json{{"role", "user"}, {"content", "第一个会话的问题\n换行"}},
+        json{{"role", "assistant"}, {"content", "回答"}}
+    });
+    check(store.save("s1", messages, "model-a", workspace), "保存会话");
+    check(store.save("s2", json::array({json{{"role", "system"}, {"content", "sys"}}, json{{"role", "user"}, {"content", "第二个会话"}}}),
+                     "model-b", base / L"other"), "保存第二个会话");
+    const std::vector<SessionInfo> sessions = store.list();
+    check(sessions.size() == 2 && sessions.front().id == "s2", "会话按更新时间/id 倒序");
+    check(sessions.back().title == "第一个会话的问题 换行" && sessions.back().message_count == 3, "会话标题折叠空白并记录消息数");
+    const auto loaded = store.load("s1");
+    check(loaded.has_value() && loaded->at("messages").size() == 3 && loaded->value("model", "") == "model-a", "载入会话内容");
+    check(!store.load("nope").has_value(), "不存在的会话返回空");
+
+    const auto by_index = store.find("1");
+    const auto by_id = store.find("s1");
+    check(by_index.has_value() && by_index->id == "s2" && by_id.has_value() && by_id->id == "s1", "按序号或 ID 查找会话");
+    check(!store.find("s").has_value(), "前缀不唯一时查找失败");
+    const auto latest_same_cwd = store.latest(workspace);
+    const auto latest_other = store.latest(base / L"nowhere");
+    check(latest_same_cwd.has_value() && latest_same_cwd->id == "s1", "latest 优先返回同工作目录的会话");
+    check(latest_other.has_value() && latest_other->id == "s2", "没有同目录会话时 latest 返回最新会话");
+
+    const json before = *store.load("s1");
+    store.save("s1", messages, "model-c", workspace);
+    const json after = *store.load("s1");
+    check(after.value("title", "") == before.value("title", "") && after.value("created_at", "") == before.value("created_at", "") &&
+          after.value("model", "") == "model-c", "更新会话保留标题与创建时间");
+    check(SessionStore::title_from_messages(json::array({json{{"role", "user"}, {"content", "  "}}})) == "空会话", "空消息标题回退");
+    check(!store.save("", messages, "model", workspace), "空 ID 不保存");
+}
+
+struct TestEnv {
+    fs::path base;
+    fs::path workspace;
+};
+
+TestEnv make_env() {
+    TestEnv env;
+    env.base = temporary_directory();
+    env.workspace = env.base / L"workspace";
+    fs::create_directories(env.workspace);
+    return env;
 }
 
 } // namespace
@@ -180,12 +628,40 @@ int main() {
     const cmdagent::fs::path base = cmdagent::temporary_directory();
     const cmdagent::fs::path workspace = base / L"workspace";
     cmdagent::fs::create_directories(workspace);
-    cmdagent::run_test("config and model filter", [&] { cmdagent::test_config_and_model_filter(base, workspace); });
-    cmdagent::run_test("workspace and safety", [&] { cmdagent::test_workspace_and_safety(base, workspace); });
-    cmdagent::run_test("skills", [&] { cmdagent::test_skills(workspace); });
-    cmdagent::run_test("agent loop", [&] { cmdagent::test_agent_loop(base, workspace); });
-    cmdagent::run_test("declined file overwrite", [&] { cmdagent::test_declined_file_overwrite(base, workspace); });
-    cmdagent::run_test("command executor", [&] { cmdagent::test_command_executor(base, workspace); });
+    cmdagent::run_test("config defaults", [&] { cmdagent::test_config_defaults(base, workspace); });
+    cmdagent::run_test("workspace and validator", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_workspace_and_validator(env.base, env.workspace);
+    });
+    cmdagent::run_test("skills", [&] { cmdagent::test_skills(base / L"skills-workspace"); });
+    cmdagent::run_test("permission manager", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_permission_manager(env.base, env.workspace);
+    });
+    cmdagent::run_test("smart approval", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_smart_approval(env.base, env.workspace);
+    });
+    cmdagent::run_test("agent loop", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_agent_loop(env.base, env.workspace);
+    });
+    cmdagent::run_test("file tools", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_file_tools(env.base, env.workspace);
+    });
+    cmdagent::run_test("trim and compact", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_trim_and_compact(env.base, env.workspace);
+    });
+    cmdagent::run_test("command executor", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_command_executor(env.base, env.workspace);
+    });
+    cmdagent::run_test("session store", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_session_store(env.base, env.workspace);
+    });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);
     if (cmdagent::failures != 0) {

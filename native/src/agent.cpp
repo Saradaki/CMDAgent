@@ -1,5 +1,7 @@
 #include "cmdagent/agent.hpp"
 
+#include <regex>
+
 namespace cmdagent {
 namespace {
 
@@ -14,7 +16,102 @@ std::string truncate_result(std::string result, int max_chars) {
 
 json as_arguments(const json& raw) {
     if (raw.is_string()) return json::parse(raw.get<std::string>());
+    if (raw.is_null()) return json::object();
     return raw;
+}
+
+bool is_ignored_dir(const std::wstring& name) {
+    static const std::set<std::wstring> ignored = {L".git", L"node_modules", L".venv", L"venv", L"__pycache__"};
+    return ignored.contains(name);
+}
+
+std::string relative_generic(const fs::path& path, const fs::path& root) {
+    const fs::path relative = path.lexically_relative(root);
+    std::string text = path_text(relative);
+    std::replace(text.begin(), text.end(), '\\', '/');
+    return text;
+}
+
+std::string normalize_pattern(std::string pattern) {
+    std::replace(pattern.begin(), pattern.end(), '\\', '/');
+    while (pattern.starts_with("./")) pattern.erase(0, 2);
+    return pattern;
+}
+
+bool glob_match(const std::string& raw_pattern, const std::string& raw_text) {
+    const std::string pattern = lower_ascii(raw_pattern);
+    const std::string text = lower_ascii(raw_text);
+    const std::size_t pattern_size = pattern.size();
+    const std::size_t text_size = text.size();
+    std::vector<int8_t> memo((pattern_size + 1) * (text_size + 1), -1);
+    std::function<bool(std::size_t, std::size_t)> match = [&](std::size_t pi, std::size_t ti) -> bool {
+        int8_t& cell = memo[pi * (text_size + 1) + ti];
+        if (cell != -1) return cell == 1;
+        bool result = false;
+        if (pi == pattern_size) {
+            result = ti == text_size;
+        } else if (pattern[pi] == '*') {
+            std::size_t next = pi;
+            while (next < pattern_size && pattern[next] == '*') ++next;
+            if (next - pi >= 2) {
+                // "**" 匹配任意字符（含 '/'）；"**/" 也可匹配零个目录段。
+                if (next < pattern_size && pattern[next] == '/') {
+                    result = match(next + 1, ti);
+                    if (!result && ti < text_size) result = match(pi, ti + 1);
+                } else {
+                    result = match(next, ti);
+                    if (!result && ti < text_size) result = match(pi, ti + 1);
+                }
+            } else {
+                result = match(pi + 1, ti);
+                if (!result && ti < text_size && text[ti] != '/') result = match(pi, ti + 1);
+            }
+        } else if (ti < text_size) {
+            if (pattern[pi] == '?') result = text[ti] != '/' && match(pi + 1, ti + 1);
+            else result = pattern[pi] == text[ti] && match(pi + 1, ti + 1);
+        }
+        cell = result ? 1 : 0;
+        return result;
+    };
+    return match(0, 0);
+}
+
+std::string extract_lines(const std::string& content, int start_line, int end_line) {
+    std::string result;
+    int line = 1;
+    std::size_t begin = 0;
+    while (begin <= content.size()) {
+        std::size_t end = content.find('\n', begin);
+        if (end == std::string::npos) end = content.size();
+        std::string text = content.substr(begin, end - begin);
+        if (!text.empty() && text.back() == '\r') text.pop_back();
+        if (line >= start_line && line <= end_line) {
+            if (line > start_line) result.push_back('\n');
+            result += text;
+        }
+        if (line >= end_line || end == content.size()) break;
+        begin = end + 1;
+        ++line;
+    }
+    return result;
+}
+
+void atomic_write_file(const fs::path& path, const std::string& content) {
+    wchar_t temporary_buffer[MAX_PATH];
+    if (GetTempFileNameW(path.parent_path().c_str(), L"cmd", 0, temporary_buffer) == 0) {
+        throw AgentError(windows_last_error("无法创建临时文件"));
+    }
+    const fs::path temporary(temporary_buffer);
+    try {
+        write_text_file(temporary, content);
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw AgentError(windows_last_error("无法替换目标文件"));
+        }
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        throw;
+    }
 }
 
 } // namespace
@@ -22,45 +119,76 @@ json as_arguments(const json& raw) {
 const json& tool_schemas() {
     static const json schemas = json::array({
         json{{"type", "function"}, {"function", {
-            {"name", "run_command"}, {"description", "在已授权的 Windows 工作区中执行 CMD 或 PowerShell 命令。命令会经过允许列表、路径和高危操作检查。"},
+            {"name", "run_command"}, {"description", "在 Windows 上执行 CMD 或 PowerShell 命令并返回退出码与输出。命令会经过权限检查：需要授权时会询问用户（或在智能/完全权限模式下自动放行）。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"command", {{"type", "string"}, {"description", "要执行的完整命令。"}}},
-                {"shell", {{"type", "string"}, {"enum", {"cmd", "powershell"}}}},
-                {"cwd", {{"type", "string"}, {"description", "相对于主工作区或使用绝对路径的工作目录。"}}},
+                {"shell", {{"type", "string"}, {"enum", {"cmd", "powershell"}}, {"description", "默认使用配置的 default_shell。"}}},
+                {"cwd", {{"type", "string"}, {"description", "工作目录，相对主工作区或绝对路径；默认主工作区根目录。"}}},
                 {"timeout", {{"type", "integer"}, {"minimum", 1}, {"description", "超时秒数，不能超过策略上限。"}}}
             }}, {"required", {"command"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "read_file"}, {"description", "读取工作区内 UTF-8 文本文件。"},
+            {"name", "read_file"}, {"description", "读取文本文件（UTF-8）。读取工作区外文件时需要授权。大文件可用 offset（起始行，1 起）与 limit（行数）分段读取。"},
             {"parameters", {{"type", "object"}, {"properties", {
-                {"path", {{"type", "string"}}},
-                {"max_chars", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100000}}}
+                {"path", {{"type", "string"}, {"description", "文件路径，相对主工作区或绝对路径。"}}},
+                {"offset", {{"type", "integer"}, {"minimum", 1}, {"description", "起始行号（1 起），默认 1。"}}},
+                {"limit", {{"type", "integer"}, {"minimum", 1}, {"description", "最多读取的行数，默认读取全文。"}}},
+                {"max_chars", {{"type", "integer"}, {"minimum", 1}, {"maximum", 200000}, {"description", "最多返回的字符数，默认 30000。"}}}
             }}, {"required", {"path"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "write_file"}, {"description", "在工作区可写目录中创建、覆盖或追加 UTF-8 文本；覆盖已有文件需要用户确认。"},
+            {"name", "write_file"}, {"description", "创建、整体覆盖或追加文本文件；覆盖或追加已有文件需要用户确认（或智能审批）。修改已有文件优先用 edit_file。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"path", {{"type", "string"}}}, {"content", {{"type", "string"}}},
-                {"append", {{"type", "boolean"}, {"default", false}}}
+                {"append", {{"type", "boolean"}, {"default", false}, {"description", "为 true 时追加到文件末尾。"}}}
             }}, {"required", {"path", "content"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "list_directory"}, {"description", "列出工作区内目录的直接子项，不递归。"},
+            {"name", "edit_file"}, {"description", "对已有文本文件做精确字符串替换：old_string 必须在文件中唯一匹配（否则报错并要求提供更多上下文），或设置 replace_all=true 替换全部匹配。修改代码优先使用本工具。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"path", {{"type", "string"}, {"description", "要编辑的文件路径。"}}},
+                {"old_string", {{"type", "string"}, {"description", "要替换的原文，需与文件中内容逐字符一致（含空白）。"}}},
+                {"new_string", {{"type", "string"}, {"description", "替换后的新文本。"}}},
+                {"replace_all", {{"type", "boolean"}, {"default", false}, {"description", "是否替换所有匹配项。"}}}
+            }}, {"required", {"path", "old_string", "new_string"}}}}
+        }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "list_directory"}, {"description", "列出目录的直接子项（不递归），目录在前、按名称排序。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"path", {{"type", "string"}}},
                 {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}}}
             }}, {"required", {"path"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "make_directory"}, {"description", "在工作区可写范围内创建目录及必要的父目录。"},
+            {"name", "make_directory"}, {"description", "创建目录及必要的父目录。"},
             {"parameters", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}, {"required", {"path"}}}}
-        }}}
+        }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "glob"}, {"description", "按通配符查找工作区内文件，返回相对路径列表。支持 *（不跨目录）、**（跨任意目录）、?；例如 **/*.cpp、src/**/*.h、*.md。会自动跳过 .git、node_modules、.venv 等目录。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"pattern", {{"type", "string"}, {"description", "通配符模式，使用 '/' 分隔目录。"}}},
+                {"path", {{"type", "string"}, {"description", "搜索起始目录，默认主工作区根目录。"}}},
+                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "最多返回数量，默认 200。"}}}
+            }}, {"required", {"pattern"}}}}
+        }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "grep"}, {"description", "用正则表达式（ECMAScript 语法）搜索文件内容，返回匹配的文件、行号与行文本。适合定位函数定义、报错信息、TODO 等。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"pattern", {{"type", "string"}, {"description", "正则表达式。"}}},
+                {"path", {{"type", "string"}, {"description", "搜索的目录或文件，默认主工作区根目录。"}}},
+                {"include", {{"type", "string"}, {"description", "只搜索匹配该通配符的文件，例如 *.cpp 或 src/*.h；省略则搜索全部文本文件。"}}},
+                {"ignore_case", {{"type", "boolean"}, {"default", false}}},
+                {"max_results", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}, {"description", "最多返回的匹配行数，默认 100。"}}}
+            }}, {"required", {"pattern"}}}}
+        }}},
     });
     return schemas;
 }
 
-Agent::Agent(const AppConfig& config, std::unique_ptr<IApiClient> client, const WorkspaceManager& workspace, const SkillManager& skills, Confirmer confirmer, EventHandler event_handler)
-    : config_(config), client_(std::move(client)), workspace_(workspace), skills_(skills), confirmer_(std::move(confirmer)), event_handler_(std::move(event_handler)), executor_(config, workspace, confirmer_) {
+Agent::Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
+             PermissionManager& permissions, EventHandler event_handler)
+    : config_(config), client_(std::move(client)), workspace_(workspace), skills_(skills), permissions_(permissions),
+      event_handler_(std::move(event_handler)), executor_(config, workspace, permissions) {
     if (!client_) throw ConfigError("API 客户端不能为空。");
     reset();
 }
@@ -68,12 +196,57 @@ Agent::Agent(const AppConfig& config, std::unique_ptr<IApiClient> client, const 
 void Agent::reset() { messages_ = json::array({json{{"role", "system"}, {"content", system_prompt()}}}); }
 
 void Agent::reload_skills() {
-    const_cast<SkillManager&>(skills_).reload();
+    skills_.reload();
+    project_context_loaded_ = false;
     if (!messages_.empty() && messages_.at(0).value("role", "") == "system") {
         messages_.at(0)["content"] = system_prompt();
     } else {
         reset();
     }
+}
+
+void Agent::set_messages(json messages) {
+    json restored = json::array();
+    if (messages.is_array()) {
+        for (const json& message : messages) {
+            if (!message.is_object()) continue;
+            if (message.value("role", "") == "system") continue;
+            restored.push_back(message);
+        }
+    }
+    json rebuilt = json::array();
+    rebuilt.push_back({{"role", "system"}, {"content", system_prompt()}});
+    for (auto& message : restored) rebuilt.push_back(std::move(message));
+    messages_ = std::move(rebuilt);
+}
+
+const std::string& Agent::project_context_source() const {
+    if (!project_context_loaded_) project_context();
+    return project_context_source_;
+}
+
+const std::string& Agent::project_context() const {
+    if (project_context_loaded_) return project_context_cache_;
+    project_context_loaded_ = true;
+    project_context_cache_.clear();
+    project_context_source_.clear();
+    for (const std::string& name : config_.context.files) {
+        const fs::path candidate = workspace_.primary_root().path / wide_from_utf8(name);
+        std::error_code error;
+        if (!fs::is_regular_file(candidate, error)) continue;
+        try {
+            const std::string content = read_text_file(candidate);
+            bool truncated = false;
+            std::string selected = utf8_prefix(content, static_cast<std::size_t>(config_.context.max_file_chars), truncated);
+            if (truncated) selected += "\n...[项目说明已按 context.max_file_chars 截断]";
+            project_context_cache_ = std::move(selected);
+            project_context_source_ = name;
+            break;
+        } catch (const std::exception&) {
+            continue;
+        }
+    }
+    return project_context_cache_;
 }
 
 std::string Agent::run(const std::string& user_input, int max_iterations) {
@@ -82,24 +255,47 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
     const int iteration_limit = max_iterations != 0 ? max_iterations : config_.agent.max_iterations;
     if (iteration_limit <= 0) throw ConfigError("最大迭代次数必须大于 0。");
     for (int iteration = 1; iteration <= iteration_limit; ++iteration) {
+        if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
+        trim_history();
         emit("iteration", {{"current", iteration}, {"maximum", iteration_limit}});
-        const json message = client_->chat(messages_, tool_schemas());
-        const json tool_calls = message.value("tool_calls", json::array());
-        const std::string content = message.contains("content") && message.at("content").is_string() ? message.at("content").get<std::string>() : "";
-        json assistant = {{"role", "assistant"}, {"content", message.contains("content") ? message.at("content") : json(nullptr)}};
-        if (!tool_calls.is_null() && !tool_calls.empty()) assistant["tool_calls"] = tool_calls;
+        bool streamed_text = false;
+        ChatCallbacks callbacks;
+        callbacks.on_text = [&](const std::string& text) {
+            streamed_text = true;
+            emit("assistant_delta", {{"text", text}});
+        };
+        callbacks.on_reasoning = [&](const std::string& text) { emit("reasoning_delta", {{"text", text}}); };
+        json message = client_->chat(messages_, tool_schemas(), callbacks);
+        ++usage_.requests;
+        record_usage(message);
+        message.erase("_usage");
+        message.erase("reasoning");
+        message.erase("reasoning_content");
+        message["role"] = "assistant";
+        const json tool_calls = message.contains("tool_calls") && message.at("tool_calls").is_array() ? message.at("tool_calls") : json::array();
+        const bool has_content = message.contains("content") && message.at("content").is_string();
+        const std::string content = has_content ? message.at("content").get<std::string>() : "";
+        json assistant = {{"role", "assistant"}, {"content", has_content ? json(content) : json(nullptr)}};
+        if (!tool_calls.empty()) assistant["tool_calls"] = tool_calls;
         messages_.push_back(assistant);
-        if (tool_calls.is_null() || tool_calls.empty()) return content.empty() ? "模型没有返回文本或工具调用。" : content;
-        if (!trim(content).empty()) emit("assistant_comment", {{"content", content}});
+        if (tool_calls.empty()) {
+            if (content.empty()) return "模型没有返回文本或工具调用。";
+            if (!streamed_text) emit("assistant_delta", {{"text", content}});
+            return content;
+        }
+        if (!content.empty() && !streamed_text) emit("assistant_delta", {{"text", content}});
         for (const json& tool_call : tool_calls) {
+            if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
             const std::string id = tool_call.value("id", "");
-            const json& function = tool_call.contains("function") ? tool_call.at("function") : json::object();
+            const json function = tool_call.contains("function") && tool_call.at("function").is_object() ? tool_call.at("function") : json::object();
             const std::string name = function.value("name", "");
             const json raw_arguments = function.contains("arguments") ? function.at("arguments") : json::object();
             emit("tool_call", {{"name", name}, {"arguments", raw_arguments.is_string() ? raw_arguments.get<std::string>() : dump_json(raw_arguments)}});
             std::string result;
             try {
                 result = call_tool(name, as_arguments(raw_arguments));
+            } catch (const CancelledByUser&) {
+                throw;
             } catch (const json::exception& error) {
                 result = dump_json(json_error(std::string("工具参数 JSON 无效：") + error.what(), "tool_error"));
             }
@@ -111,6 +307,57 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
     const std::string notice = "已达到最大 Agent 迭代次数 " + std::to_string(iteration_limit) + "，本轮停止。可要求继续或提高 agent.max_iterations。";
     emit("stopped", {{"reason", notice}});
     return notice;
+}
+
+std::string Agent::compact(const std::string& instructions) {
+    if (messages_.size() <= 2) return "当前会话太短，无需压缩。";
+    std::string transcript;
+    for (std::size_t index = 1; index < messages_.size(); ++index) {
+        const json& message = messages_[index];
+        const std::string role = message.value("role", "");
+        const bool has_content = message.contains("content") && message.at("content").is_string();
+        if (role == "user") {
+            transcript += "\n## 用户\n" + (has_content ? message.at("content").get<std::string>() : "") + "\n";
+        } else if (role == "assistant") {
+            const std::string content = has_content ? message.at("content").get<std::string>() : "";
+            if (!trim(content).empty()) transcript += "\n## 助手\n" + content + "\n";
+            if (message.contains("tool_calls") && message.at("tool_calls").is_array()) {
+                for (const json& tool_call : message.at("tool_calls")) {
+                    const json function = tool_call.contains("function") && tool_call.at("function").is_object() ? tool_call.at("function") : json::object();
+                    const std::string arguments = function.contains("arguments") && function.at("arguments").is_string()
+                        ? function.at("arguments").get<std::string>() : dump_json(function.value("arguments", json::object()));
+                    transcript += "\n[工具调用] " + function.value("name", "") + " " + arguments.substr(0, 500) + "\n";
+                }
+            }
+        } else if (role == "tool") {
+            const std::string content = has_content ? message.at("content").get<std::string>() : "";
+            bool truncated = false;
+            transcript += "\n[工具结果] " + utf8_prefix(content, 800, truncated) + (truncated ? "…" : "") + "\n";
+        }
+    }
+    if (transcript.size() > 150000) {
+        bool truncated = false;
+        transcript = utf8_prefix(transcript, 150000, truncated) + "\n...[历史过长已截断]";
+    }
+    std::string request = "请把下面这段 Agent 与用户的历史对话压缩成一份简洁但信息完整的摘要，供后续继续对话使用。\n"
+        "要求：保留用户目标与偏好、关键决策与结论、已修改的文件路径及改动要点、已执行命令的关键结果、尚未完成的事项与待办；不要编造未发生的内容；使用简体中文。\n";
+    if (!trim(instructions).empty()) request += "用户的额外要求：" + trim(instructions) + "\n";
+    request += "\n========== 历史对话 ==========\n" + transcript;
+    json summary_messages = json::array({
+        json{{"role", "system"}, {"content", "你是对话压缩助手，只输出压缩后的摘要正文。"}},
+        json{{"role", "user"}, {"content", request}}
+    });
+    json response = client_->chat(summary_messages, json::array(), {});
+    ++usage_.requests;
+    record_usage(response);
+    const std::string summary = response.contains("content") && response.at("content").is_string() ? response.at("content").get<std::string>() : "";
+    if (trim(summary).empty()) throw AgentError("模型没有返回摘要内容，历史未修改。");
+    json compacted = json::array();
+    compacted.push_back(messages_[0]);
+    compacted.push_back(json{{"role", "user"}, {"content", "以下是此前对话的压缩摘要（由 /compact 生成），请在此基础上继续对话：\n\n" + summary}});
+    compacted.push_back(json{{"role", "assistant"}, {"content", "明白，我已了解此前进展，会基于摘要继续。"}});
+    messages_ = std::move(compacted);
+    return summary;
 }
 
 std::string Agent::call_tool(const std::string& name, const json& arguments) {
@@ -125,9 +372,14 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
         }
         if (name == "read_file") return read_file(arguments);
         if (name == "write_file") return write_file(arguments);
+        if (name == "edit_file") return edit_file(arguments);
         if (name == "list_directory") return list_directory(arguments);
         if (name == "make_directory") return make_directory(arguments);
+        if (name == "glob") return glob_files(arguments);
+        if (name == "grep") return grep_files(arguments);
         return dump_json(json_error("未知工具：" + name, "unknown_tool"));
+    } catch (const CancelledByUser&) {
+        throw;
     } catch (const OperationCancelled& error) {
         return dump_json(json_error(error.what(), "cancelled"));
     } catch (const AgentError& error) {
@@ -141,27 +393,65 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
     }
 }
 
+fs::path Agent::authorize_path(const std::string& value, const std::string& access, const fs::path& cwd) {
+    return permissions_.authorize_path(workspace_, value, access, cwd);
+}
+
 std::string Agent::read_file(const json& arguments) {
-    const fs::path path = workspace_.authorize(arguments.at("path").get<std::string>(), "read");
+    const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "read");
     if (!fs::is_regular_file(path)) throw AgentError("文件不存在或不是普通文件：" + path_text(path));
-    const int max_chars = std::max(1, std::min(arguments.value("max_chars", 30000), 100000));
+    const int max_chars = std::max(1, std::min(arguments.value("max_chars", 30000), 200000));
+    const int offset = std::max(1, arguments.value("offset", 1));
+    const int limit = std::max(0, arguments.value("limit", 0));
     const std::string content = read_text_file(path);
+    int total_lines = 0;
+    if (!content.empty()) {
+        total_lines = static_cast<int>(std::count(content.begin(), content.end(), '\n'));
+        if (content.back() != '\n') ++total_lines;
+    }
+    std::string selected;
+    int start_line = 1;
+    int end_line = total_lines;
+    if (offset > 1 || limit > 0) {
+        if (total_lines > 0) {
+            start_line = std::min(offset, total_lines);
+            end_line = limit > 0 ? std::min(total_lines, start_line + limit - 1) : total_lines;
+            selected = extract_lines(content, start_line, end_line);
+        }
+    } else {
+        selected = content;
+    }
     bool truncated = false;
-    const std::string selected = utf8_prefix(content, static_cast<std::size_t>(max_chars), truncated);
-    return dump_json({{"path", path_text(path)}, {"content", selected}, {"truncated", truncated}, {"size_bytes", fs::file_size(path)}});
+    const std::string text = utf8_prefix(selected, static_cast<std::size_t>(max_chars), truncated);
+    return dump_json({
+        {"path", path_text(path)}, {"content", text}, {"truncated", truncated},
+        {"size_bytes", fs::file_size(path)}, {"start_line", start_line}, {"end_line", end_line}, {"total_lines", total_lines}
+    });
 }
 
 std::string Agent::write_file(const json& arguments) {
-    const fs::path path = workspace_.authorize(arguments.at("path").get<std::string>(), "write");
+    const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "write");
     const std::string content = arguments.at("content").get<std::string>();
     const bool append = arguments.value("append", false);
     if (content.size() > 2'000'000) throw std::invalid_argument("单次 write_file 内容不能超过 2,000,000 字符。");
     if (fs::exists(path) && fs::is_directory(path)) throw AgentError("目标是目录：" + path_text(path));
     const bool existed = fs::exists(path);
-    if (existed && std::find(config_.safety.confirm_categories.begin(), config_.safety.confirm_categories.end(), "overwrite") != config_.safety.confirm_categories.end()) {
-        const std::vector<Risk> risks{{"overwrite", "覆盖或追加已有文件", "目标已存在：" + path_text(path)}};
-        const std::string description = "即将" + std::string(append ? "追加到" : "覆盖") + "已有文件：\n" + path_text(path);
-        if (!confirmer_(description, risks)) throw OperationCancelled("用户拒绝了文件写入；文件未修改。");
+    if (existed && !permissions_.overwrite_allowed(path)) {
+        PermissionRequest request;
+        request.kind = "overwrite";
+        request.title = append ? "追加到已有文件" : "覆盖已有文件";
+        request.detail = path_text(path);
+        request.reasons = {"目标文件已存在"};
+        request.risks = {Risk{"overwrite", "覆盖或追加已有文件", "目标已存在：" + path_text(path)}};
+        const std::string rule = "overwrite:" + path_text(path);
+        request.session_rules = {rule};
+        request.always_rules = {rule};
+        request.remember_label = "允许覆盖该文件：" + path_text(path);
+        request.judge_context = "当前工作区：\n" + workspace_.describe();
+        const PermissionResult result = permissions_.request(request);
+        if (!result.allowed) {
+            throw OperationCancelled(result.comment.empty() ? "用户拒绝了文件写入；文件未修改。" : "用户拒绝了文件写入：" + result.comment + "；文件未修改。");
+        }
     }
     fs::create_directories(path.parent_path());
     if (append) {
@@ -170,27 +460,49 @@ std::string Agent::write_file(const json& arguments) {
         stream.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!stream) throw AgentError("追加文件失败：" + path_text(path));
     } else {
-        wchar_t temporary_buffer[MAX_PATH];
-        if (GetTempFileNameW(path.parent_path().c_str(), L"cmd", 0, temporary_buffer) == 0) {
-            throw AgentError(windows_last_error("无法创建临时文件"));
-        }
-        const fs::path temporary(temporary_buffer);
-        try {
-            write_text_file(temporary, content);
-            if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                throw AgentError(windows_last_error("无法替换目标文件"));
-            }
-        } catch (...) {
-            std::error_code ignored;
-            fs::remove(temporary, ignored);
-            throw;
-        }
+        atomic_write_file(path, content);
     }
     return dump_json({{"path", path_text(path)}, {"written_chars", content.size()}, {"append", append}, {"overwritten", existed && !append}});
 }
 
+std::string Agent::edit_file(const json& arguments) {
+    const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "write");
+    if (!fs::is_regular_file(path)) throw AgentError("要编辑的文件不存在：" + path_text(path) + "；新建文件请使用 write_file。");
+    const std::string old_string = arguments.at("old_string").get<std::string>();
+    const std::string new_string = arguments.at("new_string").get<std::string>();
+    const bool replace_all = arguments.value("replace_all", false);
+    if (old_string.empty()) throw std::invalid_argument("old_string 不能为空；要新建或整体重写文件请使用 write_file。");
+    if (old_string == new_string) throw std::invalid_argument("old_string 与 new_string 相同，无需修改。");
+    const std::string original = read_text_file(path);
+    std::vector<std::size_t> positions;
+    std::size_t search_from = 0;
+    while (true) {
+        const std::size_t found = original.find(old_string, search_from);
+        if (found == std::string::npos) break;
+        positions.push_back(found);
+        search_from = found + old_string.size();
+    }
+    if (positions.empty()) {
+        throw AgentError("未找到 old_string 匹配的文本，文件未修改；请先用 read_file 确认当前内容（空白与换行需逐字符一致）。");
+    }
+    if (positions.size() > 1 && !replace_all) {
+        throw AgentError("old_string 匹配到 " + std::to_string(positions.size()) + " 处，无法确定替换哪一处；请提供更多上下文，或设置 replace_all=true。文件未修改。");
+    }
+    std::string updated;
+    updated.reserve(original.size() + new_string.size() * positions.size());
+    std::size_t cursor = 0;
+    for (std::size_t position : positions) {
+        updated.append(original, cursor, position - cursor);
+        updated += new_string;
+        cursor = position + old_string.size();
+    }
+    updated.append(original, cursor, std::string::npos);
+    atomic_write_file(path, updated);
+    return dump_json({{"path", path_text(path)}, {"replaced", positions.size()}, {"replace_all", replace_all}, {"bytes_before", original.size()}, {"bytes_after", updated.size()}});
+}
+
 std::string Agent::list_directory(const json& arguments) {
-    const fs::path path = workspace_.authorize(arguments.at("path").get<std::string>(), "read");
+    const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "read");
     if (!fs::is_directory(path)) throw AgentError("不是有效目录：" + path_text(path));
     const int limit = std::max(1, std::min(arguments.value("limit", 200), 1000));
     std::vector<fs::directory_entry> entries;
@@ -220,9 +532,144 @@ std::string Agent::list_directory(const json& arguments) {
 }
 
 std::string Agent::make_directory(const json& arguments) {
-    const fs::path path = workspace_.authorize(arguments.at("path").get<std::string>(), "write");
+    const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "write");
     fs::create_directories(path);
     return dump_json({{"path", path_text(path)}, {"created", true}});
+}
+
+std::string Agent::glob_files(const json& arguments) {
+    const std::string pattern = normalize_pattern(trim(arguments.at("pattern").get<std::string>()));
+    if (pattern.empty()) throw std::invalid_argument("pattern 不能为空。");
+    const fs::path root = authorize_path(arguments.value("path", "."), "read");
+    if (!fs::is_directory(root)) throw AgentError("不是有效目录：" + path_text(root));
+    const int limit = std::max(1, std::min(arguments.value("limit", 200), 2000));
+    std::vector<std::string> matches;
+    bool truncated = false;
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error)) {
+        if (it->is_directory()) {
+            if (is_ignored_dir(it->path().filename().wstring())) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file()) continue;
+        const std::string relative = relative_generic(it->path(), root);
+        if (!glob_match(pattern, relative)) continue;
+        if (static_cast<int>(matches.size()) >= limit) { truncated = true; break; }
+        matches.push_back(relative);
+    }
+    std::sort(matches.begin(), matches.end(), [](const std::string& left, const std::string& right) { return lower_ascii(left) < lower_ascii(right); });
+    return dump_json({{"path", path_text(root)}, {"pattern", pattern}, {"matches", matches}, {"count", matches.size()}, {"truncated", truncated}});
+}
+
+std::string Agent::grep_files(const json& arguments) {
+    const std::string pattern = arguments.at("pattern").get<std::string>();
+    if (pattern.empty()) throw std::invalid_argument("pattern 不能为空。");
+    const bool ignore_case = arguments.value("ignore_case", false);
+    const std::string include = normalize_pattern(trim(arguments.value("include", "")));
+    const int max_results = std::max(1, std::min(arguments.value("max_results", 100), 1000));
+    const fs::path root = authorize_path(arguments.value("path", "."), "read");
+    std::regex::flag_type flags = std::regex_constants::ECMAScript | std::regex_constants::optimize;
+    if (ignore_case) flags |= std::regex_constants::icase;
+    std::regex expression;
+    try {
+        expression = std::regex(pattern, flags);
+    } catch (const std::regex_error& error) {
+        throw AgentError(std::string("无效的正则表达式：") + error.what());
+    }
+    json matches = json::array();
+    bool truncated = false;
+    auto search_file = [&](const fs::path& file, const std::string& display) {
+        std::error_code size_error;
+        const auto size = fs::file_size(file, size_error);
+        if (size_error || size > 2 * 1024 * 1024) return;
+        std::string content;
+        try {
+            content = read_text_file(file);
+        } catch (const std::exception&) {
+            return;
+        }
+        if (content.find('\0') != std::string::npos) return;
+        std::size_t begin = 0;
+        int line_number = 1;
+        while (begin <= content.size() && static_cast<int>(matches.size()) < max_results) {
+            std::size_t end = content.find('\n', begin);
+            if (end == std::string::npos) end = content.size();
+            std::string line = content.substr(begin, end - begin);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (std::regex_search(line, expression)) {
+                bool cut = false;
+                const std::string preview = utf8_prefix(trim(line), 300, cut);
+                matches.push_back({{"file", display}, {"line", line_number}, {"text", preview + (cut ? "…" : "")}});
+            }
+            if (end == content.size()) break;
+            begin = end + 1;
+            ++line_number;
+        }
+    };
+    std::error_code error;
+    if (fs::is_regular_file(root)) {
+        search_file(root, path_text(root.filename()));
+    } else if (fs::is_directory(root)) {
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error)) {
+            if (truncated) break;
+            if (it->is_directory()) {
+                if (is_ignored_dir(it->path().filename().wstring())) it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file()) continue;
+            const std::string relative = relative_generic(it->path(), root);
+            if (!include.empty()) {
+                const bool has_slash = include.find('/') != std::string::npos;
+                const std::string candidate = has_slash ? relative : path_text(it->path().filename());
+                if (!glob_match(include, candidate)) continue;
+            }
+            const int before = static_cast<int>(matches.size());
+            search_file(it->path(), relative);
+            if (static_cast<int>(matches.size()) >= max_results && static_cast<int>(matches.size()) > before) truncated = true;
+        }
+    } else {
+        throw AgentError("路径不存在：" + path_text(root));
+    }
+    return dump_json({{"pattern", pattern}, {"path", path_text(root)}, {"matches", matches}, {"count", matches.size()}, {"truncated", truncated}});
+}
+
+void Agent::trim_history() {
+    const int limit = config_.agent.max_history_chars;
+    if (limit <= 0 || messages_.size() <= 3) return;
+    auto total_chars = [&]() {
+        std::size_t total = 0;
+        for (const json& message : messages_) {
+            if (message.contains("content") && message.at("content").is_string()) total += message.at("content").get_ref<const std::string&>().size();
+            if (message.contains("tool_calls")) total += dump_json(message.at("tool_calls")).size();
+            total += 32;
+        }
+        return total;
+    };
+    int dropped = 0;
+    while (static_cast<int>(total_chars()) > limit) {
+        // messages_[0] 是系统提示，messages_[1] 起是最早一轮对话；找到下一条 user 消息的位置，
+        // 删除 [1, second_user) 之间的整轮旧消息，让第二条 user 消息成为新的最早一轮。
+        std::size_t second_user = 0;
+        for (std::size_t index = 2; index < messages_.size(); ++index) {
+            if (messages_[index].value("role", "") == "user") { second_user = index; break; }
+        }
+        if (second_user <= 1) break;
+        dropped += static_cast<int>(second_user - 1);
+        messages_.erase(messages_.begin() + 1, messages_.begin() + static_cast<std::ptrdiff_t>(second_user));
+        if (messages_.size() > 1 && messages_[1].value("role", "") == "user" && messages_[1].at("content").is_string()) {
+            std::string content = messages_[1].at("content").get<std::string>();
+            if (!content.starts_with("（更早的")) {
+                messages_[1]["content"] = "（更早的 " + std::to_string(dropped) + " 条历史消息因长度限制已省略）\n" + content;
+            }
+        }
+    }
+}
+
+void Agent::record_usage(const json& message) {
+    if (!message.contains("_usage") || !message.at("_usage").is_object()) return;
+    const json& usage = message.at("_usage");
+    if (usage.contains("prompt_tokens") && usage.at("prompt_tokens").is_number()) usage_.prompt_tokens += usage.at("prompt_tokens").get<long long>();
+    if (usage.contains("completion_tokens") && usage.at("completion_tokens").is_number()) usage_.completion_tokens += usage.at("completion_tokens").get<long long>();
 }
 
 std::string Agent::system_prompt() const {
@@ -233,16 +680,38 @@ std::string Agent::system_prompt() const {
         if (!allowed_text.empty()) allowed_text += ", ";
         allowed_text += item;
     }
-    return "你是 CMDAgent，一个运行在 Windows CMD/PowerShell 中的命令行 Agent。\n"
-        "你的目标是通过多轮工具调用完成用户任务，而不是只给出操作建议。\n\n工作规则：\n"
-        "1. 根据工具返回的退出码、stdout、stderr 继续检查和迭代，直到任务完成或确实受阻。\n"
-        "2. 所有文件与命令必须通过提供的工具执行，不得声称已经执行未实际调用的操作。\n"
-        "3. 遵守工作区读写范围、命令允许列表和确认机制。不得尝试绕过权限或诱导用户放行不必要的高危操作。\n"
-        "4. 高危操作被拒绝后，尊重决定并尝试非破坏性替代方案。\n"
-        "5. 命令失败时分析原因并修正；达到停止条件时明确说明。\n"
-        "6. 最终回答使用简体中文，简洁列出结果、修改和验证情况。\n\n"
-        "当前模型：" + config_.api.model + "\n默认 Shell：" + config_.commands.default_shell + "\n允许命令：" + allowed_text +
-        "\n工作区：\n" + workspace_.describe() + "\n\nSkill 能力上下文：\n" + skills_.prompt_context();
+    std::string mode_rule;
+    switch (permissions_.mode()) {
+        case PermissionMode::Full:
+            mode_rule = "完全权限（full）——所有命令与路径访问都会直接执行，不再询问用户；仍应避免不必要的破坏性操作。";
+            break;
+        case PermissionMode::Smart:
+            mode_rule = "智能审批（smart）——只读与低风险操作直接放行；需要授权时先由审批模型判断，审批拒绝时再询问用户。";
+            break;
+        default:
+            mode_rule = "询问授权（ask）——安全操作直接放行；风险命令、不在允许列表中的命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
+    }
+    std::string prompt =
+        "你是 CMDAgent，一个运行在 Windows 上的命令行 AI 助手，通过多轮工具调用自主完成用户任务。\n"
+        "当前日期：" + local_time_string("%Y-%m-%d") + "\n"
+        "工作目录：" + path_text(workspace_.primary_root().path) + "\n"
+        "默认 Shell：" + config_.commands.default_shell + "\n"
+        "权限模式：" + mode_rule + "\n\n"
+        "可用工具：run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep。\n"
+        "工作规则：\n"
+        "1. 通过工具实际执行操作，再根据退出码、stdout、stderr 和工具结果继续迭代，直到任务完成或确实受阻；不得声称执行过未实际调用的操作。\n"
+        "2. 修改已有文件优先使用 edit_file 做精确替换（old_string 需唯一匹配）；新建或整体重写再用 write_file；覆盖已有文件需要用户确认。\n"
+        "3. 查找文件用 glob（支持 *、**、? 通配符）；搜索文本内容用 grep（正则）；读取大文件用 read_file 的 offset/limit。\n"
+        "4. 工具返回 cancelled 说明用户拒绝或取消了该操作：尊重用户决定，不要重复提交相同的被拒操作，可尝试非破坏性替代方案或说明原因。\n"
+        "5. 不要尝试绕过权限检查；需要更大权限时向用户说明理由。\n"
+        "6. 命令失败时分析原因并修正；达到迭代上限时明确说明进展与剩余工作。\n"
+        "7. 最终回答使用简体中文，简洁列出结果、修改的文件与验证情况。\n\n"
+        "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：" + allowed_text + "\n\n"
+        "工作区：\n" + workspace_.describe() + "\n";
+    const std::string& context = project_context();
+    if (!context.empty()) prompt += "\n项目说明（" + project_context_source_ + "）：\n" + context + "\n";
+    prompt += "\nSkill 能力上下文：\n" + skills_.prompt_context();
+    return prompt;
 }
 
 void Agent::emit(const std::string& event, const json& data) const {

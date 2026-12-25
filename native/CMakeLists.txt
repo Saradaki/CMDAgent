@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CMDAgentNative VERSION 0.1.0 LANGUAGES CXX)
+project(CMDAgentNative VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ set(CMDAGENT_SOURCES
     src/executor.cpp
     src/client.cpp
     src/agent.cpp
+    src/session.cpp
     src/cli.cpp
     src/bootstrap.cpp
 )
