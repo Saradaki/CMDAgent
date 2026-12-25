@@ -10,6 +10,8 @@ const char* permission_mode_label(PermissionMode mode);
 std::optional<PermissionMode> parse_permission_mode(const std::string& text);
 
 struct ApiConfig {
+    // 当前生效的供应商名称与连接参数（由当前 ProviderConfig 同步得到）。
+    std::string provider;
     std::string api_key;
     std::string api_key_env = "CMDAGENT_API_KEY";
     std::string base_url = "https://api.openai.com/v1";
@@ -22,6 +24,34 @@ struct ApiConfig {
     std::vector<std::string> recent_models;
     std::string resolved_api_key() const;
 };
+
+// 一个模型供应商（OpenAI 兼容接口）。未填写的连接参数继承顶层 api 段的默认值。
+struct ProviderConfig {
+    std::string name;
+    std::string base_url;
+    std::string api_key;
+    std::string api_key_env = "CMDAGENT_API_KEY";
+    int timeout = 120;
+    int max_tokens = 4096;
+    std::optional<double> temperature = 0.2;
+    int max_retries = 2;
+    std::map<std::string, std::string> extra_headers;
+    // 预置模型列表：配置后无需联网也能在 /models 与 /model 里看到并切换这些模型。
+    std::vector<std::string> models;
+    // 该供应商上次使用的模型（切换供应商时自动恢复）。
+    std::string last_model;
+    std::string resolved_api_key() const;
+};
+
+struct ModelSelection {
+    std::string provider;
+    std::string model;
+};
+
+// 统一的模型显示名：[供应商名] 模型名
+std::string format_model_label(const std::string& provider, const std::string& model);
+// 从 base_url 推导默认供应商名（如 https://api.openai.com/v1 -> openai）。
+std::string derive_provider_name(const std::string& base_url);
 
 struct AgentConfig {
     int max_iterations = 16;
@@ -88,6 +118,7 @@ struct AppConfig {
     fs::path path;
     json data;
     ApiConfig api;
+    std::vector<ProviderConfig> providers;
     AgentConfig agent;
     std::vector<WorkspaceRoot> workspaces;
     CommandPolicy commands;
@@ -100,7 +131,18 @@ struct AppConfig {
 
     fs::path base_dir() const { return path.parent_path(); }
     fs::path resolve_path(const std::string& value) const;
+    const ProviderConfig* find_provider(const std::string& name) const;
+    ProviderConfig* find_provider(const std::string& name);
+    // 基于指定供应商的连接参数构造一份 ApiConfig（用于访问该供应商的 /models、chat 或智能审批模型）。
+    ApiConfig api_config_for(const ProviderConfig& provider, const std::string& model = "") const;
+    std::string active_model_label() const;
+    // 解析模型引用：支持 "[供应商] 模型"、"供应商:模型"、"模型ID"（按当前供应商、各供应商预置列表、最近记录推断）。
+    ModelSelection parse_model_selection(const std::string& text) const;
+    // 切换当前供应商与模型（同步连接参数、记录最近模型与供应商 last_model）。
+    void select_model(const std::string& provider, const std::string& model);
     void set_model(const std::string& model);
+    // 切换当前供应商，恢复该供应商上次使用的模型（没有则用预置列表第一个模型）。
+    void switch_provider(const std::string& name);
     // 把内存中的配置写回 data 并落盘，返回是否写入成功（不抛异常）。
     bool persist();
     bool save() const;

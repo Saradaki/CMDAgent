@@ -115,15 +115,17 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     config.set_model("vendor/model-a");
     config.set_model("vendor/model-b");
     config.set_model("vendor/model-a");
-    check(config.api.recent_models.size() == 3 && config.api.recent_models[0] == "vendor/model-a" &&
-          config.api.recent_models[1] == "vendor/model-b" && config.api.recent_models[2] == "gpt-4o-mini",
-          "最近模型去重并前插，初始模型保留在历史中");
+    check(config.api.recent_models.size() == 3 && config.api.recent_models[0] == "[openai] vendor/model-a" &&
+          config.api.recent_models[1] == "[openai] vendor/model-b" && config.api.recent_models[2] == "[openai] gpt-4o-mini",
+          "最近模型去重并前插，初始模型保留在历史中（统一 [供应商] 模型 格式）");
     config.permissions.always_allow = {"cmd:whoami"};
     config.ui.show_reasoning = false;
     config.ui.command_window = false;
     check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
-    check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 3, "模型与最近模型持久化");
+    check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 3 &&
+          reloaded.api.recent_models.front() == "[openai] vendor/model-a" && reloaded.active_model_label() == "[openai] vendor/model-a",
+          "模型与最近模型持久化");
     check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
     check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
@@ -140,22 +142,22 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
           parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && parsed.ui.command_window,
           "不含新配置段的旧配置保持兼容");
-    check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == parsed.api.model,
-          "旧配置缺少 recent_models 时补入当前模型");
+    check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == "[openai] " + parsed.api.model,
+          "旧配置缺少 recent_models 时补入当前模型（[供应商] 模型 格式）");
 
     // 旧版 recent_models 可能不含当前模型或含重复/空项：加载时规范化为当前模型置顶、去重、非空。
     json messy = default_config_data(workspace, workspace / L"skills");
     messy["api"]["model"] = "vendor/model-c";
     messy["api"]["recent_models"] = json::array({"vendor/model-a", "vendor/model-b", "vendor/model-a", ""});
     AppConfig normalized = AppConfig::from_json(base / L"messy.json", messy);
-    check(normalized.api.recent_models.size() == 3 && normalized.api.recent_models[0] == "vendor/model-c" &&
-          normalized.api.recent_models[1] == "vendor/model-a" && normalized.api.recent_models[2] == "vendor/model-b",
+    check(normalized.api.recent_models.size() == 3 && normalized.api.recent_models[0] == "[openai] vendor/model-c" &&
+          normalized.api.recent_models[1] == "[openai] vendor/model-a" && normalized.api.recent_models[2] == "[openai] vendor/model-b",
           "加载配置时规范化 recent_models：当前模型置顶、保留历史并去重");
     json current_first = default_config_data(workspace, workspace / L"skills");
     current_first["api"]["model"] = "vendor/model-a";
     current_first["api"]["recent_models"] = json::array({"vendor/model-a", "vendor/model-b"});
     AppConfig kept = AppConfig::from_json(base / L"kept.json", current_first);
-    check(kept.api.recent_models.size() == 2 && kept.api.recent_models[0] == "vendor/model-a" && kept.api.recent_models[1] == "vendor/model-b",
+    check(kept.api.recent_models.size() == 2 && kept.api.recent_models[0] == "[openai] vendor/model-a" && kept.api.recent_models[1] == "[openai] vendor/model-b",
           "当前模型已在首位时保留其余最近模型");
 
     const std::vector<ModelInfo> matched = filter_models({
@@ -772,6 +774,141 @@ void test_app_layout(const fs::path& base) {
     set_env(L"CMDAGENT_NATIVE_CONFIG", previous_config);
 }
 
+void test_multi_provider(const fs::path& base, const fs::path& workspace) {
+    auto throws_config_error = [](const std::function<void()>& action) {
+        try { action(); } catch (const ConfigError&) { return true; } catch (...) { return false; }
+        return false;
+    };
+
+    json data = default_config_data(workspace, workspace / L"skills");
+    data["api"]["provider"] = "openai";
+    data["api"]["model"] = "gpt-4o-mini";
+    data["api"]["timeout"] = 77;
+    data["api"]["recent_models"] = json::array({"[ghost] ghost-model", "deepseek-chat", "gpt-4o-mini", "[openai] gpt-4o-mini"});
+    data["providers"] = json::array({
+        {{"name", "openai"}, {"base_url", "https://api.openai.com/v1"}, {"api_key", "sk-openai"}, {"api_key_env", "TEST_OPENAI_KEY"},
+         {"models", {"gpt-4o-mini", "gpt-4o"}}},
+        {{"name", "deepseek"}, {"base_url", "https://api.deepseek.com/v1/"}, {"api_key", "sk-deepseek"}, {"api_key_env", "TEST_DEEPSEEK_KEY"},
+         {"models", {"deepseek-chat", "deepseek-reasoner"}}},
+        {{"name", "local"}, {"base_url", "http://127.0.0.1:11434/v1"}, {"models", {"qwen2.5"}}}
+    });
+    AppConfig config = AppConfig::from_json(base / L"multi.json", data);
+    check(config.providers.size() == 3 && config.api.provider == "openai" && config.active_model_label() == "[openai] gpt-4o-mini",
+          "多供应商加载并统一显示为 [供应商名] 模型名");
+    check(config.api.api_key == "sk-openai" && config.api.api_key_env == "TEST_OPENAI_KEY" && config.api.timeout == 77,
+          "当前供应商连接参数同步到 api");
+    check(config.providers[1].base_url == "https://api.deepseek.com/v1", "供应商 base_url 末尾斜杠被规范化");
+    check(config.providers[2].api_key.empty() && config.providers[2].api_key_env == "CMDAGENT_API_KEY",
+          "显式供应商不继承顶层 api_key，但继承其余默认连接参数");
+    check(config.providers[2].timeout == 77, "显式供应商继承顶层 api.timeout 默认值");
+    check(config.api.recent_models.size() == 2 && config.api.recent_models[0] == "[openai] gpt-4o-mini" &&
+          config.api.recent_models[1] == "[openai] deepseek-chat",
+          "recent_models 规范化：丢弃未知供应商、旧裸模型名归入当前供应商、去重并带供应商前缀");
+
+    const ModelSelection by_label = config.parse_model_selection("[deepseek] deepseek-reasoner");
+    check(by_label.provider == "deepseek" && by_label.model == "deepseek-reasoner", "模型解析支持 [供应商] 模型名");
+    const ModelSelection by_case_label = config.parse_model_selection("[DeepSeek] deepseek-chat");
+    check(by_case_label.provider == "deepseek" && by_case_label.model == "deepseek-chat", "模型解析的供应商名称大小写不敏感并规范化为配置名称");
+    const ModelSelection by_colon = config.parse_model_selection("local: qwen2.5");
+    check(by_colon.provider == "local" && by_colon.model == "qwen2.5", "模型解析支持 供应商:模型名");
+    const ModelSelection bare_unique = config.parse_model_selection("deepseek-chat");
+    check(bare_unique.provider == "deepseek" && bare_unique.model == "deepseek-chat", "裸模型名匹配其他供应商预置模型（唯一命中）");
+    const ModelSelection bare_current = config.parse_model_selection("gpt-4o");
+    check(bare_current.provider == "openai" && bare_current.model == "gpt-4o", "裸模型名优先匹配当前供应商预置模型");
+    const ModelSelection bare_fallback = config.parse_model_selection("brand-new-model");
+    check(bare_fallback.provider == "openai" && bare_fallback.model == "brand-new-model", "未知裸模型名归入当前供应商");
+    check(throws_config_error([&]() { config.parse_model_selection("[missing] foo"); }) &&
+          throws_config_error([&]() { config.parse_model_selection("[openai]"); }) &&
+          throws_config_error([&]() { config.parse_model_selection("   "); }),
+          "非法 [供应商] 模型名抛出 ConfigError");
+
+    config.select_model("deepseek", "deepseek-chat");
+    check(config.api.provider == "deepseek" && config.api.model == "deepseek-chat" && config.api.base_url == "https://api.deepseek.com/v1" &&
+          config.api.api_key == "sk-deepseek" && config.api.api_key_env == "TEST_DEEPSEEK_KEY" && config.active_model_label() == "[deepseek] deepseek-chat",
+          "select_model 切换供应商并同步连接参数与显示标签");
+    check(config.providers[0].last_model == "gpt-4o-mini" && config.providers[1].last_model == "deepseek-chat", "select_model 记录各供应商 last_model");
+    check(config.api.recent_models.front() == "[deepseek] deepseek-chat" && config.api.recent_models[1] == "[openai] gpt-4o-mini",
+          "select_model 以 [供应商] 模型 格式写入最近模型并去重");
+
+    config.set_model("qwen2.5");
+    check(config.api.provider == "local" && config.api.model == "qwen2.5" && config.api.base_url == "http://127.0.0.1:11434/v1" && config.api.api_key.empty(),
+          "set_model 裸模型名自动切换到唯一匹配的供应商");
+    config.set_model("[openai] gpt-4o");
+    check(config.api.provider == "openai" && config.api.model == "gpt-4o", "set_model 支持 [供应商] 模型名");
+    config.set_model("deepseek:deepseek-reasoner");
+    check(config.api.provider == "deepseek" && config.api.model == "deepseek-reasoner", "set_model 支持 供应商:模型名");
+
+    config.switch_provider("openai");
+    check(config.api.provider == "openai" && config.api.model == "gpt-4o", "switch_provider 恢复目标供应商上次使用的模型");
+    config.switch_provider("deepseek");
+    check(config.api.provider == "deepseek" && config.api.model == "deepseek-reasoner", "switch_provider 恢复 deepseek 的 last_model");
+    config.switch_provider("LOCAL");
+    check(config.api.provider == "local" && config.api.model == "qwen2.5", "switch_provider 名称大小写不敏感并恢复 local 模型");
+    check(throws_config_error([&]() { config.switch_provider("nope"); }), "switch_provider 未知供应商抛出 ConfigError");
+
+    const ApiConfig local_api = config.api_config_for(*config.find_provider("local"), "qwen2.5-max");
+    check(local_api.provider == "local" && local_api.base_url == "http://127.0.0.1:11434/v1" && local_api.model == "qwen2.5-max" &&
+          local_api.api_key.empty() && local_api.timeout == 77 && local_api.recent_models.empty(),
+          "api_config_for 为各供应商构造独立连接参数");
+    const ApiConfig deepseek_api = config.api_config_for(*config.find_provider("deepseek"));
+    check(deepseek_api.provider == "deepseek" && deepseek_api.model == "deepseek-reasoner" && deepseek_api.api_key == "sk-deepseek" &&
+          deepseek_api.base_url == "https://api.deepseek.com/v1", "api_config_for 默认使用供应商 last_model");
+
+    config.permissions.mode = PermissionMode::Smart;
+    config.permissions.smart_model = "[deepseek] deepseek-reasoner";
+    bool smart_ok = true;
+    try { PermissionManager permissions(config, Approver{}); } catch (...) { smart_ok = false; }
+    check(smart_ok, "智能审批 smart_model 支持 [供应商] 模型名");
+
+    check(config.persist(), "多供应商配置持久化成功");
+    AppConfig reloaded = load_config(config.path);
+    check(reloaded.providers.size() == 3 && reloaded.active_model_label() == "[local] qwen2.5" &&
+          reloaded.api.base_url == "http://127.0.0.1:11434/v1" && reloaded.api.api_key.empty(),
+          "多供应商配置持久化并重新加载保真");
+    check(reloaded.find_provider("deepseek") != nullptr && reloaded.find_provider("deepseek")->last_model == "deepseek-reasoner" &&
+          reloaded.find_provider("openai")->last_model == "gpt-4o" && reloaded.find_provider("openai")->api_key == "sk-openai",
+          "重新加载后各供应商独立保留密钥与 last_model");
+    check(reloaded.api.recent_models.size() >= 4 && reloaded.api.recent_models.front() == "[local] qwen2.5" &&
+          reloaded.api.recent_models[1] == "[deepseek] deepseek-reasoner" && reloaded.api.recent_models[2] == "[openai] gpt-4o",
+          "重新加载后 recent_models 保留各供应商历史并以当前模型置顶");
+
+    // 名称映射写法 + 顶层 api 缺省继承。
+    json mapped = default_config_data(workspace, workspace / L"skills");
+    mapped["api"]["provider"] = "deepseek";
+    mapped["api"]["model"] = "deepseek-chat";
+    mapped["api"]["recent_models"] = json::array({"[deepseek] deepseek-chat"});
+    mapped["providers"] = json{
+        {"DeepSeek", {{"base_url", "https://api.deepseek.com/v1"}, {"api_key", "map-deepseek"}}},
+        {"OpenAI", {{"base_url", "https://api.openai.com/v1"}, {"api_key", "map-openai"}}}
+    };
+    AppConfig map_config = AppConfig::from_json(base / L"mapped.json", mapped);
+    check(map_config.providers.size() == 2 && map_config.api.provider == "DeepSeek" && map_config.active_model_label() == "[DeepSeek] deepseek-chat" &&
+          map_config.providers[0].api_key == "map-deepseek" && map_config.providers[1].api_key == "map-openai",
+          "providers 支持 { 名称: {...} } 映射写法并规范化当前供应商名称");
+
+    json unknown_active = data;
+    unknown_active["api"]["provider"] = "ghost";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-active.json", unknown_active); }),
+          "api.provider 指向未知供应商时抛出 ConfigError");
+    json duplicated = data;
+    duplicated["providers"].push_back({{"name", "OPENAI"}, {"base_url", "https://api.openai.com/v1"}});
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-dup.json", duplicated); }),
+          "供应商名称重复（大小写不敏感）时抛出 ConfigError");
+    json no_url = data;
+    no_url["providers"][0].erase("base_url");
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-url.json", no_url); }), "供应商缺少 base_url 时抛出 ConfigError");
+    json bad_name = data;
+    bad_name["providers"][0]["name"] = "[openai]";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-name.json", bad_name); }), "供应商名称包含方括号时抛出 ConfigError");
+
+    // 空 providers 数组回退为顶层 api 合成的单一供应商。
+    json empty_providers = default_config_data(workspace, workspace / L"skills");
+    empty_providers["providers"] = json::array();
+    AppConfig fallback = AppConfig::from_json(base / L"empty-providers.json", empty_providers);
+    check(fallback.providers.size() == 1 && fallback.api.provider == "openai" && fallback.active_model_label() == "[openai] gpt-4o-mini",
+          "providers 为空时回退为顶层 api 的单一供应商");
+}
+
 TestEnv make_env() {
     TestEnv env;
     env.base = temporary_directory();
@@ -830,6 +967,10 @@ int main() {
     cmdagent::run_test("data and temp layout", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_app_layout(env.base);
+    });
+    cmdagent::run_test("multi provider", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_multi_provider(env.base, env.workspace);
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

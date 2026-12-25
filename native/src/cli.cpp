@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <future>
 
 #include "cmdagent/agent.hpp"
 #include "cmdagent/session.hpp"
@@ -538,32 +539,146 @@ bool prompt_line(const std::string& prompt, std::string& line) {
     return true;
 }
 
-// 注意：id 按值传入——调用方常直接传入 config.api.recent_models 里的引用，set_model 会重排该数组。
-bool select_model(AppConfig& config, std::string id) {
-    config.set_model(id);
-    const bool saved = config.persist();
-    out_line(green("✓ ") + "已切换模型：" + bold(id) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
-    return true;
+struct ModelEntry {
+    std::string provider;
+    std::string id;
+    std::string owned_by;
+};
+
+struct ProviderModelFetch {
+    std::string provider;
+    ApiConfig api;
+    std::vector<ModelInfo> models;
+    std::string error;
+};
+
+// 并发拉取所有已配置供应商的模型列表（每个供应商用各自 Base URL / API Key）。
+std::vector<ProviderModelFetch> fetch_provider_models(const AppConfig& config) {
+    std::vector<ProviderModelFetch> results;
+    results.reserve(config.providers.size());
+    for (const ProviderConfig& provider : config.providers) {
+        ProviderModelFetch item;
+        item.provider = provider.name;
+        item.api = config.api_config_for(provider);
+        results.push_back(std::move(item));
+    }
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(results.size());
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        tasks.push_back(std::async(std::launch::async, [&results, index]() {
+            try {
+                OpenAIClient client(results[index].api);
+                results[index].models = client.list_models();
+            } catch (const std::exception& error) {
+                results[index].error = error.what();
+            }
+        }));
+    }
+    for (auto& task : tasks) task.get();
+    return results;
 }
 
-// 分页浏览模型：n 下一页、p 上一页、/关键词 筛选、序号 选择、r 刷新、q 取消。
-bool browse_models(AppConfig& config, IApiClient& client, const std::string& initial_query, int page_size = 15) {
+// 汇总全部供应商模型：联网获取的模型 + 配置中预置的 models（去重），按供应商配置顺序分组、组内按名称排序。
+std::vector<ModelEntry> collect_model_entries(const AppConfig& config, std::vector<std::string>& errors) {
+    std::vector<ModelEntry> entries;
+    for (ProviderModelFetch& fetch : fetch_provider_models(config)) {
+        if (!fetch.error.empty()) errors.push_back("[" + fetch.provider + "] " + fetch.error);
+        const std::size_t begin = entries.size();
+        std::vector<std::string> seen;
+        auto add = [&](const std::string& id, const std::string& owned_by) {
+            const std::string clean = trim(id);
+            if (clean.empty()) return;
+            for (const std::string& existing : seen) if (iequals(existing, clean)) return;
+            seen.push_back(clean);
+            entries.push_back({fetch.provider, clean, owned_by});
+        };
+        for (const ModelInfo& model : fetch.models) add(model.id, model.owned_by);
+        if (const ProviderConfig* provider = config.find_provider(fetch.provider)) {
+            for (const std::string& id : provider->models) add(id, "");
+        }
+        std::sort(entries.begin() + static_cast<std::ptrdiff_t>(begin), entries.end(), [](const ModelEntry& left, const ModelEntry& right) {
+            const std::string a = lower_ascii(left.id);
+            const std::string b = lower_ascii(right.id);
+            if (a != b) return a < b;
+            return lower_ascii(left.owned_by) < lower_ascii(right.owned_by);
+        });
+    }
+    return entries;
+}
+
+std::vector<ModelEntry> filter_model_entries(const std::vector<ModelEntry>& entries, const std::string& query, int limit) {
+    std::vector<std::string> terms;
+    std::istringstream stream(query);
+    std::string term;
+    while (stream >> term) {
+        std::string cleaned;
+        for (char c : lower_ascii(term)) {
+            if (c != '[' && c != ']') cleaned.push_back(c);
+        }
+        if (!cleaned.empty()) terms.push_back(cleaned);
+    }
+    std::vector<ModelEntry> matched;
+    for (const ModelEntry& entry : entries) {
+        const std::string haystack = lower_ascii(entry.provider + " " + entry.id + " " + entry.owned_by);
+        if (std::all_of(terms.begin(), terms.end(), [&](const std::string& item) { return haystack.find(item) != std::string::npos; })) {
+            matched.push_back(entry);
+        }
+    }
+    if (limit > 0 && matched.size() > static_cast<std::size_t>(limit)) matched.resize(static_cast<std::size_t>(limit));
+    return matched;
+}
+
+bool is_current_model(const AppConfig& config, const ModelEntry& entry) {
+    return iequals(entry.provider, config.api.provider) && iequals(entry.id, config.api.model);
+}
+
+bool select_model(AppConfig& config, const std::string& provider, const std::string& model) {
+    try {
+        config.select_model(provider, model);
+        const bool saved = config.persist();
+        out_line(green("✓ ") + "已切换模型：" + bold(config.active_model_label()) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
+        return true;
+    } catch (const std::exception& error) {
+        out_line(red("切换模型失败：") + error.what());
+        return false;
+    }
+}
+
+// 按文本切换模型：支持 [供应商] 模型名、供应商:模型名、模型 ID（自动推断供应商）。
+bool select_model(AppConfig& config, std::string input) {
+    try {
+        const ModelSelection selection = config.parse_model_selection(input);
+        return select_model(config, selection.provider, selection.model);
+    } catch (const std::exception& error) {
+        out_line(red("切换模型失败：") + error.what());
+        return false;
+    }
+}
+
+// 分页浏览模型：n 下一页、p 上一页、/关键词 筛选（可匹配供应商名）、序号 选择、r 刷新、q 取消。
+bool browse_models(AppConfig& config, const std::string& initial_query, int page_size = 15) {
+    auto clear_line = []() {
+        if (stdout_is_console()) out("\r\x1b[2K");
+        else out("\n");
+    };
     out(dim("正在获取模型列表…"));
-    std::vector<ModelInfo> all = client.list_models();
-    out("\r\x1b[2K");
+    std::vector<std::string> fetch_errors;
+    std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
+    clear_line();
+    for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
     if (all.empty()) {
-        out_line(yellow("供应商返回的模型列表为空。"));
+        out_line(yellow("没有可用模型（未配置预置模型，且供应商 /models 请求失败或返回为空）。"));
         return false;
     }
     std::string filter = trim(initial_query);
     std::size_t page = 0;
     bool positioned = false;
     while (true) {
-        const std::vector<ModelInfo> matched = filter_models(all, filter, 0);
+        const std::vector<ModelEntry> matched = filter_model_entries(all, filter, 0);
         if (!positioned) {
             positioned = true;
             for (std::size_t index = 0; index < matched.size(); ++index) {
-                if (iequals(matched[index].id, config.api.model)) { page = index / static_cast<std::size_t>(page_size); break; }
+                if (is_current_model(config, matched[index])) { page = index / static_cast<std::size_t>(page_size); break; }
             }
         }
         const std::size_t total_pages = matched.empty() ? 1 : (matched.size() + static_cast<std::size_t>(page_size) - 1) / static_cast<std::size_t>(page_size);
@@ -571,22 +686,23 @@ bool browse_models(AppConfig& config, IApiClient& client, const std::string& ini
         const std::size_t begin = page * static_cast<std::size_t>(page_size);
         const std::size_t end = std::min(matched.size(), begin + static_cast<std::size_t>(page_size));
         out("\n");
-        std::string header = bold("模型列表") + dim(" · 共 " + std::to_string(matched.size()) + " 个");
+        std::string header = bold("模型列表") + dim(" · 共 " + std::to_string(matched.size()) + " 个 · 来自 " + std::to_string(config.providers.size()) + " 个供应商");
         if (!filter.empty()) header += dim(" · 筛选 “" + filter + "”");
         header += dim(" · 第 " + std::to_string(page + 1) + "/" + std::to_string(total_pages) + " 页");
         out_line(header);
         for (std::size_t index = begin; index < end; ++index) {
             char number[24];
             std::snprintf(number, sizeof(number), "%4zu.", index + 1);
-            std::string row = dim(number) + " " + matched[index].id;
-            if (!matched[index].owned_by.empty()) row += dim("  [" + matched[index].owned_by + "]");
-            if (iequals(matched[index].id, config.api.model)) row += "  " + green("← 当前");
+            const ModelEntry& entry = matched[index];
+            std::string row = dim(number) + " " + cyan("[" + entry.provider + "]") + " " + entry.id;
+            if (!entry.owned_by.empty()) row += dim("  · " + entry.owned_by);
+            if (is_current_model(config, entry)) row += "  " + green("← 当前");
             out_line(row);
         }
         if (end < matched.size()) out_line(dim("  … 还有 " + std::to_string(matched.size() - end) + " 个，输入 n 查看下一页"));
         if (matched.empty()) out_line(yellow("  没有匹配当前筛选的模型；输入 b 清空筛选。"));
         out_line(dim("操作：") + "序号" + dim(" 切换模型 · ") + "n" + dim(" 下一页 · ") + "p" + dim(" 上一页 · ") + "/关键词" +
-                 dim(" 筛选 · ") + "r" + dim(" 刷新 · ") + "q" + dim(" 取消"));
+                 dim(" 筛选（可匹配供应商名）· ") + "r" + dim(" 刷新 · ") + "q" + dim(" 取消"));
         std::string input;
         if (!prompt_line(cyan("选择> "), input)) {
             out("\n");
@@ -607,8 +723,10 @@ bool browse_models(AppConfig& config, IApiClient& client, const std::string& ini
             page = 0;
         } else if (choice == "r" || choice == "refresh") {
             out(dim("正在刷新模型列表…"));
-            all = client.list_models();
-            out("\r\x1b[2K");
+            fetch_errors.clear();
+            all = collect_model_entries(config, fetch_errors);
+            clear_line();
+            for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
             positioned = false;
         } else if (choice.starts_with("/")) {
             filter = trim(choice.substr(1));
@@ -616,33 +734,45 @@ bool browse_models(AppConfig& config, IApiClient& client, const std::string& ini
         } else if (is_digits(choice)) {
             std::size_t index = 0;
             try { index = static_cast<std::size_t>(std::stoul(choice)); } catch (const std::exception&) { index = 0; }
-            if (index >= 1 && index <= matched.size()) return select_model(config, matched[index - 1].id);
+            if (index >= 1 && index <= matched.size()) return select_model(config, matched[index - 1].provider, matched[index - 1].id);
             out_line(yellow("无效序号，请输入当前筛选结果中的编号（1-" + std::to_string(matched.size()) + "）。"));
         } else {
-            bool exact = false;
-            for (const ModelInfo& model : all) {
-                if (iequals(model.id, choice)) {
-                    select_model(config, model.id);
-                    exact = true;
-                    break;
+            const ModelEntry* exact = nullptr;
+            bool ambiguous = false;
+            for (const ModelEntry& entry : all) {
+                if (iequals(format_model_label(entry.provider, entry.id), choice)) { exact = &entry; break; }
+            }
+            if (!exact) {
+                for (const ModelEntry& entry : all) {
+                    if (!iequals(entry.id, choice)) continue;
+                    if (iequals(entry.provider, config.api.provider)) { exact = &entry; ambiguous = false; break; }
+                    if (!exact) exact = &entry;
+                    else if (!iequals(exact->provider, entry.provider)) ambiguous = true;
                 }
             }
-            if (!exact) out_line(yellow("未知操作。可用：序号 / n / p / /关键词 / r / q"));
+            if (exact && !ambiguous) return select_model(config, exact->provider, exact->id);
+            if (exact && ambiguous) out_line(yellow("多个供应商都有该模型，请使用 [供应商名] 模型名 或输入序号。"));
+            else out_line(yellow("未知操作。可用：序号 / n / p / /关键词 / r / q"));
         }
     }
 }
 
-void print_models_plain(AppConfig& config, IApiClient& client, const std::string& query, int limit, bool select) {
-    const std::vector<ModelInfo> models = client.search_models(query, limit > 0 ? limit : 50);
+void print_models_plain(AppConfig& config, const std::string& query, int limit, bool select) {
+    std::vector<std::string> fetch_errors;
+    const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
+    for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+    const std::vector<ModelEntry> models = filter_model_entries(all, query, limit > 0 ? limit : 50);
     if (models.empty()) {
         out_line("未找到匹配模型：" + (query.empty() ? "(全部)" : query));
         return;
     }
-    out_line("供应商模型（" + std::to_string(models.size()) + " 条结果，当前模型：" + config.api.model + "）：");
+    out_line("供应商模型（" + std::to_string(models.size()) + " 条结果，当前模型：" + config.active_model_label() + "）：");
     for (std::size_t index = 0; index < models.size(); ++index) {
         char number[24];
         std::snprintf(number, sizeof(number), "%4zu.", index + 1);
-        out_line(std::string(number) + " " + models[index].id + (models[index].owned_by.empty() ? "" : "  [" + models[index].owned_by + "]"));
+        std::string row = std::string(number) + " " + format_model_label(models[index].provider, models[index].id);
+        if (!models[index].owned_by.empty()) row += "  · " + models[index].owned_by;
+        out_line(row);
     }
     if (!select) return;
     std::string answer;
@@ -652,7 +782,7 @@ void print_models_plain(AppConfig& config, IApiClient& client, const std::string
     if (!is_digits(answer)) throw ConfigError("无效的模型序号。");
     const std::size_t selected = static_cast<std::size_t>(std::stoul(answer));
     if (selected < 1 || selected > models.size()) throw ConfigError("无效的模型序号。");
-    select_model(config, models[selected - 1].id);
+    select_model(config, models[selected - 1].provider, models[selected - 1].id);
 }
 
 // ---------------------------------------------------------------------------
@@ -715,7 +845,7 @@ AppConfig load_or_create_config(const fs::path& path) {
     return config;
 }
 
-// 环境自检：配置、Key、工作区可写性、Skill、会话/临时目录、API 连通性。
+// 环境自检：配置、各供应商 Key 与连通性、工作区可写性、Skill、会话/临时目录。
 int run_doctor(AppConfig& config) {
     int problems = 0;
     auto report = [&](bool ok, const std::string& label, const std::string& detail) {
@@ -724,16 +854,35 @@ int run_doctor(AppConfig& config) {
     };
     out_line(bold("CMDAgent 诊断"));
     out_line(dim("配置文件：") + path_text(config.path));
-    const std::string key = config.api.resolved_api_key();
-    std::string key_source = "未配置（可用 /setup 或环境变量 " + config.api.api_key_env + " 设置）";
-    if (!key.empty()) {
-        key_source = "已配置";
-        if (const auto env = environment_value(config.api.api_key_env); env && !trim(*env).empty()) key_source += "（来源：环境变量 " + config.api.api_key_env + "）";
-        else key_source += "（来源：配置文件）";
+    out_line(dim("当前模型：") + bold(config.active_model_label()) + dim(" · " + std::to_string(config.providers.size()) + " 个供应商"));
+    out_line(bold("供应商："));
+    for (const ProviderConfig& provider : config.providers) {
+        const bool active = iequals(provider.name, config.api.provider);
+        std::string model_hint = active ? config.api.model : provider.last_model;
+        if (model_hint.empty() && !provider.models.empty()) model_hint = provider.models.front();
+        out_line((active ? green("● ") : dim("○ ")) + bold("[" + provider.name + "]") + (active ? green(" 当前") : "") +
+                 dim("  " + provider.base_url) + dim(" · 模型 ") + (model_hint.empty() ? dim("(未指定)") : format_model_label(provider.name, model_hint)));
+        const std::string key = provider.resolved_api_key();
+        bool key_from_env = false;
+        if (const auto env = environment_value(provider.api_key_env); env && !trim(*env).empty()) key_from_env = true;
+        report(!key.empty(), "API Key", key.empty() ? ("未配置（可用 /setup 或环境变量 " + provider.api_key_env + " 设置）") :
+               (key_from_env ? "已配置（来源：环境变量 " + provider.api_key_env + "）" : "已配置（来源：配置文件）"));
+        out(dim("  正在测试 API 连通性…"));
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            ApiConfig provider_api = config.api_config_for(provider, model_hint);
+            OpenAIClient client(provider_api);
+            const std::vector<ModelInfo> models = client.list_models();
+            if (stdout_is_console()) out("\r\x1b[2K");
+            else out("\n");
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            report(true, "API 连通性", "GET /models 成功，返回 " + std::to_string(models.size()) + " 个模型，耗时 " + std::to_string(ms) + " ms");
+        } catch (const std::exception& error) {
+            if (stdout_is_console()) out("\r\x1b[2K");
+            else out("\n");
+            report(false, "API 连通性", std::string("失败：") + error.what());
+        }
     }
-    report(!key.empty(), "API Key", key_source);
-    out_line(dim("Base URL：") + config.api.base_url);
-    out_line(dim("模型：") + config.api.model);
     out_line(bold("工作区："));
     WorkspaceManager workspace(config);
     for (const ResolvedRoot& root : workspace.roots()) {
@@ -760,20 +909,6 @@ int run_doctor(AppConfig& config) {
         fs::create_directories(app_temp_directory(), error);
         report(fs::is_directory(app_temp_directory(), error), "临时目录", path_text(app_temp_directory()));
     }
-    out(dim("正在测试 API 连通性…"));
-    const auto started = std::chrono::steady_clock::now();
-    try {
-        OpenAIClient client(config.api);
-        const std::vector<ModelInfo> models = client.list_models();
-        if (stdout_is_console()) out("\r\x1b[2K");
-        else out("\n");
-        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-        report(true, "API 连通性", "GET /models 成功，返回 " + std::to_string(models.size()) + " 个模型，耗时 " + std::to_string(ms) + " ms");
-    } catch (const std::exception& error) {
-        if (stdout_is_console()) out("\r\x1b[2K");
-        else out("\n");
-        report(false, "API 连通性", std::string("失败：") + error.what());
-    }
     out_line(problems == 0 ? green("全部检查通过。") : yellow("发现 " + std::to_string(problems) + " 个需要关注的问题。"));
     return problems == 0 ? 0 : 1;
 }
@@ -797,8 +932,8 @@ void print_check(AppConfig& config) {
     }
     if (key_source == "未配置" && !config.api.api_key.empty()) key_source = "配置文件";
     out_line("配置文件：" + path_text(config.path));
-    out_line("Base URL：" + config.api.base_url);
-    out_line("模型：" + config.api.model + (config.api.recent_models.size() > 1 ? "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）" : ""));
+    out_line("供应商：" + std::to_string(config.providers.size()) + " 个（当前 [" + config.api.provider + "] " + config.api.base_url + "）");
+    out_line("当前模型：" + config.active_model_label() + (config.api.recent_models.size() > 1 ? "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）" : ""));
     out_line("API Key：" + key_source);
     out_line(std::string("权限模式：") + permission_mode_name(config.permissions.mode) + "（" + permission_mode_label(config.permissions.mode) +
              "），永久允许规则 " + std::to_string(config.permissions.always_allow.size()) + " 条");
@@ -1009,7 +1144,7 @@ fs::path export_conversation(const AppConfig& config, const WorkspaceManager& wo
     } else {
         target = workspace.primary_root().path / wide_from_utf8("cmdagent-export-" + session_id + ".md");
     }
-    std::string markdown = "# CMDAgent 会话导出\n\n- 会话：" + session_id + "\n- 模型：" + config.api.model + "\n- 导出时间：" + local_time_text() + "\n";
+    std::string markdown = "# CMDAgent 会话导出\n\n- 会话：" + session_id + "\n- 模型：" + config.active_model_label() + "\n- 导出时间：" + local_time_text() + "\n";
     int user_turns = 0;
     int assistant_turns = 0;
     for (const json& message : messages) {
@@ -1052,17 +1187,19 @@ void print_sessions(const SessionStore& store, const std::string& current_id) {
     out_line(dim("使用 /resume <编号|会话ID> 载入会话（命令行：--continue / --resume）。"));
 }
 
-// 模型面板（独立窗口 / 内联共用）：展示当前与最近使用的模型，并支持按序号或模型 ID 切换。
+// 模型面板（独立窗口 / 内联共用）：展示当前与最近使用的模型，支持按序号、[供应商] 模型名、模型 ID 或 ?关键词 切换。
 void print_model_panel(AppConfig& config) {
-    out_line("当前模型：" + bold(config.api.model));
+    out_line("当前模型：" + bold(config.active_model_label()));
+    out_line(dim("当前供应商：") + config.api.provider + dim("（已配置 " + std::to_string(config.providers.size()) + " 个供应商，/provider 切换）"));
     const std::vector<std::string>& recent = config.api.recent_models;
     if (recent.size() > 1) {
         out_line(dim("最近使用："));
+        const std::string current = config.active_model_label();
         for (std::size_t index = 0; index < recent.size(); ++index) {
-            out_line("  " + std::to_string(index + 1) + ". " + recent[index] + (iequals(recent[index], config.api.model) ? green("  ← 当前") : ""));
+            out_line("  " + std::to_string(index + 1) + ". " + recent[index] + (iequals(recent[index], current) ? green("  ← 当前") : ""));
         }
     }
-    out_line(dim("输入序号或完整模型 ID 切换（?关键词 搜索供应商模型；回车退出）。"));
+    out_line(dim("输入序号或模型（支持 [供应商] 模型名 / 供应商:模型名 / 模型ID；?关键词 搜索全部供应商模型；回车退出）。"));
     std::string answer;
     if (!prompt_line(cyan("模型> "), answer)) return;
     answer = trim(answer);
@@ -1070,20 +1207,24 @@ void print_model_panel(AppConfig& config) {
     if (answer.starts_with("?")) {
         const std::string query = trim(answer.substr(1));
         try {
-            OpenAIClient client(config.api);
-            const std::vector<ModelInfo> models = client.search_models(query, 30);
+            std::vector<std::string> fetch_errors;
+            const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors);
+            for (const std::string& error : fetch_errors) out_line(yellow("未能获取模型列表：") + error);
+            const std::vector<ModelEntry> models = filter_model_entries(all, query, 30);
             if (models.empty()) { out_line(yellow("未找到匹配的模型。")); return; }
             out_line(bold("搜索结果") + dim("（" + std::to_string(models.size()) + " 个）") + "：");
             for (std::size_t index = 0; index < models.size(); ++index) {
-                out_line("  " + std::to_string(index + 1) + ". " + models[index].id + (models[index].owned_by.empty() ? "" : dim("  [" + models[index].owned_by + "]")));
+                std::string row = "  " + std::to_string(index + 1) + ". " + format_model_label(models[index].provider, models[index].id);
+                if (!models[index].owned_by.empty()) row += dim("  · " + models[index].owned_by);
+                out_line(row);
             }
             std::string pick;
-            if (!prompt_line(cyan("选择序号或输入模型 ID（回车取消）："), pick)) return;
+            if (!prompt_line(cyan("选择序号或输入模型（回车取消）："), pick)) return;
             pick = trim(pick);
             if (pick.empty()) return;
             if (is_digits(pick)) {
                 const std::size_t index = static_cast<std::size_t>(std::stoul(pick));
-                if (index >= 1 && index <= models.size()) { select_model(config, models[index - 1].id); return; }
+                if (index >= 1 && index <= models.size()) { select_model(config, models[index - 1].provider, models[index - 1].id); return; }
                 out_line(red("无效序号。"));
                 return;
             }
@@ -1104,36 +1245,125 @@ void print_model_panel(AppConfig& config) {
 
 void interactive_setup(AppConfig& config) {
     out_line(bold("快速设置") + dim("（直接回车保留当前值）"));
+    ProviderConfig* provider = config.find_provider(config.api.provider);
     std::string value;
-    if (prompt_line("API Base URL [" + config.api.base_url + "]：", value)) {
-        value = trim(value);
-        if (!value.empty()) {
-            config.api.base_url = value;
-            while (config.api.base_url.ends_with('/')) config.api.base_url.pop_back();
-            config.data["api"]["base_url"] = config.api.base_url;
+    if (provider) {
+        if (prompt_line("供应商名称 [" + provider->name + "]：", value)) {
+            value = trim(value);
+            if (!value.empty() && !iequals(value, provider->name)) {
+                if (value.find('[') != std::string::npos || value.find(']') != std::string::npos) {
+                    out_line(red("供应商名称不能包含方括号，已保留原名。"));
+                } else if (config.find_provider(value)) {
+                    out_line(red("供应商名称已存在：" + value + "，已保留原名。"));
+                } else {
+                    const std::string old_prefix = "[" + provider->name + "] ";
+                    const std::string new_prefix = "[" + value + "] ";
+                    const std::string old_name = provider->name;
+                    provider->name = value;
+                    config.api.provider = value;
+                    for (std::string& item : config.api.recent_models) {
+                        if (item.starts_with(old_prefix)) item = new_prefix + item.substr(old_prefix.size());
+                    }
+                    out_line(green("✓ ") + "供应商名称已更新：" + old_name + " → " + value);
+                }
+            }
+        }
+        if (prompt_line("API Base URL [" + provider->base_url + "]：", value)) {
+            value = trim(value);
+            if (!value.empty()) {
+                while (value.ends_with('/')) value.pop_back();
+                provider->base_url = value;
+                config.api.base_url = value;
+            }
+        }
+        if (prompt_line("API Key（输入可见；留空继续使用环境变量 " + provider->api_key_env + " / 当前值）：", value)) {
+            value = trim(value);
+            if (!value.empty()) {
+                provider->api_key = value;
+                config.api.api_key = value;
+            }
+        }
+    } else {
+        if (prompt_line("API Base URL [" + config.api.base_url + "]：", value)) {
+            value = trim(value);
+            if (!value.empty()) {
+                config.api.base_url = value;
+                while (config.api.base_url.ends_with('/')) config.api.base_url.pop_back();
+            }
+        }
+        if (prompt_line("API Key（输入可见；留空继续使用环境变量 / 当前值）：", value)) {
+            value = trim(value);
+            if (!value.empty()) config.api.api_key = value;
         }
     }
-    if (prompt_line("API Key（输入可见；留空继续使用环境变量 / 当前值）：", value)) {
+    if (prompt_line("模型（支持 模型ID / [供应商] 模型名，当前 " + config.active_model_label() + "）：", value)) {
         value = trim(value);
         if (!value.empty()) {
-            config.api.api_key = value;
-            config.data["api"]["api_key"] = value;
+            try {
+                config.set_model(value);
+            } catch (const std::exception& error) {
+                out_line(red("模型设置失败：") + error.what());
+            }
         }
-    }
-    if (prompt_line("模型 [" + config.api.model + "]：", value)) {
-        value = trim(value);
-        if (!value.empty()) config.set_model(value);
     }
     if (config.persist()) out_line(green("✓ ") + "配置已保存：" + path_text(config.path));
     else out_line(yellow("配置保存失败，本次运行仍使用新设置。"));
+}
+
+std::string provider_display_model(const AppConfig& config, const ProviderConfig& provider) {
+    if (iequals(provider.name, config.api.provider)) return config.api.model;
+    if (!provider.last_model.empty()) return provider.last_model;
+    if (!provider.models.empty()) return provider.models.front();
+    return "";
+}
+
+void print_provider_list(const AppConfig& config) {
+    out_line(bold("模型供应商") + dim("（" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "] · 模型 " + config.active_model_label() + "）"));
+    for (std::size_t index = 0; index < config.providers.size(); ++index) {
+        const ProviderConfig& provider = config.providers[index];
+        const bool active = iequals(provider.name, config.api.provider);
+        const std::string model = provider_display_model(config, provider);
+        out_line((active ? green("● ") : dim("○ ")) + std::to_string(index + 1) + ". " + (active ? bold("[" + provider.name + "]") : "[" + provider.name + "]") +
+                 dim("  " + provider.base_url));
+        out_line(dim("     模型：") + (model.empty() ? dim("(未指定)") : format_model_label(provider.name, model)) +
+                 dim(" · 预置模型 " + std::to_string(provider.models.size()) + " 个"));
+    }
+    out_line(dim("使用 /provider <名称|序号> 切换当前供应商；/models 可浏览全部供应商模型。"));
+}
+
+// 供应商面板（独立窗口 / 内联共用）：展示所有已配置供应商并支持按序号或名称切换。
+void print_provider_panel(AppConfig& config) {
+    print_provider_list(config);
+    out_line(dim("输入序号或供应商名称切换（回车退出）。"));
+    std::string answer;
+    if (!prompt_line(cyan("供应商> "), answer)) return;
+    answer = trim(answer);
+    if (answer.empty()) return;
+    std::string target = answer;
+    if (is_digits(target)) {
+        const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+        if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
+        target = config.providers[index - 1].name;
+    }
+    const ProviderConfig* provider = config.find_provider(target);
+    if (!provider) { out_line(red("未知供应商：") + answer); return; }
+    try {
+        config.switch_provider(provider->name);
+        const bool saved = config.persist();
+        out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
+                 dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+    } catch (const std::exception& error) {
+        out_line(red("切换供应商失败：") + error.what());
+    }
 }
 
 const char* repl_help() {
     return "可用命令：\n"
            "  /help                        显示帮助（在新窗口打开）\n"
            "  /status                      查看当前会话、模型、权限、工作区与用量\n"
-           "  /models [关键词]             分页浏览供应商模型并切换（默认在新窗口打开）\n"
-           "  /model [序号|模型ID]         查看当前与最近使用的模型，或直接切换（无参数时在新窗口打开）\n"
+           "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
+           "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
+           "  /provider [名称|序号]        查看已配置的多个模型供应商，或切换当前供应商\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
            "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置\n"
            "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
@@ -1151,7 +1381,7 @@ const char* repl_help() {
            "  /doctor                      环境自检：配置、工作区、目录与 API 连通性（在新窗口打开）\n"
            "  /skills                      列出已加载的 Skill（在新窗口打开）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
-           "  /setup                       设置 API 地址、Key 与模型（在新窗口打开）\n"
+           "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
            "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
            "  /window                      在新窗口中启动另一个 CMDAgent\n"
            "  /exit | /quit                退出（会话会自动保存）\n\n"
@@ -1159,8 +1389,9 @@ const char* repl_help() {
            "  !<命令>                      直接在工作区执行本地 Shell 命令（不经过模型）\n"
            "  #<文字>                      写入项目记忆（CMDAGENT.md 的“用户记忆”）并重新加载\n"
            "  @文件 或 @目录               在消息中引用工作区文件/目录，发送时自动附带内容（支持 @\"带 空格 的路径\"）\n\n"
-           "新窗口面板：/help、/model（无参数）、/models、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
+           "新窗口面板：/help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
            "关闭窗口后自动回到当前会话并同步模型等配置；可用 /aux-window off 改为在当前窗口执行。\n"
+           "模型显示格式：[供应商名] 模型名（例如 [openai] gpt-4o-mini）。\n"
            "快捷键：Ctrl+C 取消当前任务（再按一次强制退出）；输入框处 Ctrl+C 退出。\n";
 }
 
@@ -1180,7 +1411,8 @@ const char* usage_text() {
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
            "  --reasoning <on|off>   是否展示模型的思考过程（CoT），默认取配置 ui.show_reasoning\n"
            "  --no-reasoning         等同 --reasoning off\n"
-           "  --model <模型>         指定本次运行的模型并写回配置（交互会话与 run 均生效）\n"
+           "  --model <模型>         指定本次运行的模型并写回配置（支持 [供应商] 模型名 / 供应商:模型名，交互会话与 run 均生效）\n"
+           "  --provider <名称>      切换当前供应商（支持配置中的名称或序号，搭配 --model 时按该供应商执行）\n"
            "  --no-command-window    禁用辅助命令的新窗口，改为在当前窗口内执行\n"
            "  --add-dir <目录>       额外授权一个工作区目录（可重复，仅本次运行）\n"
            "  --continue, -c         继续当前目录最近的会话\n"
@@ -1190,7 +1422,7 @@ const char* usage_text() {
            "  --no-color             关闭彩色输出\n"
            "  -h, --help             显示本帮助\n"
            "  -V, --version          显示版本\n\n"
-           "init 选项：--workspace <目录> --base-url <URL> --model <模型> --api-key <Key> --force\n"
+           "init 选项：--workspace <目录> --base-url <URL> --provider <名称> --model <模型> --api-key <Key> --force\n"
            "models 选项：--limit <N>（非交互列出数量） --select（手动选择）\n";
 }
 
@@ -1211,6 +1443,7 @@ struct Options {
     bool no_color = false;
     bool continue_latest = false;
     bool model_explicit = false;
+    bool provider_explicit = false;
     bool no_command_window = false;
     std::optional<PermissionMode> mode;
     std::optional<bool> show_reasoning;
@@ -1221,6 +1454,7 @@ struct Options {
     std::string workspace = ".";
     std::string base_url = "https://api.openai.com/v1";
     std::string model = "gpt-4o-mini";
+    std::string provider;
     std::string api_key;
 };
 
@@ -1264,6 +1498,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
         else if (item == "--workspace") options.workspace = next(index, "--workspace");
         else if (item == "--base-url") options.base_url = next(index, "--base-url");
         else if (item == "--model") { options.model = next(index, "--model"); options.model_explicit = true; }
+        else if (item == "--provider") { options.provider = next(index, "--provider"); options.provider_explicit = true; }
         else if (item == "--api-key") options.api_key = next(index, "--api-key");
         else if (item == "--limit") options.limit = std::stoi(next(index, "--limit"));
         else if (item == "--max-iterations") options.max_iterations = std::stoi(next(index, "--max-iterations"));
@@ -1296,7 +1531,7 @@ bool save_session(const AppConfig& config, const SessionStore& store, const std:
         if (message.is_object() && message.value("role", std::string()) == "user") { has_user_message = true; break; }
     }
     if (!has_user_message) return false;
-    return store.save(session_id, agent.messages(), config.api.model, workspace.primary_root().path);
+    return store.save(session_id, agent.messages(), config.active_model_label(), workspace.primary_root().path);
 }
 
 // 子窗口（/model、/models、/setup 等）关闭后，把磁盘上的最新配置同步回内存。
@@ -1305,6 +1540,7 @@ void reload_config_values(AppConfig& config, bool preserve_show_reasoning) {
     try {
         AppConfig fresh = load_config(config.path);
         config.api = fresh.api;
+        config.providers = fresh.providers;
         config.agent = fresh.agent;
         config.workspaces = fresh.workspaces;
         config.commands = fresh.commands;
@@ -1381,7 +1617,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
     };
     auto launch_aux_panel = [&](const std::vector<std::string>& args) -> bool {
         if (args.empty() || !aux_window_enabled()) return false;
-        const std::string previous_model = config.api.model;
+        const std::string previous_model = config.active_model_label();
+        const std::string previous_provider = config.api.provider;
         const std::string previous_base_url = config.api.base_url;
         std::wstring command_line = quote_windows_arg(current_executable_path().wstring()) + L" --no-bootstrap --config " +
                                     quote_windows_arg(config.path.wstring()) + L" panel";
@@ -1396,14 +1633,15 @@ int repl(AppConfig& config, const ReplOptions& options) {
         reload_config_values(config, reasoning_overridden);
         if (!reasoning_overridden) renderer.show_reasoning = config.ui.show_reasoning;
         agent.reload_skills();
-        if (!iequals(previous_model, config.api.model)) out_line(green("✓ ") + "模型已切换为：" + bold(config.api.model));
+        if (!iequals(previous_provider, config.api.provider)) out_line(green("✓ ") + "当前供应商已切换为：" + bold("[" + config.api.provider + "]"));
+        if (!iequals(previous_model, config.active_model_label())) out_line(green("✓ ") + "模型已切换为：" + bold(config.active_model_label()));
         if (!iequals(previous_base_url, config.api.base_url)) out_line(green("✓ ") + "API 地址已更新为：" + config.api.base_url);
         return true;
     };
 
     // 欢迎横幅（载入会话 / 新会话后也会重新打印）
     auto print_banner = [&]() {
-        out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.api.model) + "  " +
+        out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.active_model_label()) + "  " +
             dim("权限 ") + (permissions.mode() == PermissionMode::Full ? red(std::string(permission_mode_name(permissions.mode()))) : yellow(std::string(permission_mode_name(permissions.mode())))) +
             "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
         out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · 思考过程 ") +
@@ -1434,7 +1672,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         if (command == "/status") {
             out_line(bold("会话 ") + session_id + dim(" · " + std::to_string(agent.messages().size()) + " 条消息") + (resumed ? dim("（已恢复）") : ""));
-            out_line("模型：" + config.api.model + (config.api.recent_models.size() > 1 ? dim("（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）") : ""));
+            out_line("模型：" + bold(config.active_model_label()) + "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）");
+            out_line("供应商：" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "] " + dim(config.api.base_url));
             out_line(std::string("权限模式：") + bold(permission_mode_name(permissions.mode())) + "（" + permission_mode_label(permissions.mode()) + "）" +
                      dim(" · 会话规则 " + std::to_string(permissions.session_rules().size()) + " 条 · 永久规则 " + std::to_string(permissions.always_rules().size()) + " 条"));
             out_line("工作区：");
@@ -1550,7 +1789,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             const std::string value = lower_ascii(argument);
             if (value.empty()) {
                 out_line(std::string("辅助面板新窗口：") + bold(config.ui.command_window ? "开启" : "关闭"));
-                out_line(dim("  开启时 /help、/model（无参数）、/models、/sessions、/skills、/setup、/doctor 在独立新窗口打开，关闭后自动返回。"));
+                out_line(dim("  开启时 /help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 在独立新窗口打开，关闭后自动返回。"));
                 out_line(dim("  用 /aux-window on|off 切换并写入配置 ui.command_window；命令行 --no-command-window 可临时关闭。"));
                 return true;
             }
@@ -1602,15 +1841,15 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (command == "/model") {
             if (argument.empty()) {
                 if (launch_aux_panel({"model"})) return true;
-                out_line("当前模型：" + bold(config.api.model));
+                out_line("当前模型：" + bold(config.active_model_label()));
                 if (config.api.recent_models.size() > 1) {
                     out_line(dim("最近使用："));
                     for (std::size_t index = 0; index < config.api.recent_models.size(); ++index) {
                         const std::string& model = config.api.recent_models[index];
-                        out_line("  " + std::to_string(index + 1) + ". " + model + (iequals(model, config.api.model) ? green("  ← 当前") : ""));
+                        out_line("  " + std::to_string(index + 1) + ". " + model + (iequals(model, config.active_model_label()) ? green("  ← 当前") : ""));
                     }
                 }
-                out_line(dim("可输入 /model <序号|模型ID> 直接切换；/model 或 /models 在新窗口打开面板。"));
+                out_line(dim("可输入 /model <序号|模型> 直接切换（支持 [供应商] 模型名 / 供应商:模型名）；/models 浏览全部供应商模型，/provider 切换供应商。"));
                 return true;
             }
             if (is_digits(argument)) {
@@ -1622,10 +1861,40 @@ int repl(AppConfig& config, const ReplOptions& options) {
             select_model(config, argument);
             return true;
         }
+        if (command == "/provider" || command == "/providers") {
+            if (argument.empty()) {
+                if (launch_aux_panel({"provider"})) return true;
+                print_provider_list(config);
+                return true;
+            }
+            std::string target = argument;
+            if (is_digits(target)) {
+                const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                if (index < 1 || index > config.providers.size()) {
+                    out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "；/provider 查看列表。"));
+                    return true;
+                }
+                target = config.providers[index - 1].name;
+            }
+            const ProviderConfig* provider = config.find_provider(target);
+            if (!provider) {
+                out_line(red("未知供应商：") + argument + dim("；输入 /provider 查看已配置的供应商。"));
+                return true;
+            }
+            try {
+                config.switch_provider(provider->name);
+                const bool saved = config.persist();
+                out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
+                         dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+            } catch (const std::exception& error) {
+                out_line(red("切换供应商失败：") + error.what());
+            }
+            return true;
+        }
         if (command == "/models") {
             if (launch_aux_panel(argument.empty() ? std::vector<std::string>{"models"} : std::vector<std::string>{"models", argument})) return true;
             try {
-                browse_models(config, *client, argument);
+                browse_models(config, argument);
             } catch (const std::exception& error) {
                 out_line(red("错误：") + error.what());
             }
@@ -1918,12 +2187,11 @@ int run_task_command(AppConfig& config, const Options& options) {
 
 int models_command(AppConfig& config, const Options& options) {
     const std::string query = options.positional.empty() ? "" : options.positional.front();
-    OpenAIClient client(config.api);
     if (stdout_is_console() && options.limit == 0) {
-        browse_models(config, client, query);
+        browse_models(config, query);
         return 0;
     }
-    print_models_plain(config, client, query, options.limit, options.select);
+    print_models_plain(config, query, options.limit, options.select);
     return 0;
 }
 
@@ -1942,12 +2210,18 @@ int init_command(const Options& options) {
     data["api"]["base_url"] = options.base_url;
     data["api"]["model"] = options.model;
     data["api"]["api_key"] = options.api_key;
+    if (!options.provider.empty()) data["api"]["provider"] = options.provider;
     data["api"]["recent_models"] = json::array({options.model});
     AppConfig config = AppConfig::from_json(options.config_path, data);
-    config.save();
+    if (!config.persist()) throw ConfigError("无法保存配置文件：" + path_text(config.path));
     out_line("已创建配置：" + path_text(config.path));
     out_line("主工作区：" + path_text(workspace));
-    out_line("请设置 CMDAGENT_API_KEY，或运行 CMDAgent 后在交互会话中输入 /setup 完成快速设置。");
+    out_line("当前模型：" + config.active_model_label());
+    if (trim(config.api.api_key).empty()) {
+        out_line("请设置 " + config.api.api_key_env + " 环境变量，或运行 CMDAgent 后在交互会话中输入 /setup 完成快速设置。");
+    } else {
+        out_line("API Key 已写入配置；可运行 CMDAgent 后在交互会话中输入 /setup 修改供应商与模型。");
+    }
     return 0;
 }
 
@@ -1972,11 +2246,15 @@ int panel_command(AppConfig& config, const Options& options) {
         pause_before_close();
         return 0;
     }
+    if (name == "provider" || name == "providers") {
+        print_provider_panel(config);
+        pause_before_close();
+        return 0;
+    }
     if (name == "models") {
         int code = 0;
         try {
-            OpenAIClient client(config.api);
-            browse_models(config, client, args.empty() ? "" : args.front());
+            browse_models(config, args.empty() ? "" : args.front());
         } catch (const std::exception& error) {
             out_line(red("错误：") + error.what());
             code = 1;
@@ -1996,7 +2274,7 @@ int panel_command(AppConfig& config, const Options& options) {
         pause_before_close();
         return code;
     } else {
-        err_line("未知面板：" + name + "；可用：model、models、sessions、skills、help、setup、doctor");
+        err_line("未知面板：" + name + "；可用：model、provider、models、sessions、skills、help、setup、doctor");
         pause_before_close();
         return 1;
     }
@@ -2026,11 +2304,50 @@ int run_cli(const std::vector<std::string>& arguments) {
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);
     if (options.no_command_window) config.ui.command_window = false;
-    if (options.model_explicit) {
-        const std::string previous = config.api.model;
-        config.set_model(options.model);
-        config.persist();
-        if (!iequals(previous, config.api.model)) out_line(green("✓ ") + "已切换模型：" + bold(config.api.model));
+    if (options.provider_explicit || options.model_explicit) {
+        try {
+            const std::string previous_provider = config.api.provider;
+            const std::string previous_label = config.active_model_label();
+            const ProviderConfig* target_provider = nullptr;
+            if (options.provider_explicit) {
+                std::string target = trim(options.provider);
+                if (is_digits(target)) {
+                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    if (index < 1 || index > config.providers.size()) throw ConfigError("无效的供应商序号：" + options.provider);
+                    target = config.providers[index - 1].name;
+                }
+                target_provider = config.find_provider(target);
+                if (!target_provider) throw ConfigError("未知供应商：" + options.provider + "（输入 /provider 查看已配置的供应商）。");
+            }
+            if (options.model_explicit) {
+                // 搭配 --provider 时按该供应商执行；--model 自带 [供应商] / 供应商: 前缀时以前缀为准。
+                if (target_provider) {
+                    std::string provider_name = target_provider->name;
+                    std::string model = trim(options.model);
+                    bool explicit_prefix = model.starts_with("[");
+                    if (!explicit_prefix) {
+                        const std::size_t colon = model.find(':');
+                        explicit_prefix = colon != std::string::npos && config.find_provider(trim(model.substr(0, colon)));
+                    }
+                    if (explicit_prefix) {
+                        const ModelSelection selection = config.parse_model_selection(model);
+                        provider_name = selection.provider;
+                        model = selection.model;
+                    }
+                    config.select_model(provider_name, model);
+                } else {
+                    const ModelSelection selection = config.parse_model_selection(options.model);
+                    config.select_model(selection.provider, selection.model);
+                }
+            } else {
+                config.switch_provider(target_provider->name);
+            }
+            config.persist();
+            if (!iequals(previous_provider, config.api.provider)) out_line(green("✓ ") + "已切换供应商：" + bold("[" + config.api.provider + "]"));
+            if (!iequals(previous_label, config.active_model_label())) out_line(green("✓ ") + "已切换模型：" + bold(config.active_model_label()));
+        } catch (const ConfigError& error) {
+            throw ConfigError(std::string("启动参数错误：") + error.what());
+        }
     }
     if (options.command == "doctor") {
         const int code = run_doctor(config);

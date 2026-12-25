@@ -133,8 +133,18 @@ PermissionManager::PermissionManager(AppConfig& config, Approver approver, std::
     : config_(config), approver_(std::move(approver)), notifier_(std::move(notifier)), main_client_(std::move(client)),
       mode_(config.permissions.mode), always_rules_(config.permissions.always_allow) {
     if (!trim(config_.permissions.smart_model).empty() && main_client_) {
-        judge_config_ = std::make_shared<ApiConfig>(config_.api);
-        judge_config_->model = trim(config_.permissions.smart_model);
+        try {
+            const ModelSelection selection = config_.parse_model_selection(config_.permissions.smart_model);
+            if (const ProviderConfig* provider = config_.find_provider(selection.provider)) {
+                judge_config_ = std::make_shared<ApiConfig>(config_.api_config_for(*provider, selection.model));
+            }
+        } catch (const std::exception&) {
+            judge_config_.reset();
+        }
+        if (!judge_config_) {
+            judge_config_ = std::make_shared<ApiConfig>(config_.api);
+            judge_config_->model = trim(config_.permissions.smart_model);
+        }
         judge_config_->recent_models.clear();
         judge_client_ = std::make_unique<OpenAIClient>(*judge_config_);
         judge_ = judge_client_.get();
