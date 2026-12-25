@@ -539,6 +539,11 @@ bool prompt_line(const std::string& prompt, std::string& line) {
     return true;
 }
 
+bool confirm_yes(const std::string& answer) {
+    const std::string value = lower_ascii(trim(answer));
+    return value == "y" || value == "yes" || value == "是";
+}
+
 struct ModelEntry {
     std::string provider;
     std::string id;
@@ -1526,6 +1531,7 @@ const char* repl_help() {
            "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
            "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
            "  /window                      在新窗口中启动另一个 CMDAgent\n"
+           "  /clear-data | /wipe          清空所有用户数据（Data 与 Temp；三层核验 + 英文打字确认）\n"
            "  /exit | /quit                退出（会话会自动保存）\n\n"
            "输入快捷方式：\n"
            "  !<命令>                      直接在工作区执行本地 Shell 命令（不经过模型）\n"
@@ -1548,7 +1554,7 @@ const char* usage_text() {
            "  CMDAgent doctor                    环境自检（配置、目录、API 连通性）\n"
            "  CMDAgent skills | check | window   其它子命令\n\n"
            "选项：\n"
-           "  --config <文件>        指定配置文件（默认 %APPDATA%\\CMDAgent\\Data\\native-config.json）\n"
+           "  --config <文件>        指定配置文件（默认 <软件目录>\\Data\\native-config.json）\n"
            "  --mode <模式>          权限模式：ask（询问，默认）| smart（智能审批）| full（完全权限）\n"
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
            "  --reasoning <on|off>   是否展示模型的思考过程（CoT），默认取配置 ui.show_reasoning\n"
@@ -1811,6 +1817,40 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         command = lower_ascii(command);
         if (command == "/exit" || command == "/quit") return false;
+        if (command == "/clear-data" || command == "/clear_data" || command == "/wipe" || command == "/wipe-data" || command == "/reset-data") {
+            out_line(bold("清空所有用户数据"));
+            out_line(dim("将删除：") + path_text(app_data_directory()) + dim(" 和 ") + path_text(app_temp_directory()) + dim(" 中的全部内容。"));
+            out_line(dim("包括：配置文件（含 API Key）、全部会话、最近模型、权限规则与临时文件；工作区中的项目文件不会被删除。"));
+            out_line(yellow("此操作不可恢复。"));
+            std::string answer;
+            if (!prompt_line(cyan("第 1/3 层核验：") + "确认清空所有 CMDAgent 用户数据？输入 y 继续，其他取消：", answer) || !confirm_yes(answer)) {
+                out_line(dim("已取消，未删除任何数据。"));
+                return true;
+            }
+            if (!prompt_line(cyan("第 2/3 层核验：") + "再次确认将永久删除以上全部内容且无法恢复？输入 y 继续，其他取消：", answer) || !confirm_yes(answer)) {
+                out_line(dim("已取消，未删除任何数据。"));
+                return true;
+            }
+            if (!prompt_line(cyan("第 3/3 层核验（英语打字确认）：") + "请输入 DELETE ALL USER DATA 确认：", answer)) {
+                out_line(dim("已取消，未删除任何数据。"));
+                return true;
+            }
+            if (trim(answer) != "DELETE ALL USER DATA") {
+                out_line(red("英文确认短语不匹配（需完整输入大写：DELETE ALL USER DATA），已取消，未删除任何数据。"));
+                return true;
+            }
+            try {
+                clear_user_data();
+                config.session.persist = false;
+                agent.set_messages(json::array());
+                out_line(green("✓ ") + "已清空所有用户数据：Data 与 Temp 已重置为空目录。");
+                out_line(dim("软件将立即退出；下次启动会重新生成默认配置，并继续使用软件目录下的 Data 与 Temp。"));
+                return false;
+            } catch (const std::exception& error) {
+                out_line(red("清空用户数据失败：") + error.what());
+                return true;
+            }
+        }
         if (command == "/help" || command == "/?") {
             if (launch_aux_panel({"help"})) return true;
             out(repl_help());

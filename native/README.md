@@ -67,7 +67,7 @@ CMDAgent skills | check | window   其它子命令
 
 | 选项 | 说明 |
 | --- | --- |
-| `--config <文件>` | 指定配置文件（默认 `%APPDATA%\CMDAgent\Data\native-config.json`） |
+| `--config <文件>` | 指定配置文件（默认 `<软件目录>\Data\native-config.json`） |
 | `--mode <ask\|smart\|full>` | 权限模式（默认取配置 `permissions.mode`，缺省为 `ask`） |
 | `--yolo` | 等同 `--mode full`，跳过所有审批 |
 | `--reasoning <on\|off>` | 是否展示模型思考过程（CoT），默认取配置 `ui.show_reasoning`（缺省 `on`）；`--no-reasoning` 等同 `off` |
@@ -109,6 +109,7 @@ CMDAgent skills | check | window   其它子命令
 /setup                     设置当前供应商名称/地址/Key 与模型（新窗口打开）
 /aux-window [on|off]       查看或切换辅助命令是否在新窗口打开
 /window                    在新窗口启动另一个 CMDAgent
+/clear-data | /wipe        清空所有用户数据（Data 与 Temp；三层核验 + 英文打字确认）
 /exit | /quit              退出（自动保存会话）
 ```
 
@@ -215,7 +216,7 @@ CMDAgent skills | check | window   其它子命令
 
 ## 数据与临时文件目录
 
-应用主目录默认是 `%APPDATA%\CMDAgent`（可用环境变量 `CMDAGENT_HOME` 覆盖，没有 `APPDATA` 时回退到 exe 所在目录），其下固定分为两个文件夹：
+应用采用便携布局：主目录默认就是**软件所在目录**（即 `CMDAgent.exe` 所在目录，可用环境变量 `CMDAGENT_HOME` 覆盖），其下固定分为两个文件夹：
 
 | 目录 | 内容 |
 | --- | --- |
@@ -224,6 +225,14 @@ CMDAgent skills | check | window   其它子命令
 
 旧版布局（主目录下直接放 `native-config.json`、`sessions\` 和 `native-config.json.bak*`）会在首次启动时自动迁入 `Data\`，已有同名文件不覆盖；也可以直接用 `--config <文件>` 把配置放到任意位置。
 
+**软件内清空用户数据**：在交互会话输入 `/clear-data`（别名 `/wipe`、`/clear_data`、`/wipe-data`、`/reset-data`）可清空全部用户数据（`Data\` 与 `Temp\` 下的所有内容：配置文件与 API Key、会话、最近模型、权限规则、临时文件；工作区中的项目文件不受影响）。该操作需要连续通过三层核验：
+
+1. 第 1 层：输入 `y` 确认清空；
+2. 第 2 层：再次输入 `y` 确认永久删除且不可恢复；
+3. 第 3 层（英语打字确认）：完整输入大写英文短语 `DELETE ALL USER DATA`。
+
+任何一层取消或短语不完全匹配都不会删除任何数据；三层全部通过后会删除并重建空的 `Data\`、`Temp\` 目录，然后立即退出程序（下次启动重新生成默认配置）。
+
 ## 测试
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通）、会话存储、Data/Temp 目录布局与旧布局迁移。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移与 `clear_user_data` 全量清空。

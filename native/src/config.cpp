@@ -799,10 +799,7 @@ fs::path app_home_directory() {
         const std::string value = trim(*override);
         if (!value.empty()) return normalized_path(fs::path(wide_from_utf8(value)));
     }
-    if (const auto appdata = environment_value("APPDATA")) {
-        const std::string value = trim(*appdata);
-        if (!value.empty()) return normalized_path(fs::path(wide_from_utf8(value)) / L"CMDAgent");
-    }
+    // 便携布局：默认把 Data 和 Temp 放在软件（可执行文件）所在目录内。
     return normalized_path(current_executable_path().parent_path());
 }
 
@@ -812,6 +809,29 @@ fs::path app_data_directory() {
 
 fs::path app_temp_directory() {
     return app_home_directory() / L"Temp";
+}
+
+void clear_user_data() {
+    const std::vector<fs::path> directories = {app_data_directory(), app_temp_directory()};
+    for (const fs::path& directory : directories) {
+        std::error_code error;
+        fs::create_directories(directory, error);
+        if (error || !fs::is_directory(directory)) {
+            throw AgentError("无法访问用户数据目录：" + path_text(directory) + (error ? " — " + error.message() : ""));
+        }
+        std::vector<fs::path> entries;
+        for (fs::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+            entries.push_back(it->path());
+        }
+        if (error) throw AgentError("无法读取用户数据目录：" + path_text(directory) + " — " + error.message());
+        for (const fs::path& entry : entries) {
+            std::error_code remove_error;
+            fs::remove_all(entry, remove_error);
+            if (remove_error) {
+                throw AgentError("无法删除用户数据：" + path_text(entry) + " — " + remove_error.message());
+            }
+        }
+    }
 }
 
 fs::path create_temp_file(const std::wstring& prefix) {

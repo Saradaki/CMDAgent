@@ -717,6 +717,12 @@ void test_app_layout(const fs::path& base) {
     const std::wstring previous_home = get_env(L"CMDAGENT_HOME");
     const std::wstring previous_config = get_env(L"CMDAGENT_NATIVE_CONFIG");
     set_env(L"CMDAGENT_NATIVE_CONFIG", L"");
+    set_env(L"CMDAGENT_HOME", L"");
+    const fs::path software_dir = normalized_path(current_executable_path().parent_path());
+    check(iequals(path_text(app_home_directory()), path_text(software_dir)) &&
+          iequals(path_text(app_data_directory()), path_text(software_dir / L"Data")) &&
+          iequals(path_text(app_temp_directory()), path_text(software_dir / L"Temp")),
+          "未设置 CMDAGENT_HOME 时应用主目录为软件所在目录，Data 与 Temp 位于软件目录内");
     set_env(L"CMDAGENT_HOME", home.wstring());
 
     check(iequals(path_text(app_home_directory()), path_text(normalized_path(home))), "CMDAGENT_HOME 决定应用主目录");
@@ -769,6 +775,17 @@ void test_app_layout(const fs::path& base) {
     write_text_file(legacy2 / L"Data" / L"native-config.json", "new");
     migrate_legacy_layout(legacy2);
     check(read_text_file(legacy2 / L"Data" / L"native-config.json") == "new", "迁移不覆盖 Data 中已有的新配置");
+
+    // 清空用户数据：删除 Data 与 Temp 中的全部内容和子目录，并保留空的 Data/Temp 目录。
+    const fs::path probe = create_temp_file(L"wipe");
+    write_text_file(probe, "temporary");
+    check(fs::is_regular_file(app_data_directory() / L"native-config.json") && fs::exists(app_data_directory() / L"sessions") &&
+          fs::is_regular_file(probe), "清空用户数据前 Data 与 Temp 中均有内容");
+    clear_user_data();
+    check(fs::is_directory(app_data_directory()) && count_files(app_data_directory()) == 0 &&
+          !fs::exists(app_data_directory() / L"sessions") && !fs::exists(app_data_directory() / L"native-config.json") &&
+          fs::is_directory(app_temp_directory()) && count_files(app_temp_directory()) == 0,
+          "clear_user_data 清空 Data 与 Temp 全部内容并保留空目录");
 
     set_env(L"CMDAGENT_HOME", previous_home);
     set_env(L"CMDAGENT_NATIVE_CONFIG", previous_config);
