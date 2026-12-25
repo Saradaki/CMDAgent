@@ -886,10 +886,104 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
           map_config.providers[0].api_key == "map-deepseek" && map_config.providers[1].api_key == "map-openai",
           "providers 支持 { 名称: {...} } 映射写法并规范化当前供应商名称");
 
-    json unknown_active = data;
-    unknown_active["api"]["provider"] = "ghost";
+    // 顶层 api（旧版单供应商配置）与 providers 中新增供应商共存：不能丢掉原来的供应商。
+    json mixed = default_config_data(workspace, workspace / L"skills");
+    mixed["api"]["provider"] = "openai";
+    mixed["api"]["base_url"] = "https://api.openai.com/v1";
+    mixed["api"]["api_key"] = "sk-legacy-openai";
+    mixed["api"]["api_key_env"] = "LEGACY_OPENAI_KEY";
+    mixed["api"]["model"] = "gpt-4o-mini";
+    mixed["api"]["recent_models"] = json::array({"gpt-4o-mini", "gpt-4o"});
+    mixed["providers"] = json::array({
+        {{"name", "deepseek"}, {"base_url", "https://api.deepseek.com/v1"}, {"api_key", "sk-deepseek"}, {"models", {"deepseek-chat"}}}
+    });
+    AppConfig mixed_config = AppConfig::from_json(base / L"mixed.json", mixed);
+    check(mixed_config.providers.size() == 2 && mixed_config.find_provider("openai") != nullptr && mixed_config.find_provider("deepseek") != nullptr,
+          "顶层旧版 api 与 providers 中新增供应商共存，不丢失任一供应商");
+    check(mixed_config.api.provider == "openai" && mixed_config.api.model == "gpt-4o-mini" && mixed_config.api.api_key == "sk-legacy-openai" &&
+          mixed_config.active_model_label() == "[openai] gpt-4o-mini" && mixed_config.find_provider("openai")->models.size() == 2,
+          "共存合并后仍以旧版 api 为当前供应商并保留其连接参数与最近模型");
+    check(mixed_config.api.recent_models.size() == 2 && mixed_config.api.recent_models[0] == "[openai] gpt-4o-mini" &&
+          mixed_config.api.recent_models[1] == "[openai] gpt-4o", "共存合并后最近模型带供应商前缀");
+    check(mixed_config.persist(), "共存配置持久化成功");
+    AppConfig mixed_reloaded = load_config(mixed_config.path);
+    check(mixed_reloaded.providers.size() == 2 && mixed_reloaded.find_provider("openai") != nullptr && mixed_reloaded.find_provider("deepseek") != nullptr &&
+          mixed_reloaded.api.provider == "openai" && mixed_reloaded.find_provider("openai")->base_url == "https://api.openai.com/v1",
+          "共存配置持久化后重新加载不重复、不丢失");
+    mixed_reloaded.switch_provider("deepseek");
+    check(mixed_reloaded.api.provider == "deepseek" && mixed_reloaded.api.base_url == "https://api.deepseek.com/v1" &&
+          mixed_reloaded.active_model_label() == "[deepseek] deepseek-chat", "共存的两个供应商可相互切换并各自保留连接参数");
+
+    // providers 支持单个供应商对象与 camelCase 字段别名。
+    json single_obj = default_config_data(workspace, workspace / L"skills");
+    single_obj.erase("api");
+    single_obj["providers"] = json{
+        {"name", "deepseek"}, {"baseUrl", "https://api.deepseek.com/v1/"}, {"apiKey", "sk-ds"}, {"apiKeyEnv", "DS_KEY"},
+        {"models", {"deepseek-chat", "deepseek-reasoner"}}, {"lastModel", "deepseek-reasoner"}
+    };
+    AppConfig single_config = AppConfig::from_json(base / L"single-provider.json", single_obj);
+    check(single_config.providers.size() == 1 && single_config.api.provider == "deepseek" && single_config.api.model == "deepseek-reasoner" &&
+          single_config.api.api_key == "sk-ds" && single_config.api.api_key_env == "DS_KEY" && single_config.api.base_url == "https://api.deepseek.com/v1" &&
+          single_config.active_model_label() == "[deepseek] deepseek-reasoner",
+          "providers 支持单个供应商对象与 camelCase 字段别名");
+    json alias_config = default_config_data(workspace, workspace / L"skills");
+    alias_config.erase("api");
+    alias_config["model_providers"] = json::array({
+        {{"name", "openai"}, {"baseUrl", "https://api.openai.com/v1"}, {"apiKey", "sk-o"}},
+        {{"name", "deepseek"}, {"baseUrl", "https://api.deepseek.com/v1"}, {"apiKey", "sk-d"}}
+    });
+    AppConfig alias_loaded = AppConfig::from_json(base / L"model-providers.json", alias_config);
+    check(alias_loaded.providers.size() == 2 && alias_loaded.api.provider == "openai" && alias_loaded.find_provider("deepseek") != nullptr,
+          "支持 model_providers 别名并保留全部供应商");
+
+    // 在应用内新增、删除、重命名供应商。
+    AppConfig manage = AppConfig::from_json(base / L"manage.json", data);
+    ProviderConfig added;
+    added.name = "openrouter";
+    added.base_url = "https://openrouter.ai/api/v1/";
+    added.api_key = "sk-or";
+    added.api_key_env = "OPENROUTER_API_KEY";
+    added.models = {"openai/gpt-4o", "anthropic/claude-3.5"};
+    manage.add_provider(added, true);
+    check(manage.providers.size() == 4 && manage.find_provider("openai") != nullptr && manage.find_provider("deepseek") != nullptr &&
+          manage.find_provider("local") != nullptr && manage.api.provider == "openrouter" && manage.api.model == "openai/gpt-4o" &&
+          manage.api.base_url == "https://openrouter.ai/api/v1" && manage.api.api_key == "sk-or" && manage.api.api_key_env == "OPENROUTER_API_KEY" &&
+          manage.active_model_label() == "[openrouter] openai/gpt-4o",
+          "add_provider 新增供应商并设为当前，已有供应商全部保留");
+    check(throws_config_error([&]() { manage.add_provider(added, false); }), "add_provider 重名（大小写不敏感）时抛出 ConfigError");
+    ProviderConfig bad_provider;
+    bad_provider.name = "bad-url";
+    bad_provider.base_url = "ftp://example.com";
+    check(throws_config_error([&]() { manage.add_provider(bad_provider, true); }), "add_provider 拒绝非 http(s) 的 base_url");
+    manage.remove_provider("OPENROUTER");
+    bool openrouter_left = false;
+    for (const std::string& entry : manage.api.recent_models) if (entry.starts_with("[openrouter] ")) openrouter_left = true;
+    check(manage.providers.size() == 3 && manage.find_provider("openrouter") == nullptr && manage.api.provider == "openai" &&
+          manage.api.model == "gpt-4o-mini" && !openrouter_left, "remove_provider 删除当前供应商后自动回退并清理 recent_models");
+    manage.select_model("deepseek", "deepseek-chat");
+    manage.rename_provider("deepseek", "ds2");
+    check(manage.find_provider("deepseek") == nullptr && manage.find_provider("ds2") != nullptr && manage.api.provider == "ds2" &&
+          manage.active_model_label() == "[ds2] deepseek-chat" && manage.api.recent_models.front() == "[ds2] deepseek-chat",
+          "rename_provider 重命名当前供应商并同步 recent_models 前缀");
+    bool old_prefix_left = false;
+    for (const std::string& entry : manage.api.recent_models) if (entry.starts_with("[deepseek] ")) old_prefix_left = true;
+    check(!old_prefix_left, "rename_provider 不残留旧的 [供应商] 前缀");
+    manage.rename_provider("openai", "OpenAI-Pro");
+    check(manage.find_provider("OpenAI-Pro") != nullptr && manage.api.provider == "ds2" && manage.find_provider("deepseek") == nullptr,
+          "rename_provider 可重命名非当前供应商且不影响当前供应商");
+    check(throws_config_error([&]() { manage.rename_provider("local", "DS2"); }), "rename_provider 重名（大小写不敏感）时抛出 ConfigError");
+    check(throws_config_error([&]() { manage.rename_provider("local", "bad[name]"); }), "rename_provider 拒绝方括号名称");
+    manage.remove_provider("OpenAI-Pro");
+    manage.remove_provider("local");
+    check(manage.providers.size() == 1 && manage.api.provider == "ds2" && manage.active_model_label() == "[ds2] deepseek-chat",
+          "删除非当前供应商不影响当前供应商");
+    check(throws_config_error([&]() { manage.remove_provider("ds2"); }), "remove_provider 至少保留一个供应商");
+
+    json unknown_active;
+    unknown_active["providers"] = data["providers"];
+    unknown_active["api"] = json{{"provider", "ghost"}};
     check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-active.json", unknown_active); }),
-          "api.provider 指向未知供应商时抛出 ConfigError");
+          "api.provider 指向未知供应商且无可合并的旧版 api 配置时抛出 ConfigError");
     json duplicated = data;
     duplicated["providers"].push_back({{"name", "OPENAI"}, {"base_url", "https://api.openai.com/v1"}});
     check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-dup.json", duplicated); }),

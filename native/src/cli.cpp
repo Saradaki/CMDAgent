@@ -1251,20 +1251,12 @@ void interactive_setup(AppConfig& config) {
         if (prompt_line("供应商名称 [" + provider->name + "]：", value)) {
             value = trim(value);
             if (!value.empty() && !iequals(value, provider->name)) {
-                if (value.find('[') != std::string::npos || value.find(']') != std::string::npos) {
-                    out_line(red("供应商名称不能包含方括号，已保留原名。"));
-                } else if (config.find_provider(value)) {
-                    out_line(red("供应商名称已存在：" + value + "，已保留原名。"));
-                } else {
-                    const std::string old_prefix = "[" + provider->name + "] ";
-                    const std::string new_prefix = "[" + value + "] ";
-                    const std::string old_name = provider->name;
-                    provider->name = value;
-                    config.api.provider = value;
-                    for (std::string& item : config.api.recent_models) {
-                        if (item.starts_with(old_prefix)) item = new_prefix + item.substr(old_prefix.size());
-                    }
-                    out_line(green("✓ ") + "供应商名称已更新：" + old_name + " → " + value);
+                const std::string old_name = provider->name;
+                try {
+                    config.rename_provider(old_name, value);
+                    out_line(green("✓ ") + "供应商名称已更新：" + old_name + " → " + provider->name);
+                } catch (const std::exception& error) {
+                    out_line(red("供应商名称未修改：") + error.what());
                 }
             }
         }
@@ -1310,6 +1302,104 @@ void interactive_setup(AppConfig& config) {
     else out_line(yellow("配置保存失败，本次运行仍使用新设置。"));
 }
 
+// 交互式新增供应商：可连续多次添加，所有供应商共存于配置文件的 providers 列表中。
+bool add_provider_interactive(AppConfig& config) {
+    out_line(bold("新增模型供应商"));
+    std::string name;
+    std::string base_url;
+    std::string api_key;
+    std::string key_env;
+    std::string models_text;
+    if (!prompt_line("供应商名称（如 deepseek / openrouter，不含方括号，回车取消）：", name)) return false;
+    name = trim(name);
+    if (name.empty()) { out_line(dim("已取消新增供应商。")); return false; }
+    if (name.find('[') != std::string::npos || name.find(']') != std::string::npos) {
+        out_line(red("供应商名称不能包含方括号。"));
+        return false;
+    }
+    if (config.find_provider(name)) {
+        out_line(red("供应商名称已存在：" + name + "（大小写不敏感）；如需修改请切换后用 /setup 或 /provider rename。"));
+        return false;
+    }
+    if (!prompt_line("API Base URL（如 https://api.deepseek.com/v1）：", base_url)) return false;
+    base_url = trim(base_url);
+    if (base_url.empty()) { out_line(red("Base URL 不能为空，已取消。")); return false; }
+    if (!prompt_line("API Key（输入可见，可留空改用环境变量）：", api_key)) return false;
+    api_key = trim(api_key);
+    std::string default_env;
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) {
+            if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
+            default_env.push_back(static_cast<char>(c));
+        } else if (!default_env.empty() && default_env.back() != '_') {
+            default_env.push_back('_');
+        }
+    }
+    while (!default_env.empty() && default_env.back() == '_') default_env.pop_back();
+    if (default_env.empty()) default_env = "CMDAGENT";
+    default_env += "_API_KEY";
+    if (!prompt_line("API Key 环境变量 [" + default_env + "]：", key_env)) return false;
+    key_env = trim(key_env);
+    if (key_env.empty()) key_env = default_env;
+    if (!prompt_line("预置模型列表（逗号或空格分隔，可留空，之后可用 /models 在线获取）：", models_text)) return false;
+    auto replace_all = [](std::string& text, const std::string& from, const std::string& to) {
+        std::size_t position = 0;
+        while ((position = text.find(from, position)) != std::string::npos) {
+            text.replace(position, from.size(), to);
+            position += to.size();
+        }
+    };
+    replace_all(models_text, "，", " ");
+    replace_all(models_text, "；", " ");
+    replace_all(models_text, ",", " ");
+    replace_all(models_text, ";", " ");
+    std::vector<std::string> models;
+    std::istringstream model_stream(models_text);
+    std::string item;
+    while (model_stream >> item) {
+        item = trim(item);
+        if (item.empty()) continue;
+        bool duplicate = false;
+        for (const std::string& existing : models) if (iequals(existing, item)) { duplicate = true; break; }
+        if (!duplicate) models.push_back(item);
+    }
+    ProviderConfig provider;
+    provider.name = name;
+    provider.base_url = base_url;
+    provider.api_key = api_key;
+    provider.api_key_env = key_env;
+    provider.timeout = config.api.timeout;
+    provider.max_tokens = config.api.max_tokens;
+    provider.temperature = config.api.temperature;
+    provider.max_retries = config.api.max_retries;
+    provider.extra_headers = config.api.extra_headers;
+    provider.models = models;
+    if (!models.empty()) provider.last_model = models.front();
+    try {
+        config.add_provider(provider, false);
+        std::string answer;
+        bool make_active = true;
+        if (prompt_line("是否设为当前供应商？[Y/n]：", answer)) {
+            const std::string choice = lower_ascii(trim(answer));
+            make_active = choice.empty() || choice == "y" || choice == "yes" || choice == "是" || choice == "1";
+        }
+        if (make_active) config.switch_provider(name);
+        const bool saved = config.persist();
+        out_line(green("✓ ") + "已添加供应商 " + bold("[" + name + "]") + dim("，当前共 " + std::to_string(config.providers.size()) + " 个供应商 · 当前模型 ") +
+                 bold(config.active_model_label()) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
+        return true;
+    } catch (const std::exception& error) {
+        out_line(red("添加供应商失败：") + error.what());
+        return false;
+    }
+}
+
+std::string answer_argument(const std::string& input) {
+    const std::size_t space = input.find_first_of(" \t");
+    if (space == std::string::npos) return "";
+    return trim(input.substr(space + 1));
+}
+
 std::string provider_display_model(const AppConfig& config, const ProviderConfig& provider) {
     if (iequals(provider.name, config.api.provider)) return config.api.model;
     if (!provider.last_model.empty()) return provider.last_model;
@@ -1328,17 +1418,48 @@ void print_provider_list(const AppConfig& config) {
         out_line(dim("     模型：") + (model.empty() ? dim("(未指定)") : format_model_label(provider.name, model)) +
                  dim(" · 预置模型 " + std::to_string(provider.models.size()) + " 个"));
     }
-    out_line(dim("使用 /provider <名称|序号> 切换当前供应商；/models 可浏览全部供应商模型。"));
+    out_line(dim("操作：/provider <名称|序号> 切换 · /provider add 新增 · /provider remove <名称|序号> 删除 · /provider rename <旧名> <新名> 重命名"));
+    out_line(dim("也可以用 /models 浏览全部供应商模型；用 /setup 修改当前供应商的名称/地址/Key/模型。"));
 }
 
-// 供应商面板（独立窗口 / 内联共用）：展示所有已配置供应商并支持按序号或名称切换。
+// 供应商面板（独立窗口 / 内联共用）：展示所有已配置供应商并支持切换、新增与删除。
 void print_provider_panel(AppConfig& config) {
     print_provider_list(config);
-    out_line(dim("输入序号或供应商名称切换（回车退出）。"));
+    out_line(dim("输入序号或供应商名称切换 · a 新增供应商 · d <序号|名称> 删除 · 回车退出。"));
     std::string answer;
     if (!prompt_line(cyan("供应商> "), answer)) return;
     answer = trim(answer);
     if (answer.empty()) return;
+    const std::string action = lower_ascii(answer);
+    if (action == "a" || action == "add") {
+        add_provider_interactive(config);
+        return;
+    }
+    if (action == "d" || action == "del" || action == "delete" || action == "remove" || action.starts_with("d ") ||
+        action.starts_with("del ") || action.starts_with("delete ") || action.starts_with("remove ")) {
+        std::string target = answer;
+        const std::size_t space = action.find(' ');
+        if (space != std::string::npos) target = trim(answer.substr(space + 1));
+        else {
+            if (!prompt_line("要删除的供应商序号或名称：", target)) return;
+            target = trim(target);
+        }
+        if (target.empty()) { out_line(dim("已取消删除。")); return; }
+        if (is_digits(target)) {
+            const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+            if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
+            target = config.providers[index - 1].name;
+        }
+        try {
+            config.remove_provider(target);
+            const bool saved = config.persist();
+            out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
+                     bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+        } catch (const std::exception& error) {
+            out_line(red("删除供应商失败：") + error.what());
+        }
+        return;
+    }
     std::string target = answer;
     if (is_digits(target)) {
         const std::size_t index = static_cast<std::size_t>(std::stoul(target));
@@ -1346,7 +1467,7 @@ void print_provider_panel(AppConfig& config) {
         target = config.providers[index - 1].name;
     }
     const ProviderConfig* provider = config.find_provider(target);
-    if (!provider) { out_line(red("未知供应商：") + answer); return; }
+    if (!provider) { out_line(red("未知供应商：") + answer + dim("；输入 a 新增供应商，或输入现有供应商的序号。")); return; }
     try {
         config.switch_provider(provider->name);
         const bool saved = config.persist();
@@ -1363,7 +1484,7 @@ const char* repl_help() {
            "  /status                      查看当前会话、模型、权限、工作区与用量\n"
            "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
-           "  /provider [名称|序号]        查看已配置的多个模型供应商，或切换当前供应商\n"
+           "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；add 新增、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
            "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置\n"
            "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
@@ -1867,6 +1988,61 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 print_provider_list(config);
                 return true;
             }
+            const std::string action = lower_ascii(argument);
+            if (action == "add" || action == "new") {
+                add_provider_interactive(config);
+                agent.reload_skills();
+                return true;
+            }
+            if (action == "remove" || action == "del" || action == "delete" || action.starts_with("remove ") ||
+                action.starts_with("del ") || action.starts_with("delete ")) {
+                std::string target = answer_argument(argument);
+                if (target.empty()) {
+                    out_line("用法：/provider remove <名称|序号>；先用 /provider 查看已配置供应商。");
+                    return true;
+                }
+                if (is_digits(target)) {
+                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    if (index < 1 || index > config.providers.size()) {
+                        out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。"));
+                        return true;
+                    }
+                    target = config.providers[index - 1].name;
+                }
+                const ProviderConfig* existing = config.find_provider(target);
+                if (!existing) {
+                    out_line(red("未知供应商：") + target + dim("；输入 /provider 查看已配置的供应商。"));
+                    return true;
+                }
+                const std::string removed_name = existing->name;
+                try {
+                    config.remove_provider(removed_name);
+                    const bool saved = config.persist();
+                    out_line(green("✓ ") + "已删除供应商 " + bold("[" + removed_name + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
+                             bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+                } catch (const std::exception& error) {
+                    out_line(red("删除供应商失败：") + error.what());
+                }
+                return true;
+            }
+            if (action == "rename" || action.starts_with("rename ")) {
+                std::istringstream stream(answer_argument(argument));
+                std::string old_name;
+                std::string new_name;
+                if (!(stream >> old_name >> new_name)) {
+                    out_line("用法：/provider rename <旧名称> <新名称>；也可以切换后用 /setup 修改当前供应商名称。");
+                    return true;
+                }
+                try {
+                    config.rename_provider(old_name, new_name);
+                    const bool saved = config.persist();
+                    out_line(green("✓ ") + "供应商已重命名：" + old_name + " → " + bold("[" + config.api.provider + "]") +
+                             dim(" · 当前模型 ") + bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+                } catch (const std::exception& error) {
+                    out_line(red("重命名供应商失败：") + error.what());
+                }
+                return true;
+            }
             std::string target = argument;
             if (is_digits(target)) {
                 const std::size_t index = static_cast<std::size_t>(std::stoul(target));
@@ -1878,7 +2054,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             const ProviderConfig* provider = config.find_provider(target);
             if (!provider) {
-                out_line(red("未知供应商：") + argument + dim("；输入 /provider 查看已配置的供应商。"));
+                out_line(red("未知供应商：") + argument + dim("；输入 /provider 查看已配置的供应商，或 /provider add 新增。"));
                 return true;
             }
             try {

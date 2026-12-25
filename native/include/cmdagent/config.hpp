@@ -143,6 +143,12 @@ struct AppConfig {
     void set_model(const std::string& model);
     // 切换当前供应商，恢复该供应商上次使用的模型（没有则用预置列表第一个模型）。
     void switch_provider(const std::string& name);
+    // 新增一个供应商（校验重名/地址；make_active 时同步设为当前供应商及其模型）。
+    void add_provider(ProviderConfig provider, bool make_active);
+    // 删除一个供应商（至少保留一个；删除当前供应商时自动切换到剩余第一个，并清理最近模型中的对应条目）。
+    void remove_provider(const std::string& name);
+    // 重命名供应商（校验重名/方括号，同步当前供应商名与 recent_models 的 [旧名] 前缀）。
+    void rename_provider(const std::string& old_name, const std::string& new_name);
     // 把内存中的配置写回 data 并落盘，返回是否写入成功（不抛异常）。
     bool persist();
     bool save() const;

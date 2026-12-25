@@ -59,39 +59,69 @@ ModelSelection parse_recent_entry(const std::string& entry, const std::string& d
 
 ProviderConfig parse_provider_json(const json& item, const std::string& fallback_name, const ApiConfig& defaults) {
     if (!item.is_object()) throw ConfigError("providers 中的每一项必须是 JSON 对象。");
+    auto pick = [&](std::initializer_list<const char*> keys) -> const json* {
+        for (const char* key : keys) {
+            if (item.contains(key) && !item.at(key).is_null()) return &item.at(key);
+        }
+        return nullptr;
+    };
     ProviderConfig provider;
     std::string raw_name = fallback_name;
-    if (item.contains("name")) {
-        if (!item.at("name").is_string()) throw ConfigError("供应商 name 必须是字符串。");
-        raw_name = item.at("name").get<std::string>();
+    if (const json* value = pick({"name", "id", "provider"})) {
+        if (!value->is_string()) throw ConfigError("供应商 name 必须是字符串。");
+        raw_name = value->get<std::string>();
     }
     provider.name = normalize_provider_name(raw_name, "供应商名称");
-    if (!item.contains("base_url") || !item.at("base_url").is_string() || trim(item.at("base_url").get<std::string>()).empty()) {
+    const json* base_url_value = pick({"base_url", "baseUrl"});
+    if (!base_url_value || !base_url_value->is_string() || trim(base_url_value->get<std::string>()).empty()) {
         throw ConfigError("供应商 " + provider.name + " 缺少 base_url。");
     }
-    provider.base_url = trim(item.at("base_url").get<std::string>());
+    provider.base_url = trim(base_url_value->get<std::string>());
     while (provider.base_url.ends_with('/')) provider.base_url.pop_back();
     if (!provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://")) {
         throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
     }
     // 显式供应商不默认继承顶层 api_key（避免把一家供应商的密钥发给另一家），但继承其余连接默认值。
-    provider.api_key = item.value("api_key", "");
-    provider.api_key_env = item.value("api_key_env", defaults.api_key_env);
+    if (const json* value = pick({"api_key", "apiKey"})) {
+        if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 api_key 必须是字符串。");
+        provider.api_key = value->get<std::string>();
+    } else {
+        provider.api_key = "";
+    }
+    if (const json* value = pick({"api_key_env", "apiKeyEnv"})) {
+        if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 api_key_env 必须是字符串。");
+        provider.api_key_env = value->get<std::string>();
+    } else {
+        provider.api_key_env = defaults.api_key_env;
+    }
     if (provider.api_key_env.empty()) provider.api_key_env = "CMDAGENT_API_KEY";
-    provider.timeout = positive_int(item, "timeout", defaults.timeout, "供应商 " + provider.name + " 的 timeout");
-    provider.max_tokens = positive_int(item, "max_tokens", defaults.max_tokens, "供应商 " + provider.name + " 的 max_tokens");
-    if (item.contains("temperature")) {
-        if (item.at("temperature").is_null()) provider.temperature.reset();
-        else provider.temperature = item.at("temperature").get<double>();
+    const auto read_positive = [&](std::initializer_list<const char*> keys, int fallback, const std::string& label) {
+        if (const json* value = pick(keys)) {
+            if (!value->is_number_integer() || value->get<int>() <= 0) throw ConfigError(label + " 必须大于 0。");
+            return value->get<int>();
+        }
+        return fallback;
+    };
+    provider.timeout = read_positive({"timeout"}, defaults.timeout, "供应商 " + provider.name + " 的 timeout");
+    provider.max_tokens = read_positive({"max_tokens", "maxTokens"}, defaults.max_tokens, "供应商 " + provider.name + " 的 max_tokens");
+    if (const json* value = pick({"temperature"})) {
+        if (value->is_null()) provider.temperature.reset();
+        else if (value->is_number()) provider.temperature = value->get<double>();
+        else throw ConfigError("供应商 " + provider.name + " 的 temperature 必须是数字。");
     } else {
         provider.temperature = defaults.temperature;
     }
-    provider.max_retries = nonnegative_int(item, "max_retries", defaults.max_retries, "供应商 " + provider.name + " 的 max_retries");
-    if (item.contains("extra_headers")) provider.extra_headers = string_map(item.at("extra_headers"), "供应商 " + provider.name + " 的 extra_headers");
+    if (const json* value = pick({"max_retries", "maxRetries"})) {
+        if (!value->is_number_integer() || value->get<int>() < 0) throw ConfigError("供应商 " + provider.name + " 的 max_retries 不能小于 0。");
+        provider.max_retries = value->get<int>();
+    } else {
+        provider.max_retries = defaults.max_retries;
+    }
+    if (const json* value = pick({"extra_headers", "extraHeaders"})) provider.extra_headers = string_map(*value, "供应商 " + provider.name + " 的 extra_headers");
     else provider.extra_headers = defaults.extra_headers;
-    if (item.contains("models") && !item.at("models").is_null()) {
-        if (!item.at("models").is_array()) throw ConfigError("供应商 " + provider.name + " 的 models 必须是字符串数组。");
-        for (const json& raw_model : item.at("models")) {
+    if (const json* value = pick({"models"})) {
+        if (!value->is_array()) throw ConfigError("供应商 " + provider.name + " 的 models 必须是字符串数组。");
+        for (const json& raw_model : *value) {
             if (!raw_model.is_string()) throw ConfigError("供应商 " + provider.name + " 的 models 必须是字符串数组。");
             const std::string model = trim(raw_model.get<std::string>());
             if (model.empty()) continue;
@@ -100,9 +130,9 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
             if (!duplicate) provider.models.push_back(model);
         }
     }
-    if (item.contains("last_model")) {
-        if (!item.at("last_model").is_string()) throw ConfigError("供应商 " + provider.name + " 的 last_model 必须是字符串。");
-        provider.last_model = trim(item.at("last_model").get<std::string>());
+    if (const json* value = pick({"last_model", "lastModel"})) {
+        if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 last_model 必须是字符串。");
+        provider.last_model = trim(value->get<std::string>());
     }
     return provider;
 }
@@ -388,6 +418,91 @@ void AppConfig::switch_provider(const std::string& name) {
     select_model(provider->name, model);
 }
 
+void AppConfig::add_provider(ProviderConfig provider, bool make_active) {
+    provider.name = normalize_provider_name(provider.name, "供应商名称");
+    provider.base_url = trim(provider.base_url);
+    while (provider.base_url.ends_with('/')) provider.base_url.pop_back();
+    if (provider.base_url.empty()) throw ConfigError("供应商 " + provider.name + " 缺少 base_url。");
+    if (!provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://")) {
+        throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
+    }
+    if (find_provider(provider.name)) throw ConfigError("供应商名称已存在：" + provider.name + "（大小写不敏感）。");
+    if (trim(provider.api_key_env).empty()) provider.api_key_env = "CMDAGENT_API_KEY";
+    // 去重预置模型并清理空白。
+    std::vector<std::string> models;
+    for (const std::string& raw : provider.models) {
+        const std::string model = trim(raw);
+        if (model.empty()) continue;
+        bool duplicate = false;
+        for (const std::string& existing : models) if (iequals(existing, model)) { duplicate = true; break; }
+        if (!duplicate) models.push_back(model);
+    }
+    provider.models = std::move(models);
+    provider.last_model = trim(provider.last_model);
+    if (provider.last_model.empty() && !provider.models.empty()) provider.last_model = provider.models.front();
+    providers.push_back(std::move(provider));
+    if (make_active) {
+        const ProviderConfig& added = providers.back();
+        std::string model = added.last_model;
+        if (model.empty() && !added.models.empty()) model = added.models.front();
+        if (model.empty()) model = api.model.empty() ? "gpt-4o-mini" : api.model;
+        select_model(added.name, model);
+    }
+}
+
+void AppConfig::remove_provider(const std::string& name) {
+    if (providers.size() <= 1) throw ConfigError("至少需要保留一个供应商，无法删除 [" + trim(name) + "]。");
+    auto it = std::find_if(providers.begin(), providers.end(), [&](const ProviderConfig& provider) { return iequals(provider.name, trim(name)); });
+    if (it == providers.end()) throw ConfigError("未知供应商：" + trim(name));
+    const std::string removed_name = it->name;
+    const bool was_active = iequals(api.provider, removed_name);
+    providers.erase(it);
+    // 清理最近模型中属于被删除供应商的条目。
+    api.recent_models.erase(std::remove_if(api.recent_models.begin(), api.recent_models.end(), [&](const std::string& entry) {
+        const std::string trimmed = trim(entry);
+        if (!trimmed.starts_with("[")) return false;
+        const std::size_t close = trimmed.find(']');
+        return close != std::string::npos && iequals(trim(trimmed.substr(1, close - 1)), removed_name);
+    }), api.recent_models.end());
+    if (was_active) {
+        const ProviderConfig& next = providers.front();
+        std::string model = trim(next.last_model);
+        if (model.empty() && !next.models.empty()) model = next.models.front();
+        if (model.empty()) model = api.model.empty() ? "gpt-4o-mini" : api.model;
+        select_model(next.name, model);
+    }
+    if (api.recent_models.empty()) api.recent_models.push_back(active_model_label());
+}
+
+void AppConfig::rename_provider(const std::string& old_name, const std::string& new_name) {
+    ProviderConfig* provider = find_provider(old_name);
+    if (!provider) throw ConfigError("未知供应商：" + trim(old_name));
+    const std::string target = normalize_provider_name(new_name, "供应商名称");
+    if (target == provider->name) return;
+    if (ProviderConfig* existing = find_provider(target)) {
+        if (existing != provider) throw ConfigError("供应商名称已存在：" + target + "（大小写不敏感）。");
+    }
+    const std::string previous = provider->name;
+    const bool was_active = iequals(api.provider, previous);
+    provider->name = target;
+    if (was_active) api.provider = target;
+    for (std::string& entry : api.recent_models) {
+        const std::string trimmed = trim(entry);
+        if (!trimmed.starts_with("[")) continue;
+        const std::size_t close = trimmed.find(']');
+        if (close == std::string::npos) continue;
+        if (!iequals(trim(trimmed.substr(1, close - 1)), previous)) continue;
+        entry = format_model_label(target, trim(trimmed.substr(close + 1)));
+    }
+    // 保证当前模型在最近列表中并带有新前缀。
+    if (was_active) {
+        const std::string label = active_model_label();
+        bool found = false;
+        for (const std::string& entry : api.recent_models) if (iequals(entry, label)) { found = true; break; }
+        if (!found) api.recent_models.insert(api.recent_models.begin(), label);
+    }
+}
+
 bool AppConfig::save() const {
     fs::create_directories(path.parent_path());
     const fs::path temporary = create_temp_file(L"cfg");
@@ -450,25 +565,35 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.api.extra_headers = string_map(api.value("extra_headers", json::object()), "api.extra_headers");
     const std::vector<std::string> raw_recent = string_list(api, "recent_models", {});
 
-    // 解析 providers：支持对象数组或 { "名称": {...} } 映射；未配置时由顶层 api 段生成单一供应商。
+    // 解析 providers：支持对象数组、{ "名称": {...} } 映射、单个供应商对象，以及 Codex 风格的 model_providers 别名。
     bool has_explicit_providers = false;
-    if (input.contains("providers") && !input.at("providers").is_null()) {
-        const json& providers_json = input.at("providers");
-        if (providers_json.is_array()) {
-            for (const json& item : providers_json) {
-                ProviderConfig provider = parse_provider_json(item, "", result.api);
-                if (result.find_provider(provider.name)) throw ConfigError("供应商名称重复：" + provider.name);
-                result.providers.push_back(std::move(provider));
-                has_explicit_providers = true;
+    const json* providers_node = nullptr;
+    if (input.contains("providers") && !input.at("providers").is_null()) providers_node = &input.at("providers");
+    else if (input.contains("model_providers") && !input.at("model_providers").is_null()) providers_node = &input.at("model_providers");
+    if (providers_node) {
+        auto fallback_name_for = [](const json& item) -> std::string {
+            if (!item.is_object()) return "";
+            for (const char* key : {"base_url", "baseUrl"}) {
+                if (item.contains(key) && item.at(key).is_string()) return derive_provider_name(item.at(key).get<std::string>());
             }
-        } else if (providers_json.is_object()) {
-            for (auto it = providers_json.begin(); it != providers_json.end(); ++it) {
-                const json& item = it.value();
-                if (!item.is_object()) throw ConfigError("providers 中的每一项必须是 JSON 对象。");
-                ProviderConfig provider = parse_provider_json(item, it.key(), result.api);
-                if (result.find_provider(provider.name)) throw ConfigError("供应商名称重复：" + provider.name);
-                result.providers.push_back(std::move(provider));
-                has_explicit_providers = true;
+            return "";
+        };
+        auto append_provider = [&](ProviderConfig provider) {
+            if (result.find_provider(provider.name)) throw ConfigError("供应商名称重复：" + provider.name);
+            result.providers.push_back(std::move(provider));
+            has_explicit_providers = true;
+        };
+        const json& node = *providers_node;
+        if (node.is_array()) {
+            for (const json& item : node) append_provider(parse_provider_json(item, fallback_name_for(item), result.api));
+        } else if (node.is_object()) {
+            const bool single_provider = node.contains("base_url") || node.contains("baseUrl");
+            if (single_provider) {
+                append_provider(parse_provider_json(node, fallback_name_for(node), result.api));
+            } else {
+                for (auto it = node.begin(); it != node.end(); ++it) {
+                    append_provider(parse_provider_json(it.value(), it.key(), result.api));
+                }
             }
         } else {
             throw ConfigError("providers 必须是对象数组或名称映射。");
@@ -485,10 +610,54 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
             requested_provider = trim(input.at("provider").get<std::string>());
         }
         ProviderConfig* active = nullptr;
-        if (!requested_provider.empty()) {
-            active = result.find_provider(requested_provider);
-            if (!active) throw ConfigError("api.provider 指向未知供应商：" + requested_provider);
-        } else {
+        if (!requested_provider.empty()) active = result.find_provider(requested_provider);
+
+        // 多供应商共存兼容：如果顶层 api 段是旧版单供应商配置（带 base_url / api_key / model 等），
+        // 且它不属于 providers 里已有的供应商，则把它也并入 providers，而不是丢弃旧供应商。
+        const bool top_api_present = input.contains("api") && input.at("api").is_object();
+        if (!active && top_api_present) {
+            const bool legacy_meaningful = api.contains("base_url") || api.contains("api_key") || api.contains("api_key_env") ||
+                                           api.contains("model") || api.contains("recent_models");
+            if (legacy_meaningful) {
+                std::string legacy_name = requested_provider;
+                if (legacy_name.empty()) legacy_name = derive_provider_name(result.api.base_url);
+                legacy_name = normalize_provider_name(legacy_name, "供应商名称");
+                if (ProviderConfig* existing = result.find_provider(legacy_name)) {
+                    active = existing;
+                } else {
+                    if (!result.api.base_url.starts_with("http://") && !result.api.base_url.starts_with("https://")) {
+                        throw ConfigError("api.base_url 必须是 http:// 或 https:// URL。");
+                    }
+                    if (trim(result.api.model).empty()) throw ConfigError("api.model 不能为空。");
+                    ProviderConfig legacy;
+                    legacy.name = legacy_name;
+                    legacy.base_url = result.api.base_url;
+                    legacy.api_key = result.api.api_key;
+                    legacy.api_key_env = result.api.api_key_env;
+                    legacy.timeout = result.api.timeout;
+                    legacy.max_tokens = result.api.max_tokens;
+                    legacy.temperature = result.api.temperature;
+                    legacy.max_retries = result.api.max_retries;
+                    legacy.extra_headers = result.api.extra_headers;
+                    auto add_legacy_model = [&](const std::string& id) {
+                        const std::string model = trim(id);
+                        if (model.empty()) return;
+                        for (const std::string& existing : legacy.models) if (iequals(existing, model)) return;
+                        legacy.models.push_back(model);
+                    };
+                    add_legacy_model(result.api.model);
+                    for (const std::string& entry : raw_recent) {
+                        const ModelSelection parsed = parse_recent_entry(entry, legacy.name);
+                        if (iequals(parsed.provider, legacy.name)) add_legacy_model(parsed.model);
+                    }
+                    legacy.last_model = trim(result.api.model);
+                    result.providers.push_back(std::move(legacy));
+                    active = &result.providers.back();
+                }
+            }
+        }
+        if (!active) {
+            if (!requested_provider.empty()) throw ConfigError("api.provider 指向未知供应商：" + requested_provider);
             active = &result.providers.front();
         }
         std::string active_model;
