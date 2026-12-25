@@ -1,0 +1,138 @@
+#include "cmdagent/common.hpp"
+
+#include <cctype>
+#include <cwctype>
+
+namespace cmdagent {
+
+std::string utf8_from_wide(std::wstring_view value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) throw AgentError(windows_last_error("UTF-16 转 UTF-8 失败"));
+    std::string result(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), size, nullptr, nullptr);
+    return result;
+}
+
+std::wstring wide_from_utf8(std::string_view value) {
+    if (value.empty()) return {};
+    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    UINT code_page = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (size <= 0) {
+        code_page = CP_ACP;
+        flags = 0;
+        size = MultiByteToWideChar(code_page, flags, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    }
+    if (size <= 0) throw AgentError(windows_last_error("文本转 UTF-16 失败"));
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(code_page, flags, value.data(), static_cast<int>(value.size()), result.data(), size);
+    return result;
+}
+
+std::string bytes_to_utf8(std::string_view value) {
+    if (value.empty()) return {};
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0) > 0) {
+        return std::string(value);
+    }
+    const int size = MultiByteToWideChar(CP_ACP, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (size <= 0) return std::string(value);
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, value.data(), static_cast<int>(value.size()), wide.data(), size);
+    return utf8_from_wide(wide);
+}
+
+std::string lower_ascii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+std::string trim(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+bool iequals(std::string_view left, std::string_view right) {
+    return lower_ascii(std::string(left)) == lower_ascii(std::string(right));
+}
+
+std::optional<std::string> environment_value(const std::string& name) {
+    const std::wstring wide_name = wide_from_utf8(name);
+    const DWORD needed = GetEnvironmentVariableW(wide_name.c_str(), nullptr, 0);
+    if (needed == 0) return std::nullopt;
+    std::wstring value(static_cast<std::size_t>(needed), L'\0');
+    GetEnvironmentVariableW(wide_name.c_str(), value.data(), needed);
+    value.resize(needed - 1);
+    return utf8_from_wide(value);
+}
+
+fs::path normalized_path(const fs::path& path, const fs::path& base) {
+    fs::path combined = path;
+    if (combined.is_relative()) combined = (base.empty() ? fs::current_path() : base) / combined;
+    std::error_code error;
+    fs::path result = fs::weakly_canonical(combined, error);
+    return error ? fs::absolute(combined).lexically_normal() : result;
+}
+
+std::string read_text_file(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) throw AgentError("无法读取文件：" + path_text(path));
+    std::string content((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    if (content.starts_with("\xEF\xBB\xBF")) content.erase(0, 3);
+    return content;
+}
+
+void write_text_file(const fs::path& path, std::string_view content) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    if (!stream) throw AgentError("无法写入文件：" + path_text(path));
+    stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!stream) throw AgentError("写入文件失败：" + path_text(path));
+}
+
+std::string dump_json(const json& value, int indent) {
+    return value.dump(indent, ' ', false, json::error_handler_t::replace);
+}
+
+std::string utf8_prefix(std::string_view value, std::size_t max_characters, bool& truncated) {
+    std::size_t index = 0;
+    std::size_t count = 0;
+    while (index < value.size() && count < max_characters) {
+        const unsigned char c = static_cast<unsigned char>(value[index]);
+        std::size_t length = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (index + length > value.size()) length = 1;
+        index += length;
+        ++count;
+    }
+    truncated = index < value.size();
+    return std::string(value.substr(0, index));
+}
+
+std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& truncated) {
+    truncated = value.size() > max_bytes;
+    if (!truncated) return std::string(value);
+    return std::string(value.substr(0, max_bytes)) + "\n...[输出已截断，原始字节数 " + std::to_string(value.size()) + "]";
+}
+
+std::string path_text(const fs::path& path) { return utf8_from_wide(path.wstring()); }
+
+fs::path current_executable_path() {
+    std::wstring buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0) throw AgentError(windows_last_error("无法获取程序路径"));
+    buffer.resize(length);
+    return fs::path(buffer);
+}
+
+std::string windows_last_error(const std::string& prefix, DWORD error) {
+    wchar_t* message = nullptr;
+    const DWORD length = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, error, 0, reinterpret_cast<wchar_t*>(&message), 0, nullptr);
+    std::wstring text = length && message ? std::wstring(message, length) : L"未知错误";
+    if (message) LocalFree(message);
+    return prefix + " (Win32 " + std::to_string(error) + "): " + trim(utf8_from_wide(text));
+}
+
+} // namespace cmdagent

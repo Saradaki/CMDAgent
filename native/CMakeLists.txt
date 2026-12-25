@@ -32,6 +32,11 @@ endif()
 
 add_executable(CMDAgent src/main.cpp)
 target_link_libraries(CMDAgent PRIVATE cmdagent_native_lib)
+if(MSVC)
+    target_link_options(CMDAgent PRIVATE /ENTRY:wmainCRTStartup)
+else()
+    target_link_options(CMDAgent PRIVATE -municode)
+endif()
 set_target_properties(CMDAgent PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 enable_testing()

@@ -1,0 +1,58 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace cmdagent {
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+class AgentError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+class ConfigError : public AgentError { public: using AgentError::AgentError; };
+class PermissionDenied : public AgentError { public: using AgentError::AgentError; };
+class OperationCancelled : public AgentError { public: using AgentError::AgentError; };
+class OpenAIError : public AgentError { public: using AgentError::AgentError; };
+
+std::string utf8_from_wide(std::wstring_view value);
+std::wstring wide_from_utf8(std::string_view value);
+std::string bytes_to_utf8(std::string_view value);
+std::string lower_ascii(std::string value);
+std::string trim(std::string value);
+bool iequals(std::string_view left, std::string_view right);
+std::optional<std::string> environment_value(const std::string& name);
+fs::path normalized_path(const fs::path& path, const fs::path& base = {});
+std::string read_text_file(const fs::path& path);
+void write_text_file(const fs::path& path, std::string_view content);
+std::string dump_json(const json& value, int indent = -1);
+std::string utf8_prefix(std::string_view value, std::size_t max_characters, bool& truncated);
+std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& truncated);
+std::string path_text(const fs::path& path);
+fs::path current_executable_path();
+std::string windows_last_error(const std::string& prefix, DWORD error = GetLastError());
+} // namespace cmdagent
