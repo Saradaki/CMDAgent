@@ -5,7 +5,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 
 ## 相比 0.1.0 的改进
 
-- **会话历史**：对话自动保存到 `<配置目录>/sessions/<时间戳>.json`，支持 `--continue` / `--resume <编号|ID>`、`/sessions`、`/resume`、`/history`；最近使用的模型也记在配置的 `api.recent_models` 中。
+- **会话历史**：对话自动保存到 `<Data 目录>/sessions/<时间戳>.json`，支持 `--continue` / `--resume <编号|ID>`、`/sessions`、`/resume`、`/history`；最近使用的模型也记在配置的 `api.recent_models` 中。
 - **工作区不再卡死**：默认工作区自动探测项目根；越界路径/只读目录写入可以在提示中**单次 / 本会话 / 永久**授权；`/add-dir <目录>` 和 `--add-dir` 可临时追加工作区；配置里不存在的工作区会自动回退并提示。
 - **工具更全**：`read_file`（支持 `offset` / `limit` / `max_chars` 分页）、`write_file`、`edit_file`（精确替换，支持 `replace_all`）、`list_directory`、`make_directory`、`glob`（`*`、`**`、`?`）、`grep`（正则 + `include` 过滤）、`run_command`。
 - **上下文与记忆**：自动读取项目根下的 `CMDAGENT.md` / `AGENTS.md` 注入系统提示（`/init` 可让模型生成）；历史过长自动裁剪；`/compact` 把当前对话压缩成摘要。
@@ -63,7 +63,7 @@ CMDAgent skills | check | window   其它子命令
 
 | 选项 | 说明 |
 | --- | --- |
-| `--config <文件>` | 指定配置文件（默认 `%APPDATA%\CMDAgent\native-config.json`） |
+| `--config <文件>` | 指定配置文件（默认 `%APPDATA%\CMDAgent\Data\native-config.json`） |
 | `--mode <ask\|smart\|full>` | 权限模式（默认取配置 `permissions.mode`，缺省为 `ask`） |
 | `--yolo` | 等同 `--mode full`，跳过所有审批 |
 | `--add-dir <目录>` | 额外授权一个工作区目录（可重复，仅本次运行） |
@@ -128,6 +128,17 @@ CMDAgent skills | check | window   其它子命令
 
 缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。
 
+## 数据与临时文件目录
+
+应用主目录默认是 `%APPDATA%\CMDAgent`（可用环境变量 `CMDAGENT_HOME` 覆盖，没有 `APPDATA` 时回退到 exe 所在目录），其下固定分为两个文件夹：
+
+| 目录 | 内容 |
+| --- | --- |
+| `Data\` | 用户数据：配置文件 `native-config.json`、会话目录 `sessions\`（`session.dir` 相对于配置文件所在目录解析） |
+| `Temp\` | 临时文件：保存配置、保存会话、写入/编辑工作区文件时用于原子替换的暂存文件（`GetTempFileNameW` 生成），替换完成后立即清理，启动时自动确保目录存在 |
+
+旧版布局（主目录下直接放 `native-config.json`、`sessions\` 和 `native-config.json.bak*`）会在首次启动时自动迁入 `Data\`，已有同名文件不覆盖；也可以直接用 `--config <文件>` 把配置放到任意位置。
+
 ## 测试
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd）、会话存储。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd）、会话存储、Data/Temp 目录布局与旧布局迁移。

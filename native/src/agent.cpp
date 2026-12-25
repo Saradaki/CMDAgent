@@ -97,14 +97,11 @@ std::string extract_lines(const std::string& content, int start_line, int end_li
 }
 
 void atomic_write_file(const fs::path& path, const std::string& content) {
-    wchar_t temporary_buffer[MAX_PATH];
-    if (GetTempFileNameW(path.parent_path().c_str(), L"cmd", 0, temporary_buffer) == 0) {
-        throw AgentError(windows_last_error("无法创建临时文件"));
-    }
-    const fs::path temporary(temporary_buffer);
+    // 先写入应用 Temp 目录中的临时文件，再整体替换目标，避免在用户工作区留下 .tmp 文件。
+    const fs::path temporary = create_temp_file(L"cmd");
     try {
         write_text_file(temporary, content);
-        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED)) {
             throw AgentError(windows_last_error("无法替换目标文件"));
         }
     } catch (...) {

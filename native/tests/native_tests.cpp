@@ -613,6 +613,92 @@ struct TestEnv {
     fs::path workspace;
 };
 
+int count_files(const fs::path& directory) {
+    std::error_code error;
+    int count = 0;
+    if (!fs::is_directory(directory, error)) return 0;
+    for (fs::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        if (it->is_regular_file()) ++count;
+    }
+    return count;
+}
+
+std::wstring get_env(const wchar_t* name) {
+    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (size == 0) return L"";
+    std::wstring buffer(size, L'\0');
+    const DWORD written = GetEnvironmentVariableW(name, buffer.data(), size);
+    buffer.resize(written);
+    return buffer;
+}
+
+void set_env(const wchar_t* name, const std::wstring& value) {
+    SetEnvironmentVariableW(name, value.empty() ? nullptr : value.c_str());
+}
+
+void test_app_layout(const fs::path& base) {
+    const fs::path home = base / L"home";
+    fs::create_directories(home);
+    const std::wstring previous_home = get_env(L"CMDAGENT_HOME");
+    const std::wstring previous_config = get_env(L"CMDAGENT_NATIVE_CONFIG");
+    set_env(L"CMDAGENT_NATIVE_CONFIG", L"");
+    set_env(L"CMDAGENT_HOME", home.wstring());
+
+    check(iequals(path_text(app_home_directory()), path_text(normalized_path(home))), "CMDAGENT_HOME 决定应用主目录");
+    check(iequals(path_text(app_data_directory()), path_text(app_home_directory() / L"Data")) &&
+          iequals(path_text(app_temp_directory()), path_text(app_home_directory() / L"Temp")), "用户数据目录为 Data，临时目录为 Temp");
+    check(iequals(path_text(default_config_path()), path_text(app_data_directory() / L"native-config.json")),
+          "默认配置路径位于 Data\\native-config.json");
+
+    const fs::path workspace = base / L"workspace";
+    fs::create_directories(workspace);
+    AppConfig config = AppConfig::from_json(default_config_path(), default_config_data(workspace, workspace / L"skills"));
+    check(config.save(), "配置保存到 Data 目录");
+    check(fs::is_regular_file(app_data_directory() / L"native-config.json"), "配置文件生成在 Data 目录");
+    check(fs::is_directory(app_temp_directory()) && count_files(app_temp_directory()) == 0, "保存配置使用 Temp 暂存并清理临时文件");
+    check(count_files(app_data_directory()) == 1, "Data 目录中不残留 .tmp 文件");
+
+    SessionStore store(config.base_dir() / L"sessions");
+    const json messages = json::array({json{{"role", "user"}, {"content", "布局测试"}}});
+    check(store.save("layout-1", messages, "model-a", workspace), "会话保存到 Data\\sessions");
+    check(fs::is_regular_file(app_data_directory() / L"sessions" / L"layout-1.json"), "会话文件位于 Data\\sessions");
+    check(count_files(app_temp_directory()) == 0, "保存会话后 Temp 不残留临时文件");
+
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent agent(config, client, manager, skills, permissions);
+    const json written = json::parse(agent.call_tool("write_file", {{"path", "layout.txt"}, {"content", "one"}}));
+    check(written.value("type", "") != "tool_error" && read_text_file(workspace / L"layout.txt") == "one", "write_file 经由 Temp 暂存写入工作区");
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    const json edited = json::parse(agent.call_tool("edit_file", {{"path", "layout.txt"}, {"old_string", "one"}, {"new_string", "two"}}));
+    check(edited.value("replaced", 0) == 1 && read_text_file(workspace / L"layout.txt") == "two", "edit_file 经由 Temp 暂存替换文件");
+    check(count_files(app_temp_directory()) == 0 && !fs::exists(workspace / L"layout.txt.tmp"), "写入工作区后不残留临时文件");
+
+    const fs::path legacy = base / L"legacy-home";
+    fs::create_directories(legacy / L"sessions");
+    write_text_file(legacy / L"native-config.json", "{}");
+    write_text_file(legacy / L"sessions" / L"old.json", "{}");
+    write_text_file(legacy / L"native-config.json.bak-20260101", "{}");
+    check(migrate_legacy_layout(legacy), "检测到旧版布局并迁移");
+    check(!fs::exists(legacy / L"native-config.json") && fs::is_regular_file(legacy / L"Data" / L"native-config.json"), "旧配置迁入 Data 目录");
+    check(fs::is_regular_file(legacy / L"Data" / L"sessions" / L"old.json") && !fs::exists(legacy / L"sessions"), "旧会话目录迁入 Data 目录");
+    check(fs::is_regular_file(legacy / L"Data" / L"native-config.json.bak-20260101"), "旧配置备份一并迁入 Data 目录");
+    check(!migrate_legacy_layout(legacy), "没有旧版文件时迁移为空操作");
+
+    const fs::path legacy2 = base / L"legacy-home-2";
+    fs::create_directories(legacy2 / L"Data");
+    write_text_file(legacy2 / L"native-config.json", "old");
+    write_text_file(legacy2 / L"Data" / L"native-config.json", "new");
+    migrate_legacy_layout(legacy2);
+    check(read_text_file(legacy2 / L"Data" / L"native-config.json") == "new", "迁移不覆盖 Data 中已有的新配置");
+
+    set_env(L"CMDAGENT_HOME", previous_home);
+    set_env(L"CMDAGENT_NATIVE_CONFIG", previous_config);
+}
+
 TestEnv make_env() {
     TestEnv env;
     env.base = temporary_directory();
@@ -628,6 +714,8 @@ int main() {
     const cmdagent::fs::path base = cmdagent::temporary_directory();
     const cmdagent::fs::path workspace = base / L"workspace";
     cmdagent::fs::create_directories(workspace);
+    // 单元测试的主目录隔离到测试临时目录，避免触碰真实的 Data / Temp。
+    cmdagent::set_env(L"CMDAGENT_HOME", (base / L"app-home").wstring());
     cmdagent::run_test("config defaults", [&] { cmdagent::test_config_defaults(base, workspace); });
     cmdagent::run_test("workspace and validator", [&] {
         const auto env = cmdagent::make_env();
@@ -661,6 +749,10 @@ int main() {
     cmdagent::run_test("session store", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_session_store(env.base, env.workspace);
+    });
+    cmdagent::run_test("data and temp layout", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_app_layout(env.base);
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

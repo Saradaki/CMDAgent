@@ -140,15 +140,16 @@ bool SessionStore::save(const std::string& id, const json& messages, const std::
     record["cwd"] = path_text(cwd);
     record["model"] = model;
     record["messages"] = messages;
-    const fs::path temporary = directory_ / (wide_from_utf8(id) + L".json.tmp");
+    fs::path temporary;
     try {
+        temporary = create_temp_file(L"ses");
         write_text_file(temporary, dump_json(record, 2) + "\n");
-        if (!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED)) {
             fs::remove(temporary, error);
             return false;
         }
     } catch (const std::exception&) {
-        fs::remove(temporary, error);
+        if (!temporary.empty()) fs::remove(temporary, error);
         return false;
     }
     return true;

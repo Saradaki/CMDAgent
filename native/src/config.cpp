@@ -108,13 +108,16 @@ void AppConfig::set_model(const std::string& model) {
 
 bool AppConfig::save() const {
     fs::create_directories(path.parent_path());
-    fs::path temporary = path;
-    temporary += L".tmp";
-    write_text_file(temporary, dump_json(data, 2) + "\n");
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const fs::path temporary = create_temp_file(L"cfg");
+    try {
+        write_text_file(temporary, dump_json(data, 2) + "\n");
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED)) {
+            throw ConfigError(windows_last_error("无法保存配置"));
+        }
+    } catch (...) {
         std::error_code ignored;
         fs::remove(temporary, ignored);
-        throw ConfigError(windows_last_error("无法保存配置"));
+        throw;
     }
     return true;
 }
@@ -221,11 +224,95 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     return result;
 }
 
+fs::path app_home_directory() {
+    if (const auto override = environment_value("CMDAGENT_HOME")) {
+        const std::string value = trim(*override);
+        if (!value.empty()) return normalized_path(fs::path(wide_from_utf8(value)));
+    }
+    if (const auto appdata = environment_value("APPDATA")) {
+        const std::string value = trim(*appdata);
+        if (!value.empty()) return normalized_path(fs::path(wide_from_utf8(value)) / L"CMDAgent");
+    }
+    return normalized_path(current_executable_path().parent_path());
+}
+
+fs::path app_data_directory() {
+    return app_home_directory() / L"Data";
+}
+
+fs::path app_temp_directory() {
+    return app_home_directory() / L"Temp";
+}
+
+fs::path create_temp_file(const std::wstring& prefix) {
+    const fs::path directory = app_temp_directory();
+    std::error_code error;
+    fs::create_directories(directory, error);
+    if (error || !fs::is_directory(directory)) throw AgentError("无法创建临时目录：" + path_text(directory));
+    const std::wstring safe_prefix = prefix.size() >= 3 ? prefix.substr(0, 3) : prefix + std::wstring(3 - prefix.size(), L'_');
+    wchar_t buffer[MAX_PATH] = {};
+    if (GetTempFileNameW(directory.c_str(), safe_prefix.c_str(), 0, buffer) == 0) {
+        throw AgentError(windows_last_error("无法创建临时文件"));
+    }
+    return fs::path(buffer);
+}
+
+namespace {
+
+void relocate_path(const fs::path& from, const fs::path& to, bool directory) {
+    std::error_code error;
+    fs::create_directories(to.parent_path(), error);
+    error.clear();
+    fs::rename(from, to, error);
+    if (!error) return;
+    error.clear();
+    if (directory) fs::copy(from, to, fs::copy_options::recursive, error);
+    else fs::copy_file(from, to, fs::copy_options::overwrite_existing, error);
+    if (!error) {
+        error.clear();
+        fs::remove_all(from, error);
+    }
+}
+
+} // namespace
+
+bool migrate_legacy_layout(const fs::path& home) {
+    const fs::path base = normalized_path(home);
+    const fs::path data = base / L"Data";
+    bool migrated = false;
+    std::error_code error;
+    const fs::path legacy_config = base / L"native-config.json";
+    const fs::path new_config = data / L"native-config.json";
+    if (fs::is_regular_file(legacy_config, error) && !fs::exists(new_config)) {
+        relocate_path(legacy_config, new_config, false);
+        if (!fs::exists(legacy_config)) migrated = true;
+    }
+    error.clear();
+    const fs::path legacy_sessions = base / L"sessions";
+    const fs::path new_sessions = data / L"sessions";
+    if (fs::is_directory(legacy_sessions, error) && !fs::exists(new_sessions)) {
+        relocate_path(legacy_sessions, new_sessions, true);
+        if (!fs::exists(legacy_sessions)) migrated = true;
+    }
+    error.clear();
+    std::vector<fs::path> backups;
+    for (fs::directory_iterator it(base, error), end; !error && it != end; it.increment(error)) {
+        if (!it->is_regular_file()) continue;
+        const std::string name = lower_ascii(path_text(it->path().filename()));
+        if (name.starts_with("native-config.json.bak")) backups.push_back(it->path());
+    }
+    for (const fs::path& backup : backups) {
+        const fs::path target = data / backup.filename();
+        if (fs::exists(target)) continue;
+        relocate_path(backup, target, false);
+        if (!fs::exists(backup)) migrated = true;
+    }
+    return migrated;
+}
+
 fs::path default_config_path() {
     if (const auto override = environment_value("CMDAGENT_NATIVE_CONFIG")) return normalized_path(fs::path(wide_from_utf8(*override)));
-    const auto appdata = environment_value("APPDATA");
-    fs::path base = appdata ? fs::path(wide_from_utf8(*appdata)) : fs::current_path();
-    return normalized_path(base / L"CMDAgent" / L"native-config.json");
+    return normalized_path(app_data_directory() / L"native-config.json");
 }
 
 json default_config_data(const fs::path& workspace, const fs::path& skill_path) {

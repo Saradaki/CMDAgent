@@ -698,6 +698,10 @@ AppConfig heal_workspace_paths(AppConfig config) {
 
 AppConfig load_or_create_config(const fs::path& path) {
     if (fs::is_regular_file(path)) return heal_workspace_paths(load_config(path));
+    if (iequals(path_text(path), path_text(default_config_path())) && migrate_legacy_layout(app_home_directory())) {
+        out("已把旧版用户数据迁入 Data 目录：" + path_text(app_data_directory()) + "\n");
+    }
+    if (fs::is_regular_file(path)) return heal_workspace_paths(load_config(path));
     const fs::path cwd = normalized_path(fs::current_path());
     const fs::path project_root = detect_project_root(cwd);
     const fs::path skills = discover_skill_path(project_root);
@@ -737,6 +741,7 @@ void print_check(AppConfig& config) {
     out_line("允许命令数：" + std::to_string(config.commands.allowed_executables.size()) + "，Skill 数：" + std::to_string(skills.skills().size()));
     for (const std::string& warning : skills.warnings()) out_line("Skill 警告：" + warning);
     out_line("会话目录：" + session_dir_text(config));
+    out_line("临时目录：" + path_text(app_temp_directory()));
     out_line("配置检查通过；未发起网络请求。");
 }
 
@@ -818,7 +823,7 @@ const char* usage_text() {
            "  CMDAgent init [选项]               创建配置文件\n"
            "  CMDAgent skills | check | window   其它子命令\n\n"
            "选项：\n"
-           "  --config <文件>        指定配置文件（默认 %APPDATA%\\CMDAgent\\native-config.json）\n"
+           "  --config <文件>        指定配置文件（默认 %APPDATA%\\CMDAgent\\Data\\native-config.json）\n"
            "  --mode <模式>          权限模式：ask（询问，默认）| smart（智能审批）| full（完全权限）\n"
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
            "  --add-dir <目录>       额外授权一个工作区目录（可重复，仅本次运行）\n"
@@ -1346,6 +1351,11 @@ int run_cli(const std::vector<std::string>& arguments) {
     }
     enable_virtual_terminal(options.no_color);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    {
+        // 用户数据在 Data、临时文件在 Temp：启动时确保 Temp 目录就绪。
+        std::error_code temp_error;
+        fs::create_directories(app_temp_directory(), temp_error);
+    }
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);
     if (options.command == "models") return models_command(config, options);

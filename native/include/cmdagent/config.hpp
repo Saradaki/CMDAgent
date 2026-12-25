@@ -101,6 +101,16 @@ struct AppConfig {
 
 const std::vector<std::string>& default_allowed_executables();
 const std::vector<std::string>& default_blocked_executables();
+// 应用主目录：优先环境变量 CMDAGENT_HOME，否则 %APPDATA%\CMDAgent（无 APPDATA 时退回可执行文件目录）。
+// 用户数据（配置、会话）放在主目录下的 Data，临时文件统一放在主目录下的 Temp。
+fs::path app_home_directory();
+fs::path app_data_directory();
+fs::path app_temp_directory();
+// 在 Temp 目录中创建一个唯一的空临时文件并返回路径（目录不存在时自动创建）。
+fs::path create_temp_file(const std::wstring& prefix);
+// 把旧版布局（主目录下直接的 native-config.json / sessions / native-config.json.bak*）迁入 Data 目录。
+// 返回是否发生了迁移；目标位置已存在时不覆盖。
+bool migrate_legacy_layout(const fs::path& home);
 fs::path default_config_path();
 json default_config_data(const fs::path& workspace, const fs::path& skill_path);
 AppConfig load_config(const fs::path& path);
