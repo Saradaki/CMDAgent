@@ -1,0 +1,227 @@
+#include "cmdagent/executor.hpp"
+
+#include <cwctype>
+
+namespace cmdagent {
+namespace {
+
+struct HandleDeleter {
+    void operator()(void* handle) const { if (handle) CloseHandle(handle); }
+};
+using UniqueHandle = std::unique_ptr<void, HandleDeleter>;
+
+struct Pipe {
+    UniqueHandle read;
+    UniqueHandle write;
+};
+
+Pipe make_pipe() {
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    HANDLE read_handle = nullptr;
+    HANDLE write_handle = nullptr;
+    if (!CreatePipe(&read_handle, &write_handle, &security, 0)) {
+        throw AgentError(windows_last_error("无法创建输出管道"));
+    }
+    Pipe pipe{UniqueHandle(read_handle), UniqueHandle(write_handle)};
+    SetHandleInformation(pipe.read.get(), HANDLE_FLAG_INHERIT, 0);
+    return pipe;
+}
+
+void read_pipe(HANDLE handle, std::string& output) {
+    char buffer[8192];
+    DWORD read = 0;
+    while (ReadFile(handle, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+        output.append(buffer, read);
+    }
+}
+
+std::wstring quote_windows_argument(const std::wstring& value) {
+    if (value.find_first_of(L" \t\"") == std::wstring::npos && !value.empty()) return value;
+    std::wstring result = L"\"";
+    std::size_t backslashes = 0;
+    for (wchar_t c : value) {
+        if (c == L'\\') { ++backslashes; continue; }
+        if (c == L'"') {
+            result.append(backslashes + 1, L'\\');
+            backslashes = 0;
+        } else if (backslashes > 0) {
+            result.append(backslashes, L'\\');
+            backslashes = 0;
+        }
+        result.push_back(c);
+    }
+    if (backslashes > 0) result.append(backslashes, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
+std::string base64_encode(std::string_view bytes) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve((bytes.size() + 2) / 3 * 4);
+    for (std::size_t index = 0; index < bytes.size(); index += 3) {
+        const unsigned value = (static_cast<unsigned char>(bytes[index]) << 16) |
+            (index + 1 < bytes.size() ? static_cast<unsigned char>(bytes[index + 1]) << 8 : 0) |
+            (index + 2 < bytes.size() ? static_cast<unsigned char>(bytes[index + 2]) : 0);
+        result.push_back(alphabet[(value >> 18) & 63]);
+        result.push_back(alphabet[(value >> 12) & 63]);
+        result.push_back(index + 1 < bytes.size() ? alphabet[(value >> 6) & 63] : '=');
+        result.push_back(index + 2 < bytes.size() ? alphabet[value & 63] : '=');
+    }
+    return result;
+}
+
+std::string utf16le_base64(const std::wstring& value) {
+    std::string bytes;
+    bytes.reserve(value.size() * 2);
+    for (wchar_t c : value) {
+        const unsigned short unit = static_cast<unsigned short>(c);
+        bytes.push_back(static_cast<char>(unit & 0xff));
+        bytes.push_back(static_cast<char>((unit >> 8) & 0xff));
+    }
+    return base64_encode(bytes);
+}
+
+std::wstring command_line_for(const std::string& shell, const std::string& command) {
+    const wchar_t* comspec = _wgetenv(L"COMSPEC");
+    const std::wstring cmd_path = comspec && *comspec ? comspec : L"cmd.exe";
+    if (shell == "cmd") {
+        return quote_windows_argument(cmd_path) + L" /d /s /c \"" + wide_from_utf8(command) + L"\"";
+    }
+    return quote_windows_argument(L"powershell.exe") + L" -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+        wide_from_utf8(utf16le_base64(wide_from_utf8(command)));
+}
+
+std::wstring build_environment(const CommandPolicy& policy, const fs::path& workspace) {
+    std::map<std::wstring, std::wstring> variables;
+    LPWCH block = GetEnvironmentStringsW();
+    if (block) {
+        const wchar_t* cursor = block;
+        while (*cursor) {
+            const std::wstring item(cursor);
+            const std::size_t separator = item.find(L'=');
+            if (separator != std::wstring::npos && separator > 0) {
+                std::wstring key = item.substr(0, separator);
+                std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+                variables[key] = item.substr(separator + 1);
+            }
+            cursor += item.size() + 1;
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    for (const auto& [key, value] : policy.environment) {
+        std::wstring lower = wide_from_utf8(key);
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        variables[lower] = wide_from_utf8(value);
+    }
+    variables[L"cmdagent_workspace"] = workspace.wstring();
+    std::wstring result;
+    for (const auto& [key, value] : variables) {
+        result += key;
+        result.push_back(L'=');
+        result += value;
+        result.push_back(L'\0');
+    }
+    result.push_back(L'\0');
+    return result;
+}
+
+void terminate_job(HANDLE job) { if (job) TerminateJobObject(job, 1); }
+
+} // namespace
+
+json ExecutionResult::to_json(int max_output_chars) const {
+    bool stdout_truncated = false;
+    bool stderr_truncated = false;
+    const std::string output = truncate_text(stdout_text, static_cast<std::size_t>(max_output_chars), stdout_truncated);
+    const std::string errors = truncate_text(stderr_text, static_cast<std::size_t>(max_output_chars), stderr_truncated);
+    return json{
+        {"command", command}, {"shell", shell}, {"cwd", cwd}, {"exit_code", exit_code},
+        {"timed_out", timed_out}, {"duration_seconds", duration_seconds}, {"stdout", output},
+        {"stderr", errors}, {"stdout_truncated", stdout_truncated}, {"stderr_truncated", stderr_truncated}
+    };
+}
+
+CommandExecutor::CommandExecutor(const AppConfig& config, const WorkspaceManager& workspace, Confirmer confirmer)
+    : config_(config), workspace_(workspace), confirmer_(std::move(confirmer)), validator_(config.commands, workspace) {}
+
+ExecutionResult CommandExecutor::execute(const std::string& command, std::string shell, const std::string& cwd, int timeout) const {
+    shell = lower_ascii(trim(shell.empty() ? config_.commands.default_shell : shell));
+    const fs::path working_directory = workspace_.authorize_path(cwd.empty() ? fs::path(L".") : fs::path(wide_from_utf8(cwd)), "read");
+    if (!fs::is_directory(working_directory)) throw PermissionDenied("命令工作目录不是有效目录：" + path_text(working_directory));
+    const ValidationResult validation = validator_.validate(command, shell, working_directory);
+    std::vector<Risk> risks;
+    for (const Risk& risk : validation.risks) {
+        if (std::find(config_.safety.confirm_categories.begin(), config_.safety.confirm_categories.end(), risk.category) != config_.safety.confirm_categories.end()) {
+            risks.push_back(risk);
+        }
+    }
+    const std::string description = "即将在 " + path_text(working_directory) + " 的 " + shell + " 中执行：\n" + command;
+    if ((!risks.empty() || config_.commands.confirm_all_commands) && !confirmer_(description, risks)) {
+        throw OperationCancelled("用户拒绝了本次命令执行；未启动任何进程。");
+    }
+    const int timeout_seconds = timeout > 0 ? std::min(timeout, config_.commands.max_timeout) : config_.commands.default_timeout;
+    Pipe stdout_pipe = make_pipe();
+    Pipe stderr_pipe = make_pipe();
+    UniqueHandle stdin_handle(CreateFileW(
+        L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!stdin_handle) throw AgentError(windows_last_error("无法打开 NUL 输入设备"));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = stdin_handle.get();
+    startup.hStdOutput = stdout_pipe.write.get();
+    startup.hStdError = stderr_pipe.write.get();
+    std::wstring command_line = command_line_for(shell, command);
+    std::wstring environment = build_environment(config_.commands, working_directory);
+    PROCESS_INFORMATION process{};
+    const DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED;
+    if (!CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE, flags, environment.data(), working_directory.c_str(), &startup, &process)) {
+        throw AgentError(windows_last_error("无法启动命令进程"));
+    }
+    UniqueHandle process_handle(process.hProcess);
+    UniqueHandle thread_handle(process.hThread);
+    UniqueHandle job_handle(CreateJobObjectW(nullptr, nullptr));
+    if (job_handle) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION information{};
+        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job_handle.get(), JobObjectExtendedLimitInformation, &information, sizeof(information));
+        if (!AssignProcessToJobObject(job_handle.get(), process_handle.get())) {
+            std::error_code ignored;
+        }
+    }
+    ResumeThread(thread_handle.get());
+    stdout_pipe.write.reset();
+    stderr_pipe.write.reset();
+    std::string stdout_bytes;
+    std::string stderr_bytes;
+    std::thread stdout_reader(read_pipe, stdout_pipe.read.get(), std::ref(stdout_bytes));
+    std::thread stderr_reader(read_pipe, stderr_pipe.read.get(), std::ref(stderr_bytes));
+    const auto started = std::chrono::steady_clock::now();
+    bool timed_out = false;
+    const DWORD wait_result = WaitForSingleObject(process_handle.get(), static_cast<DWORD>(timeout_seconds) * 1000);
+    if (wait_result == WAIT_TIMEOUT) {
+        timed_out = true;
+        terminate_job(job_handle.get());
+        WaitForSingleObject(process_handle.get(), 10000);
+    }
+    stdout_reader.join();
+    stderr_reader.join();
+    DWORD exit_code = 1;
+    GetExitCodeProcess(process_handle.get(), &exit_code);
+    const double duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    ExecutionResult result;
+    result.command = command;
+    result.shell = shell;
+    result.cwd = path_text(working_directory);
+    result.exit_code = static_cast<int>(exit_code);
+    result.stdout_text = bytes_to_utf8(stdout_bytes);
+    result.stderr_text = bytes_to_utf8(stderr_bytes);
+    result.duration_seconds = duration;
+    result.timed_out = timed_out;
+    if (timed_out) result.stderr_text += "\n命令超过 " + std::to_string(timeout_seconds) + " 秒，已终止进程树。";
+    return result;
+}
+
+} // namespace cmdagent
