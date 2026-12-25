@@ -1,4 +1,5 @@
 #include "cmdagent/permissions.hpp"
+#include "cmdagent/prompts.hpp"
 
 #include <cwctype>
 
@@ -15,15 +16,7 @@ std::wstring lower_wide(std::wstring value) {
 }
 
 std::string smart_judge_prompt() {
-    return "你是 CMDAgent 的自动审批器（智能审批）。主 Agent 正在 Windows 电脑上帮用户完成任务，"
-        "现在有一个操作需要授权。请判断是否可以在不打扰用户的情况下直接放行。\n"
-        "放行原则：\n"
-        "1. 只读查询、查看目录、读取工作区内文件、构建、测试、格式化、在已授权工作区内新建或修改普通文件 → 放行。\n"
-        "2. 删除/覆盖大量文件、格式化磁盘、修改系统设置/注册表/服务/权限、关机或结束进程、下载并执行未知脚本、访问系统目录或用户敏感目录（如 C:\\Windows、凭据、密钥、浏览器数据）→ 拒绝。\n"
-        "3. 访问工作区之外但风险较低的普通目录（例如其他项目目录的读取）→ 可以放行；写入工作区外目录要谨慎，明显是用户任务所需时放行。\n"
-        "4. 命令与用户任务明显无关、或是为了绕过权限检查（例如嵌套 cmd/powershell 执行被禁止的操作）→ 拒绝。\n"
-        "5. 无法确定时拒绝。\n"
-        "只输出一个 JSON 对象，不要输出其他内容：{\"allow\": true 或 false, \"reason\": \"一句简短的中文理由\"}";
+    return load_prompt_template("smart_approval.md", default_smart_approval_prompt());
 }
 
 std::string join_text(const std::vector<std::string>& values, const std::string& separator) {
@@ -302,6 +295,17 @@ bool PermissionManager::overwrite_allowed(const fs::path& path) const {
             } catch (const std::exception&) {
                 continue;
             }
+        }
+        return false;
+    };
+    return scan(session_rules_) || scan(always_rules_);
+}
+
+bool PermissionManager::rule_allowed(const std::string& rule) const {
+    if (trim(rule).empty()) return false;
+    auto scan = [&](const std::vector<std::string>& rules) {
+        for (const std::string& item : rules) {
+            if (iequals(trim(item), trim(rule))) return true;
         }
         return false;
     };

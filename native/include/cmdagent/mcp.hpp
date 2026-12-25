@@ -1,0 +1,63 @@
+#pragma once
+#include "cmdagent/config.hpp"
+
+namespace cmdagent {
+
+struct McpToolInfo {
+    std::string server;
+    std::string name;          // MCP 服务端原始工具名
+    std::string exposed_name;  // 暴露给模型的名称：mcp__<server>__<tool>
+    std::string description;
+    json input_schema = json::object();
+};
+
+struct McpServerStatus {
+    std::string name;
+    bool enabled = true;
+    bool running = false;
+    std::string error;
+    std::string command;
+    int tool_count = 0;
+};
+
+// 基于 stdio（换行分隔 JSON-RPC 2.0）的 MCP 客户端管理器。
+// 每个配置的 MCP 服务作为独立子进程运行；连接后执行 initialize / tools/list，并把工具暴露为
+// mcp__<server>__<tool>，由 Agent 在权限审批后调用 tools/call。
+class McpManager {
+public:
+    McpManager(AppConfig& config, const fs::path& default_cwd = {});
+    ~McpManager();
+    McpManager(const McpManager&) = delete;
+    McpManager& operator=(const McpManager&) = delete;
+
+    void start_all();
+    bool start_server(const std::string& name, std::string* error = nullptr);
+    void stop_server(const std::string& name);
+    bool restart_server(const std::string& name, std::string* error = nullptr);
+    void stop_all();
+
+    std::vector<McpServerStatus> statuses() const;
+    std::vector<McpToolInfo> tools() const;
+    json tool_schemas() const;
+    const McpToolInfo* find_tool(const std::string& exposed_name) const;
+    // 调用 MCP 工具，返回 JSON 字符串（包含 content / is_error 等）。失败抛出 AgentError。
+    std::string call_tool(const std::string& exposed_name, const json& arguments);
+    std::string summarize() const;
+    int running_count() const;
+    int tool_count() const;
+
+    // 以下供 CLI 管理 MCP 配置并持久化（保存到 native-config.json 的 mcp.servers）。
+    bool add_server(const McpServerConfig& server, std::string* error = nullptr);
+    bool remove_server(const std::string& name, std::string* error = nullptr);
+    bool set_enabled(const std::string& name, bool enabled, std::string* error = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// 把服务名 / 工具名清洗为模型可接受的工具名片段。
+std::string mcp_sanitize_identifier(const std::string& value);
+std::string mcp_exposed_tool_name(const std::string& server, const std::string& tool);
+
+} // namespace cmdagent

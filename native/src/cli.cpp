@@ -8,6 +8,8 @@
 #include <future>
 
 #include "cmdagent/agent.hpp"
+#include "cmdagent/mcp.hpp"
+#include "cmdagent/prompts.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -895,7 +897,7 @@ AppConfig load_or_create_config(const fs::path& path) {
     if (fs::is_regular_file(path)) return heal_workspace_paths(load_config(path));
     const fs::path cwd = normalized_path(fs::current_path());
     const fs::path project_root = detect_project_root(cwd);
-    const fs::path skills = discover_skill_path(project_root);
+    const fs::path skills = user_skills_directory();
     AppConfig config = create_default_config(path, project_root, skills);
     out("已自动创建配置：" + path_text(config.path) + "\n主工作区：" + path_text(project_root) + "\n");
     return config;
@@ -968,6 +970,13 @@ int run_doctor(AppConfig& config) {
         error.clear();
         fs::create_directories(app_temp_directory(), error);
         report(fs::is_directory(app_temp_directory(), error), "临时目录", path_text(app_temp_directory()));
+        ensure_prompt_files();
+        report(fs::is_directory(app_prompts_directory()), "提示词目录（Promot）", path_text(app_prompts_directory()));
+        int enabled_mcp = 0;
+        for (const McpServerConfig& server : config.mcp.servers) {
+            if (server.enabled) ++enabled_mcp;
+        }
+        report(true, "MCP 配置", std::to_string(config.mcp.servers.size()) + " 个服务（" + std::to_string(enabled_mcp) + " 个启用）");
     }
     out_line(problems == 0 ? green("全部检查通过。") : yellow("发现 " + std::to_string(problems) + " 个需要关注的问题。"));
     return problems == 0 ? 0 : 1;
@@ -975,12 +984,15 @@ int run_doctor(AppConfig& config) {
 
 void print_skills(AppConfig& config) {
     SkillManager manager(config);
+    const fs::path user_dir = user_skills_directory();
     if (manager.skills().empty()) out_line("未加载到 Skill。");
     for (const Skill& skill : manager.skills()) {
-        out_line("- " + skill.name + ": " + skill.description + "\n  " + dim(path_text(skill.path)));
+        const bool user_skill = path_is_within(skill.path, user_dir);
+        out_line("- " + skill.name + ": " + skill.description + (user_skill ? dim("  （用户 Skill）") : "") + "\n  " + dim(path_text(skill.path)));
     }
     for (const std::string& warning : manager.warnings()) err_line("警告：" + warning);
-    out_line("共 " + std::to_string(manager.skills().size()) + " 个 Skill。");
+    out_line("共 " + std::to_string(manager.skills().size()) + " 个 Skill；用户 Skill 目录：" + path_text(user_dir));
+    out_line(dim("安装：/skill add <SKILL.md 或包含 SKILL.md 的目录> [--force] · 新建模板：/skill new <名称> · 删除：/skill remove <名称>"));
 }
 
 void print_check(AppConfig& config) {
@@ -1007,6 +1019,9 @@ void print_check(AppConfig& config) {
     for (const std::string& warning : skills.warnings()) out_line("Skill 警告：" + warning);
     out_line("会话目录：" + session_dir_text(config));
     out_line("临时目录：" + path_text(app_temp_directory()));
+    ensure_prompt_files();
+    out_line("提示词目录：" + path_text(app_prompts_directory()));
+    out_line("MCP 服务：" + std::to_string(config.mcp.servers.size()) + " 个");
     out_line("配置检查通过；未发起网络请求。");
 }
 
@@ -1560,6 +1575,7 @@ const char* repl_help() {
     return "可用命令：\n"
            "  /help                        显示帮助（在新窗口打开）\n"
            "  /status                      查看当前会话、模型、权限、工作区与用量\n"
+           "  /usage | /cost               查看本次运行与最近一轮的 token 用量明细\n"
            "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
            "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；add 新增、remove 删除、rename 重命名\n"
@@ -1579,6 +1595,12 @@ const char* repl_help() {
            "  /init                        让模型分析项目并生成 CMDAGENT.md 项目说明\n"
            "  /doctor                      环境自检：配置、工作区、目录与 API 连通性（在新窗口打开）\n"
            "  /skills                      列出已加载的 Skill（在新窗口打开）\n"
+           "  /skill add <路径> [--force]  安装 SKILL.md 或包含 SKILL.md 的目录到 Data\\skills\n"
+           "  /skill new [名称]            在 Data\\skills 新建 SKILL.md 模板\n"
+           "  /skill remove <名称>         删除用户 Skill\n"
+           "  /skill path                  查看用户 Skill 目录（Data\\skills）\n"
+           "  /prompt [reload]             查看/重新加载可编辑提示词目录 Promot（system.md 等）\n"
+           "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（/mcp help 查看详情）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
            "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
            "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
@@ -1723,6 +1745,129 @@ std::string unique_session_id(const SessionStore& store) {
     return id + "-" + std::to_string(static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
 }
 
+std::vector<std::string> split_shell_words(const std::string& text, bool* ok = nullptr) {
+    std::vector<std::string> words;
+    std::string current;
+    bool in_single = false;
+    bool in_double = false;
+    bool has_token = false;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        const char ch = text[index];
+        if (in_single) {
+            if (ch == '\'') in_single = false;
+            else current.push_back(ch);
+            continue;
+        }
+        if (in_double) {
+            if (ch == '"') in_double = false;
+            else if (ch == '\\' && index + 1 < text.size() && (text[index + 1] == '"' || text[index + 1] == '\\')) current.push_back(text[++index]);
+            else current.push_back(ch);
+            continue;
+        }
+        if (ch == '\'') { in_single = true; has_token = true; continue; }
+        if (ch == '"') { in_double = true; has_token = true; continue; }
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (has_token) {
+                words.push_back(current);
+                current.clear();
+                has_token = false;
+            }
+            continue;
+        }
+        current.push_back(ch);
+        has_token = true;
+    }
+    if (in_single || in_double) {
+        if (ok) *ok = false;
+        return {};
+    }
+    if (has_token) words.push_back(current);
+    if (ok) *ok = true;
+    return words;
+}
+
+std::string strip_outer_quotes(const std::string& raw) {
+    std::string value = trim(raw);
+    if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\''))) {
+        value = value.substr(1, value.size() - 2);
+    }
+    return value;
+}
+
+UsageStats usage_delta(const UsageStats& before, const UsageStats& after) {
+    UsageStats delta;
+    delta.prompt_tokens = std::max(0LL, after.prompt_tokens - before.prompt_tokens);
+    delta.completion_tokens = std::max(0LL, after.completion_tokens - before.completion_tokens);
+    delta.cached_prompt_tokens = std::max(0LL, after.cached_prompt_tokens - before.cached_prompt_tokens);
+    delta.reasoning_tokens = std::max(0LL, after.reasoning_tokens - before.reasoning_tokens);
+    delta.requests = std::max(0, after.requests - before.requests);
+    return delta;
+}
+
+std::string format_count(long long value) {
+    std::string raw = std::to_string(value < 0 ? -value : value);
+    std::string result;
+    int count = 0;
+    for (auto it = raw.rbegin(); it != raw.rend(); ++it) {
+        if (count > 0 && count % 3 == 0) result.push_back(',');
+        result.push_back(*it);
+        ++count;
+    }
+    if (value < 0) result.push_back('-');
+    std::reverse(result.begin(), result.end());
+    return result;
+}
+
+std::string format_seconds(double seconds) {
+    std::ostringstream stream;
+    stream.setf(std::ios::fixed);
+    stream.precision(seconds < 10.0 ? 2 : 1);
+    stream << std::max(0.0, seconds);
+    return stream.str();
+}
+
+double elapsed_seconds(const std::chrono::steady_clock::time_point& started) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+}
+
+// 每轮任务结束后显示本轮请求数、token 用量与耗时（类似商业 Agent 的 turn usage 行）。
+void print_turn_usage(const UsageStats& before, const UsageStats& after, double seconds, const Agent& agent) {
+    const UsageStats delta = usage_delta(before, after);
+    if (delta.requests <= 0 && delta.prompt_tokens == 0 && delta.completion_tokens == 0) return;
+    const long long total = delta.prompt_tokens + delta.completion_tokens;
+    std::string line = dim("用量：") + std::to_string(delta.requests) + " 次请求" + dim(" · 输入 ") + format_count(delta.prompt_tokens) +
+                       dim(" tokens · 输出 ") + format_count(delta.completion_tokens) + dim(" tokens · 合计 ") + format_count(total) + dim(" tokens");
+    if (delta.cached_prompt_tokens > 0) line += dim(" · 缓存命中 ") + format_count(delta.cached_prompt_tokens);
+    if (delta.reasoning_tokens > 0) line += dim(" · 思考 ") + format_count(delta.reasoning_tokens);
+    line += dim(" · 耗时 ") + format_seconds(seconds) + dim("s · 上下文 ") + std::to_string(agent.messages().size()) + dim(" 条消息");
+    out_line(line);
+}
+
+void print_usage_report(const Agent& agent, const UsageStats& last_turn, double last_seconds) {
+    const UsageStats& total = agent.usage();
+    const long long all_tokens = total.prompt_tokens + total.completion_tokens;
+    std::size_t context_chars = 0;
+    for (const json& message : agent.messages()) {
+        if (!message.is_object() || message.value("role", "") == "system") continue;
+        if (message.contains("content") && message.at("content").is_string()) context_chars += message.at("content").get<std::string>().size();
+        if (message.contains("tool_calls")) context_chars += dump_json(message.at("tool_calls")).size();
+    }
+    out_line(bold("用量统计") + dim("（本次运行累计）"));
+    out_line("  请求次数：" + std::to_string(total.requests));
+    out_line("  输入 tokens：" + format_count(total.prompt_tokens));
+    out_line("  输出 tokens：" + format_count(total.completion_tokens));
+    out_line("  合计 tokens：" + format_count(all_tokens));
+    if (total.cached_prompt_tokens > 0) out_line("  缓存命中 tokens：" + format_count(total.cached_prompt_tokens));
+    if (total.reasoning_tokens > 0) out_line("  思考 tokens：" + format_count(total.reasoning_tokens));
+    out_line("  上下文：" + std::to_string(agent.messages().size()) + " 条消息 · 约 " + format_count(static_cast<long long>(context_chars)) + " 字符");
+    if (last_turn.requests > 0) {
+        out_line(dim("最近一轮：") + std::to_string(last_turn.requests) + " 次请求 · 输入 " + format_count(last_turn.prompt_tokens) + " · 输出 " +
+                 format_count(last_turn.completion_tokens) + " · 耗时 " + format_seconds(last_seconds) + "s");
+    } else {
+        out_line(dim("最近一轮：尚未执行任务。"));
+    }
+}
+
 bool save_session(const AppConfig& config, const SessionStore& store, const std::string& session_id, const Agent& agent, const WorkspaceManager& workspace) {
     if (!config.session.persist || session_id.empty()) return false;
     // 没有任何用户消息的空会话不落盘，避免污染 /sessions 列表和 --continue 的结果。
@@ -1758,6 +1903,7 @@ void reload_config_values(AppConfig& config, bool preserve_show_reasoning) {
         config.context = fresh.context;
         config.session = fresh.session;
         config.skills = fresh.skills;
+        config.mcp = fresh.mcp;
         const bool reasoning = preserve_show_reasoning ? config.ui.show_reasoning : fresh.ui.show_reasoning;
         config.ui = fresh.ui;
         config.ui.show_reasoning = reasoning;
@@ -1796,11 +1942,16 @@ int repl(AppConfig& config, const ReplOptions& options) {
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
     CommandExecutor shell_executor(config, workspace, permissions);
-    Agent agent(config, client, workspace, skills, permissions, [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
+    McpManager mcp(config, workspace.primary_root().path);
+    mcp.start_all();
+    Agent agent(config, client, workspace, skills, permissions,
+                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp);
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
     std::string session_id = unique_session_id(store);
     bool resumed = false;
+    UsageStats last_turn_usage;
+    double last_turn_seconds = 0.0;
     // 把会话自己保存的工作区恢复回来（/add-dir 追加的目录随对话保留），旧会话没有记录时回到配置默认值。
     auto restore_session_workspaces = [&](const json& record) {
         std::vector<WorkspaceRoot> saved;
@@ -1883,7 +2034,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
         out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.active_model_label()) + "  " +
             dim("权限 ") + (permissions.mode() == PermissionMode::Full ? red(std::string(permission_mode_name(permissions.mode()))) : yellow(std::string(permission_mode_name(permissions.mode())))) +
             "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
-        out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · 思考过程 ") +
+        out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · MCP " +
+            std::to_string(mcp.running_count()) + " 个服务/" + std::to_string(mcp.tool_count()) + " 个工具 · 思考过程 ") +
             (renderer.show_reasoning ? green("展示") : dim("不展示")) + "\n");
         if (config.api.resolved_api_key().empty()) {
             std::string hint = "提示：尚未配置 API Key，输入 /setup 快速设置";
@@ -1957,14 +2109,25 @@ int repl(AppConfig& config, const ReplOptions& options) {
             out_line(workspace.describe());
             out_line(std::string("项目上下文：") + (agent.project_context_source().empty() ? dim("未找到") : green(agent.project_context_source() + " 已加载")));
             out_line("Skill：" + std::to_string(skills.skills().size()) + " 个");
+            out_line("MCP：" + std::to_string(mcp.running_count()) + " 个服务运行中 / 共 " + std::to_string(mcp.tool_count()) + " 个工具" +
+                     dim(" · 用 /mcp 管理"));
             const UsageStats& usage = agent.usage();
             if (usage.requests > 0) {
-                out_line("本次运行用量：" + std::to_string(usage.requests) + " 次模型请求 · 输入 " + std::to_string(usage.prompt_tokens) + " tokens · 输出 " + std::to_string(usage.completion_tokens) + " tokens");
+                out_line("本次运行用量：" + std::to_string(usage.requests) + " 次模型请求 · 输入 " + format_count(usage.prompt_tokens) + " tokens · 输出 " +
+                         format_count(usage.completion_tokens) + " tokens · 合计 " + format_count(usage.prompt_tokens + usage.completion_tokens) + " tokens");
+            }
+            if (last_turn_usage.requests > 0) {
+                out_line("最近一轮：" + std::to_string(last_turn_usage.requests) + " 次请求 · 输入 " + format_count(last_turn_usage.prompt_tokens) + " · 输出 " +
+                         format_count(last_turn_usage.completion_tokens) + " · 耗时 " + format_seconds(last_turn_seconds) + "s");
             }
             out_line("会话目录：" + session_dir_text(config));
             out_line("配置文件：" + path_text(config.path));
             out_line(std::string("思考过程显示：") + (renderer.show_reasoning ? "展示（on）" : "不展示（off）") + dim(" · 用 /reasoning on|off 切换"));
             out_line(std::string("新窗口面板：") + (config.ui.command_window ? "开启" : "关闭") + dim(" · /model、/models 等辅助命令在新窗口打开 · 用 /aux-window on|off 切换"));
+            return true;
+        }
+        if (command == "/usage" || command == "/cost") {
+            print_usage_report(agent, last_turn_usage, last_turn_seconds);
             return true;
         }
         if (command == "/clear" || command == "/reset" || command == "/new") {
@@ -2308,6 +2471,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             set_cancel_requested(false);
             g_cancel_presses.store(0);
             const std::size_t before = agent.messages().size();
+            const UsageStats compact_before = agent.usage();
+            const auto compact_started = std::chrono::steady_clock::now();
             std::string summary;
             try {
                 summary = agent.compact(argument);
@@ -2318,12 +2483,339 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             out_line(green("✓ ") + "对话历史已压缩：" + std::to_string(before) + " 条 → " + std::to_string(agent.messages().size()) + " 条消息。");
             out_line(dim(collapse(summary, 240)));
+            {
+                const double seconds = elapsed_seconds(compact_started);
+                last_turn_usage = usage_delta(compact_before, agent.usage());
+                last_turn_seconds = seconds;
+                print_turn_usage(compact_before, agent.usage(), seconds, agent);
+            }
             save_session(config, store, session_id, agent, workspace);
             return true;
         }
         if (command == "/init") {
             pending_task = "请分析当前项目（目录结构、构建方式、测试命令、代码风格与约定），然后使用 write_file 在项目根目录创建 CMDAGENT.md 项目说明文件。"
                            "内容简洁实用（不超过 80 行），使用简体中文，供后续 AI 助手快速了解本项目；写完后简要总结。";
+            return true;
+        }
+        if (command == "/prompt" || command == "/prompts") {
+            ensure_prompt_files();
+            if (iequals(argument, "reload")) {
+                agent.refresh_system_prompt();
+                out_line(green("✓ ") + "已重新读取系统提示词（Promot\\system.md）。");
+                return true;
+            }
+            out_line(bold("提示词目录：") + path_text(app_prompts_directory()));
+            const std::vector<std::string> files = {"system.md", "smart_approval.md", "compact.md", "README.md"};
+            for (const std::string& file : files) {
+                const fs::path path = app_prompts_directory() / wide_from_utf8(file);
+                std::error_code error;
+                const bool exists = fs::is_regular_file(path, error);
+                out_line("  " + std::string(exists ? "✓ " : "✗ ") + file + dim("  " + path_text(path)));
+            }
+            out_line(dim("用任意文本编辑器修改；system.md 修改后执行 /prompt reload 立即生效，其他模板在下次调用时自动读取。"));
+            return true;
+        }
+        if (command == "/mcp") {
+            const std::vector<std::string> tokens = split_shell_words(argument);
+            const std::string action = tokens.empty() ? "list" : lower_ascii(tokens[0]);
+            auto mcp_usage = [&]() {
+                out_line(bold("MCP 命令（stdio JSON-RPC 2.0）"));
+                out_line("  /mcp | /mcp list                  查看 MCP 服务状态与工具数量");
+                out_line("  /mcp tools [服务名]               列出已连接 MCP 工具（暴露为 mcp__<服务>__<工具>）");
+                out_line("  /mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]");
+                out_line("                                     添加并保存 MCP 服务（例如：/mcp add fs npx -y @modelcontextprotocol/server-filesystem C:\\temp）");
+                out_line("  /mcp remove <名称>                删除 MCP 服务并停止进程");
+                out_line("  /mcp enable|disable <名称>        启用/禁用 MCP 服务（保存到配置）");
+                out_line("  /mcp restart [名称]               重启指定或全部已启用的 MCP 服务");
+                out_line(dim("  配置文件：" + path_text(config.path) + "（mcp.servers）"));
+            };
+            if (action == "list") {
+                const std::vector<McpServerStatus> list = mcp.statuses();
+                if (list.empty()) {
+                    out_line(dim("尚未配置 MCP 服务。用 /mcp add <名称> <命令> [参数...] 添加，例如 /mcp add demo npx -y @modelcontextprotocol/server-filesystem C:\\temp"));
+                } else {
+                    out_line(bold("MCP 服务") + dim(" · 运行中 " + std::to_string(mcp.running_count()) + " 个 · 工具 " + std::to_string(mcp.tool_count()) + " 个"));
+                    for (const McpServerStatus& item : list) {
+                        std::string state_text;
+                        if (!item.enabled) state_text = dim("已禁用");
+                        else if (item.running) state_text = green("运行中") + dim(" · " + std::to_string(item.tool_count) + " 个工具");
+                        else state_text = red("未启动") + (trim(item.error).empty() ? "" : dim(" · " + item.error));
+                        out_line("  " + bold(item.name) + "  [" + state_text + "]  " + dim(item.command));
+                    }
+                    out_line(dim("用 /mcp tools 查看工具；/mcp restart <名称> 重启；/mcp remove <名称> 删除。"));
+                }
+                return true;
+            }
+            if (action == "tools") {
+                const std::string filter = tokens.size() >= 2 ? tokens[1] : "";
+                const std::vector<McpToolInfo> all = mcp.tools();
+                int shown = 0;
+                for (const McpToolInfo& tool : all) {
+                    if (!filter.empty() && !iequals(tool.server, filter)) continue;
+                    ++shown;
+                    out_line(green("• ") + bold(tool.exposed_name) + dim("  ← [" + tool.server + "] " + tool.name));
+                    if (!trim(tool.description).empty()) out_line(dim("    " + collapse(tool.description, 160)));
+                }
+                if (shown == 0) {
+                    if (all.empty()) out_line(dim("当前没有已连接的 MCP 工具（检查 /mcp list 中的错误信息或先 /mcp restart）。"));
+                    else out_line(dim("该 MCP 服务下没有已连接的工具：" + filter));
+                }
+                return true;
+            }
+            if (action == "add") {
+                // tokens[0]=add, tokens[1]=名称, tokens[2]=命令, 其余为参数或选项。
+                if (tokens.size() < 3) {
+                    out_line(red("用法：/mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]"));
+                    return true;
+                }
+                McpServerConfig server;
+                server.name = tokens[1];
+                server.command = strip_outer_quotes(tokens[2]);
+                bool parse_error = false;
+                for (std::size_t index = 3; index < tokens.size() && !parse_error; ++index) {
+                    const std::string token = tokens[index];
+                    const std::string lower = lower_ascii(token);
+                    auto option_value = [&](const std::string& option, std::string& value) -> bool {
+                        const std::string prefix = option + "=";
+                        if (lower.starts_with(prefix)) {
+                            value = token.substr(prefix.size());
+                            return true;
+                        }
+                        if (index + 1 >= tokens.size()) {
+                            out_line(red("选项缺少值：" + option));
+                            parse_error = true;
+                            return false;
+                        }
+                        value = tokens[++index];
+                        return true;
+                    };
+                    if (lower == "--disabled") {
+                        server.enabled = false;
+                    } else if (lower == "--env" || lower.starts_with("--env=")) {
+                        std::string value;
+                        if (!option_value("--env", value)) break;
+                        const std::size_t equals = value.find('=');
+                        if (equals == std::string::npos || equals == 0) {
+                            out_line(red("--env 需要 K=V 形式，例如 --env API_KEY=abc"));
+                            parse_error = true;
+                            break;
+                        }
+                        server.env[value.substr(0, equals)] = value.substr(equals + 1);
+                    } else if (lower == "--cwd" || lower.starts_with("--cwd=")) {
+                        std::string value;
+                        if (!option_value("--cwd", value)) break;
+                        server.cwd = strip_outer_quotes(value);
+                    } else if (lower == "--timeout" || lower.starts_with("--timeout=")) {
+                        std::string value;
+                        if (!option_value("--timeout", value)) break;
+                        try {
+                            server.timeout = std::stoi(value);
+                            if (server.timeout <= 0) throw std::invalid_argument("timeout");
+                        } catch (const std::exception&) {
+                            out_line(red("--timeout 需要正整数秒数：" + value));
+                            parse_error = true;
+                            break;
+                        }
+                    } else {
+                        server.args.push_back(strip_outer_quotes(token));
+                    }
+                }
+                if (parse_error) return true;
+                std::string error;
+                if (!mcp.add_server(server, &error)) {
+                    out_line(red("添加 MCP 服务失败：") + error);
+                    return true;
+                }
+                out_line(green("✓ ") + "已添加并保存 MCP 服务：" + bold(server.name));
+                if (server.enabled) {
+                    std::string start_error;
+                    if (mcp.start_server(server.name, &start_error)) {
+                        const std::vector<McpServerStatus> list = mcp.statuses();
+                        int count = 0;
+                        for (const McpServerStatus& item : list) {
+                            if (iequals(item.name, server.name)) count = item.tool_count;
+                        }
+                        out_line(green("✓ ") + "连接成功，发现 " + std::to_string(count) + " 个 MCP 工具。");
+                    } else {
+                        out_line(yellow("⚠ ") + "服务已保存，但启动/握手失败：" + start_error);
+                    }
+                } else {
+                    out_line(dim("该服务已标记为禁用；可用 /mcp enable " + server.name + " 启用。"));
+                }
+                agent.refresh_system_prompt();
+                return true;
+            }
+            if (action == "remove" || action == "delete" || action == "rm") {
+                if (tokens.size() < 2) { out_line(red("用法：/mcp remove <名称>")); return true; }
+                std::string error;
+                if (!mcp.remove_server(tokens[1], &error)) {
+                    out_line(red("删除 MCP 服务失败：") + error);
+                    return true;
+                }
+                agent.refresh_system_prompt();
+                out_line(green("✓ ") + "已删除 MCP 服务：" + tokens[1]);
+                return true;
+            }
+            if (action == "enable" || action == "disable") {
+                if (tokens.size() < 2) { out_line(red("用法：/mcp " + action + " <名称>")); return true; }
+                std::string error;
+                const bool enabled = action == "enable";
+                if (!mcp.set_enabled(tokens[1], enabled, &error)) {
+                    out_line(red((enabled ? "启用失败：" : "禁用失败：")) + error);
+                    agent.refresh_system_prompt();
+                    return true;
+                }
+                agent.refresh_system_prompt();
+                out_line(green("✓ ") + "已" + (enabled ? "启用并启动" : "禁用") + " MCP 服务：" + tokens[1]);
+                return true;
+            }
+            if (action == "restart") {
+                const std::string target = tokens.size() >= 2 ? tokens[1] : "";
+                std::vector<std::string> names;
+                for (const McpServerStatus& item : mcp.statuses()) {
+                    if (!target.empty()) {
+                        if (iequals(item.name, target)) names.push_back(item.name);
+                    } else if (item.enabled) {
+                        names.push_back(item.name);
+                    }
+                }
+                if (names.empty()) {
+                    out_line(dim(target.empty() ? "没有已配置的 MCP 服务。" : "未知 MCP 服务：" + target));
+                    return true;
+                }
+                for (const std::string& name : names) {
+                    std::string error;
+                    if (mcp.restart_server(name, &error)) {
+                        int count = 0;
+                        for (const McpServerStatus& item : mcp.statuses()) {
+                            if (iequals(item.name, name)) count = item.tool_count;
+                        }
+                        out_line(green("✓ ") + "已重启 MCP 服务：" + bold(name) + dim("（" + std::to_string(count) + " 个工具）"));
+                    } else {
+                        out_line(red("✗ ") + "重启 MCP 服务失败：" + name + "：" + error);
+                    }
+                }
+                agent.refresh_system_prompt();
+                return true;
+            }
+            if (action == "help" || action == "?") {
+                mcp_usage();
+                return true;
+            }
+            out_line(red("未知 MCP 子命令：" + action));
+            mcp_usage();
+            return true;
+        }
+        if (command == "/skill" || (command == "/skills" && !argument.empty())) {
+            const std::string raw_argument = command == "/skills" ? argument : argument;
+            if (raw_argument.empty() || iequals(raw_argument, "list") || iequals(raw_argument, "ls")) {
+                print_skills(config);
+                return true;
+            }
+            std::string action = lower_ascii(raw_argument);
+            std::string rest;
+            const std::size_t separator = raw_argument.find_first_of(" \t");
+            if (separator != std::string::npos) {
+                action = lower_ascii(raw_argument.substr(0, separator));
+                rest = trim(raw_argument.substr(separator + 1));
+            }
+            if (action == "add" || action == "install" || action == "import") {
+                bool overwrite = false;
+                std::vector<std::string> parts = split_shell_words(rest);
+                std::vector<std::string> path_parts;
+                for (const std::string& part : parts) {
+                    if (part == "--force" || part == "-f") overwrite = true;
+                    else path_parts.push_back(part);
+                }
+                std::string raw_path;
+                for (const std::string& part : path_parts) {
+                    if (!raw_path.empty()) raw_path += " ";
+                    raw_path += part;
+                }
+                raw_path = strip_outer_quotes(raw_path);
+                if (raw_path.empty()) {
+                    out_line("用法：/skill add <SKILL.md 或包含 SKILL.md 的目录> [--force]");
+                    return true;
+                }
+                try {
+                    const fs::path source = normalized_path(fs::path(wide_from_utf8(raw_path)), workspace.primary_root().path);
+                    const fs::path installed = install_user_skill(source, overwrite);
+                    agent.reload_skills();
+                    out_line(green("✓ ") + "已安装 Skill 到：" + path_text(installed));
+                    out_line(dim("已重新加载，当前共 " + std::to_string(skills.skills().size()) + " 个 Skill；可直接继续对话。"));
+                } catch (const std::exception& error) {
+                    out_line(red("安装 Skill 失败：") + error.what());
+                }
+                return true;
+            }
+            if (action == "new" || action == "create" || action == "init") {
+                std::string name = rest;
+                if (name.empty()) {
+                    if (!prompt_line(cyan("Skill 名称："), name) || trim(name).empty()) {
+                        out_line("已取消。");
+                        return true;
+                    }
+                }
+                try {
+                    const fs::path directory = create_user_skill_template(name);
+                    agent.reload_skills();
+                    out_line(green("✓ ") + "已创建 Skill 模板：" + path_text(directory / L"SKILL.md"));
+                    out_line(dim("用任意文本编辑器修改该文件，然后执行 /reload 或重启生效；也可直接用 Agent 编辑它。"));
+                } catch (const std::exception& error) {
+                    out_line(red("创建 Skill 失败：") + error.what());
+                }
+                return true;
+            }
+            if (action == "remove" || action == "delete" || action == "rm") {
+                const std::string target = strip_outer_quotes(rest);
+                if (target.empty()) {
+                    out_line("用法：/skill remove <名称>；先用 /skills 查看已加载的 Skill。");
+                    return true;
+                }
+                const fs::path user_dir = normalized_path(user_skills_directory());
+                const Skill* selected = nullptr;
+                for (const Skill& skill : skills.skills()) {
+                    if (iequals(skill.name, target)) { selected = &skill; break; }
+                    if (iequals(path_text(skill.path.parent_path().filename()), target)) { selected = &skill; break; }
+                }
+                if (!selected) {
+                    out_line(red("未找到 Skill：") + target + dim("；/skills 查看列表。"));
+                    return true;
+                }
+                if (!path_is_within(selected->path, user_dir) || iequals(path_text(selected->path.parent_path()), path_text(user_dir))) {
+                    out_line(red("只能删除用户 Skill 目录中的 Skill：") + path_text(selected->path));
+                    return true;
+                }
+                std::error_code error;
+                const fs::path directory = selected->path.parent_path();
+                fs::remove_all(directory, error);
+                if (error) {
+                    out_line(red("删除 Skill 失败：") + error.message());
+                    return true;
+                }
+                agent.reload_skills();
+                out_line(green("✓ ") + "已删除 Skill：" + target + dim("（" + path_text(directory) + "）"));
+                return true;
+            }
+            if (action == "path" || action == "dir" || action == "folder") {
+                std::error_code error;
+                fs::create_directories(user_skills_directory(), error);
+                out_line("用户 Skill 目录：" + path_text(user_skills_directory()));
+                out_line(dim("可放入 <名称>/SKILL.md，或使用 /skill add <路径> 安装；修改后 /reload 重新加载。"));
+                return true;
+            }
+            if (action == "reload") {
+                agent.reload_skills();
+                out_line(green("✓ ") + "已重新加载 Skill，当前共 " + std::to_string(skills.skills().size()) + " 个。");
+                return true;
+            }
+            out_line("Skill 命令：");
+            out_line("  /skills                      查看已加载的 Skill 与用户 Skill 目录");
+            out_line("  /skill add <路径> [--force]  安装 SKILL.md 或包含 SKILL.md 的目录");
+            out_line("  /skill new [名称]            新建 SKILL.md 模板");
+            out_line("  /skill remove <名称>         删除用户 Skill");
+            out_line("  /skill path                  显示/创建用户 Skill 目录（Data\\skills）");
+            out_line("  /skill reload                重新扫描 Skill");
             return true;
         }
         if (command == "/skills") {
@@ -2365,6 +2857,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
         g_prompt_active.store(false);
         std::string user_input = trim(line);
         if (user_input.empty()) continue;
+        const UsageStats turn_usage_before = agent.usage();
+        const auto turn_started = std::chrono::steady_clock::now();
         try {
             // ! 直接执行本地 Shell 命令（不经过模型与审批）。
             if (user_input.starts_with("!")) {
@@ -2434,18 +2928,27 @@ int repl(AppConfig& config, const ReplOptions& options) {
             const std::string result = agent.run(user_input);
             renderer.finish_turn();
             if (!renderer.anything) out("\n" + result + "\n");
+            {
+                const double seconds = elapsed_seconds(turn_started);
+                last_turn_usage = usage_delta(turn_usage_before, agent.usage());
+                last_turn_seconds = seconds;
+                print_turn_usage(turn_usage_before, agent.usage(), seconds, agent);
+            }
             save_session(config, store, session_id, agent, workspace);
         } catch (const CancelledByUser& error) {
             renderer.finish_turn();
             out("\n" + yellow("■ 已取消") + dim(std::string("：") + error.what()) + "\n");
+            print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
             save_session(config, store, session_id, agent, workspace);
         } catch (const AgentError& error) {
             renderer.finish_turn();
             err_line(red("错误：") + error.what());
+            print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
             save_session(config, store, session_id, agent, workspace);
         } catch (const std::exception& error) {
             renderer.finish_turn();
             err_line(red("错误：") + error.what());
+            print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
         }
     }
     save_session(config, store, session_id, agent, workspace);
@@ -2476,7 +2979,10 @@ int run_task_command(AppConfig& config, const Options& options) {
     PermissionManager permissions(config, console_approver(config, options.non_interactive || !stdin_is_console()), client,
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
-    Agent agent(config, client, workspace, skills, permissions, [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
+    McpManager mcp(config, workspace.primary_root().path);
+    mcp.start_all();
+    Agent agent(config, client, workspace, skills, permissions,
+                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp);
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
     std::string session_id = unique_session_id(store);
@@ -2513,15 +3019,19 @@ int run_task_command(AppConfig& config, const Options& options) {
     set_cancel_requested(false);
     g_cancel_presses.store(0);
     renderer.begin_turn();
+    const UsageStats task_usage_before = agent.usage();
+    const auto task_started = std::chrono::steady_clock::now();
     try {
         const std::string result = agent.run(mention.text, options.max_iterations);
         renderer.finish_turn();
         if (!renderer.anything) out("\n" + result + "\n");
+        print_turn_usage(task_usage_before, agent.usage(), elapsed_seconds(task_started), agent);
         save_session(config, store, session_id, agent, workspace);
         return 0;
     } catch (const CancelledByUser& error) {
         renderer.finish_turn();
         err_line(yellow("已取消：") + error.what());
+        print_turn_usage(task_usage_before, agent.usage(), elapsed_seconds(task_started), agent);
         save_session(config, store, session_id, agent, workspace);
         return 130;
     }
@@ -2548,7 +3058,7 @@ int init_command(const Options& options) {
             return 1;
         }
     }
-    json data = default_config_data(workspace, workspace / L"skills");
+    json data = default_config_data(workspace, user_skills_directory());
     data["api"]["base_url"] = options.base_url;
     data["api"]["model"] = options.model;
     data["api"]["api_key"] = options.api_key;
@@ -2639,9 +3149,12 @@ int run_cli(const std::vector<std::string>& arguments) {
     enable_virtual_terminal(options.no_color);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
     {
-        // 用户数据在 Data、临时文件在 Temp：启动时确保 Temp 目录就绪。
+        // 用户数据在 Data、临时文件在 Temp、提示词在 Promot：启动时确保目录与默认模板就绪。
         std::error_code temp_error;
         fs::create_directories(app_temp_directory(), temp_error);
+        temp_error.clear();
+        fs::create_directories(user_skills_directory(), temp_error);
+        ensure_prompt_files();
     }
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);

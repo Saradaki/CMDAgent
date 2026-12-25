@@ -91,5 +91,8 @@
     "paths": ["skills"],
     "max_chars_per_skill": 16000,
     "max_total_chars": 40000
+  },
+  "mcp": {
+    "servers": []
   }
 }

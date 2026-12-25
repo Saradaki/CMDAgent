@@ -17,6 +17,10 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **新窗口面板**：`/model`（无参数）、`/models`、`/provider`（无参数）、`/sessions`、`/skills`、`/help`、`/setup`、`/doctor` 默认在独立的新控制台窗口打开（`panel` 子命令），关闭窗口后自动返回当前会话并同步模型、供应商、API 地址等配置；`/aux-window on|off` 或配置 `ui.command_window` 可切换，管道/重定向等非交互环境自动回退为内联输出。
 - **常见 Agent 端能力**：`!<命令>` 直接在工作区执行本地 Shell（不经过模型与审批）；`@文件` / `@目录` 在消息中引用工作区内容（按 `context.max_file_chars` 截断）；`#<文字>` 追加写入项目记忆（`CMDAGENT.md` 的“用户记忆”小节）并立即重载；`/export [文件]` 导出会话为 Markdown；`/copy` 复制最后一条助手回复到剪贴板；`/undo` 撤销最近一轮对话对文件的创建/覆盖/编辑；`/context` 查看上下文占用；`/doctor` 逐供应商检查 Key 与 API 连通性；`--model <模型>` / `--provider <名称>` 可在交互会话和 `run` 中指定并写回配置。
 - **流式与兼容性**：默认使用 SSE 流式请求；供应商不支持流式时自动回退到普通 JSON 重试；`/models` 自动跟随 `next_cursor` / `after` 翻页拉全量列表。
+- **每轮用量明细**：每次任务结束（交互会话、`run` 子命令、`/compact`）都会显示本轮请求次数、输入 / 输出 token、合计、缓存命中、思考 token、耗时与上下文消息数；`/usage`（别名 `/cost`）查看本次运行累计与最近一轮明细，`/status` 同步显示。
+- **Skill 开箱可加**：`<Data>\skills\` 始终被扫描；`/skill add <SKILL.md 或目录> [--force]` 安装到 `Data\skills\<名称>\`，`/skill new [名称]` 生成模板，`/skill remove <名称>` 删除用户 Skill，`/skill path` 查看目录；安装后立即重载并注入系统提示。
+- **MCP 支持（stdio）**：通过 `mcp.servers` 或会话内 `/mcp add|remove|enable|disable|restart|tools` 管理 MCP 服务；启动时自动建立 JSON-RPC 2.0 连接（initialize → tools/list 支持分页），把工具暴露为 `mcp__<服务>__<工具>` 交给模型调用；调用前走权限审批（`full` 直接放行，`ask` 询问，`smart` 智能审批），支持规则 `mcp:<服务>/<工具>` 或 `mcp:<服务>` 记住授权；`tools/call` 聚合文本内容并标记 `is_error`。
+- **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。
 
 ## 构建
 
@@ -33,7 +37,7 @@ ctest --test-dir native/build --output-on-failure
 ```powershell
 $zig = ".tools\zig-package\ziglang\zig.exe"
 $root = "native"
-$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main")
+$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","mcp")
 foreach ($name in $src) {
   & $zig c++ -std=c++20 -O2 -c "-I$root\include" "-I$root\third_party" "$root\src\$name.cpp" -o "$root\build\obj2\$name.obj"
 }
@@ -85,7 +89,8 @@ CMDAgent skills | check | window   其它子命令
 
 ```text
 /help                      帮助（新窗口打开）
-/status                    会话、模型、权限、工作区、项目上下文与用量
+/status                    会话、模型、权限、工作区、MCP、项目上下文与用量
+/usage | /cost             本次运行与最近一轮 token 用量明细
 /models [关键词]           分页浏览全部供应商模型并切换（新窗口打开）
 /model [序号|模型]         查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）
 /provider [名称|序号]      查看/切换模型供应商；add 新增、remove 删除、rename 重命名（无参数时新窗口打开）
@@ -105,7 +110,20 @@ CMDAgent skills | check | window   其它子命令
 /init                      让模型分析项目并生成 CMDAGENT.md
 /doctor                    环境自检：逐供应商检查 Key 与 API 连通性（新窗口打开）
 /skills                    列出 Skill（新窗口打开）
-/reload                    重新加载 Skill 与项目说明
+/skill add <路径> [--force] 安装 SKILL.md 或含 SKILL.md 的目录到 Data\skills\<名称>\
+/skill new [名称]          在 Data\skills 新建 SKILL.md 模板
+/skill remove <名称>       删除 Data\skills 下的用户 Skill
+/skill path                查看用户 Skill 目录（Data\skills）
+/skill reload              重新扫描 Skill
+/prompt [reload]           查看/重新加载可编辑提示词目录 Promot（system.md 等）
+/mcp [list]                查看 MCP 服务状态
+/mcp tools [服务名]        列出已连接 MCP 工具
+/mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]
+                           添加并保存 MCP 服务，尝试启动连接
+/mcp remove <名称>         删除 MCP 服务
+/mcp enable|disable <名称> 启用/禁用 MCP 服务
+/mcp restart [名称]        重启指定或全部已启用 MCP 服务
+/reload                    重新加载 Skill、项目说明与系统提示词
 /setup                     设置当前供应商名称/地址/Key 与模型（新窗口打开）
 /aux-window [on|off]       查看或切换辅助命令是否在新窗口打开
 /window                    在新窗口启动另一个 CMDAgent
@@ -191,6 +209,7 @@ CMDAgent skills | check | window   其它子命令
 - `cmd:<程序名>`：允许以该程序开头的命令段（如 `cmd:git`、`cmd:whoami`），仍需通过路径检查
 - `path:<read|write>:<目录>`：允许读取 / 写入该目录及子目录（`write` 同时包含 `read`）
 - `overwrite:<绝对路径>`：允许无确认覆盖该文件
+- `mcp:<服务名>/<工具名>`：允许调用该 MCP 工具（`mcp:<服务名>` 允许该服务全部工具）
 
 审批提示按键：`y` 仅本次、`s` 本会话始终允许、`a` 永久允许（写回配置文件）、`n` 拒绝；拒绝时可选填原因，原因会作为工具结果反馈给模型。
 
@@ -204,9 +223,24 @@ CMDAgent skills | check | window   其它子命令
   "permissions": { "mode": "ask", "smart_model": "", "always_allow": [] },
   "context": { "files": ["CMDAGENT.md", "AGENTS.md"], "max_file_chars": 8000 },
   "session": { "persist": true, "dir": "sessions" },
-  "ui": { "show_reasoning": true, "command_window": true }
+  "ui": { "show_reasoning": true, "command_window": true },
+  "mcp": {
+    "servers": [
+      {
+        "name": "filesystem",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "G:\\data"],
+        "env": {},
+        "cwd": "",
+        "enabled": true,
+        "timeout": 30
+      }
+    ]
+  }
 }
 ```
+
+`mcp.servers` 也支持 `{ "服务名": { "command": "...", ... } }` 的映射写法；`env` 可写对象或 `["K=V"]` 数组。每个服务作为独立子进程运行，启动失败不会影响 CMDAgent 其他功能，错误可在 `/mcp list` 查看；服务进程退出后对应工具自动失效，`/mcp restart <名称>` 可重启。
 
 缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。`ui.show_reasoning` 控制是否在终端展示思考过程（`true` 展示 / `false` 不展示）；也可以用 `--reasoning on|off` 临时覆盖，或在会话里用 `/reasoning on|off` 切换并写回配置。`ui.command_window` 控制 `/model`、`/models`、`/provider` 等辅助面板是否在新窗口打开（缺省 `true`），可在会话内用 `/aux-window on|off` 切换。
 
@@ -220,8 +254,9 @@ CMDAgent skills | check | window   其它子命令
 
 | 目录 | 内容 |
 | --- | --- |
-| `Data\` | 用户数据：配置文件 `native-config.json`、会话目录 `sessions\`（`session.dir` 相对于配置文件所在目录解析） |
+| `Data\` | 用户数据：配置文件 `native-config.json`、会话目录 `sessions\`（`session.dir` 相对于配置文件所在目录解析）、用户 Skill 目录 `skills\` |
 | `Temp\` | 临时文件：保存配置、保存会话、写入/编辑工作区文件时用于原子替换的暂存文件（`GetTempFileNameW` 生成），替换完成后立即清理，启动时自动确保目录存在 |
+| `Promot\` | 可自由编辑的提示词模板：`system.md`、`smart_approval.md`、`compact.md`、`README.md`（位于软件目录下，与 `Data`、`Temp` 同级；缺失时自动生成默认模板，不覆盖已有修改；`/clear-data` 不会删除它） |
 
 旧版布局（主目录下直接放 `native-config.json`、`sessions\` 和 `native-config.json.bak*`）会在首次启动时自动迁入 `Data\`，已有同名文件不覆盖；也可以直接用 `--config <文件>` 把配置放到任意位置。
 

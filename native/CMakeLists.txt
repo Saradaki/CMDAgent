@@ -17,6 +17,8 @@ set(CMDAGENT_SOURCES
     src/session.cpp
     src/cli.cpp
     src/bootstrap.cpp
+    src/prompts.cpp
+    src/mcp.cpp
 )
 
 add_library(cmdagent_native_lib ${CMDAGENT_SOURCES})

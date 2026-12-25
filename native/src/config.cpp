@@ -549,6 +549,16 @@ bool AppConfig::persist() {
     if (!data.contains("ui") || !data.at("ui").is_object()) data["ui"] = json::object();
     data["ui"]["show_reasoning"] = ui.show_reasoning;
     data["ui"]["command_window"] = ui.command_window;
+    if (!data.contains("mcp") || !data.at("mcp").is_object()) data["mcp"] = json::object();
+    json servers_json = json::array();
+    for (const McpServerConfig& server : mcp.servers) {
+        json item = {{"name", server.name}, {"command", server.command}, {"args", server.args},
+                     {"env", server.env}, {"cwd", server.cwd}, {"enabled", server.enabled}, {"timeout", server.timeout}};
+        servers_json.push_back(std::move(item));
+    }
+    data["mcp"]["servers"] = std::move(servers_json);
+    if (!data.contains("skills") || !data.at("skills").is_object()) data["skills"] = json::object();
+    data["skills"]["paths"] = skills.paths;
     try {
         return save();
     } catch (const std::exception&) {
@@ -791,6 +801,68 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     const auto& ui = section(input, "ui");
     result.ui.show_reasoning = ui.value("show_reasoning", true);
     result.ui.command_window = ui.value("command_window", true);
+
+    // MCP 服务：支持 servers 数组或 { "名称": {...} } 映射。
+    if (input.contains("mcp") && input.at("mcp").is_object()) {
+        const json& mcp = input.at("mcp");
+        if (mcp.contains("servers") && !mcp.at("servers").is_null()) {
+            const json& servers = mcp.at("servers");
+            auto parse_server = [](const json& item, std::string fallback_name) {
+                if (!item.is_object()) throw ConfigError("mcp.servers 中的每一项必须是对象。");
+                McpServerConfig server;
+                server.name = trim(item.value("name", fallback_name));
+                if (server.name.empty()) server.name = trim(fallback_name);
+                server.command = trim(item.value("command", ""));
+                if (server.name.empty()) throw ConfigError("MCP 服务缺少 name。");
+                if (server.command.empty()) throw ConfigError("MCP 服务 " + server.name + " 缺少 command。");
+                if (item.contains("args")) {
+                    const json& args = item.at("args");
+                    if (args.is_array()) {
+                        for (const json& arg : args) {
+                            if (!arg.is_string()) throw ConfigError("MCP 服务 " + server.name + " 的 args 必须是字符串数组。");
+                            server.args.push_back(arg.get<std::string>());
+                        }
+                    } else if (args.is_string()) {
+                        server.args.push_back(args.get<std::string>());
+                    } else {
+                        throw ConfigError("MCP 服务 " + server.name + " 的 args 必须是字符串数组。");
+                    }
+                }
+                if (item.contains("env") && !item.at("env").is_null()) {
+                    if (!item.at("env").is_object()) throw ConfigError("MCP 服务 " + server.name + " 的 env 必须是对象。");
+                    for (auto it = item.at("env").begin(); it != item.at("env").end(); ++it) {
+                        if (!it.value().is_string()) throw ConfigError("MCP 服务 " + server.name + " 的 env 值必须是字符串。");
+                        server.env[it.key()] = it.value().get<std::string>();
+                    }
+                }
+                server.cwd = item.value("cwd", "");
+                server.enabled = item.value("enabled", true);
+                const int timeout = item.value("timeout", 30);
+                if (timeout <= 0) throw ConfigError("MCP 服务 " + server.name + " 的 timeout 必须大于 0。");
+                server.timeout = timeout;
+                return server;
+            };
+            if (servers.is_array()) {
+                for (const json& item : servers) {
+                    McpServerConfig server = parse_server(item, "");
+                    if (std::any_of(result.mcp.servers.begin(), result.mcp.servers.end(), [&](const McpServerConfig& existing) { return iequals(existing.name, server.name); })) {
+                        throw ConfigError("MCP 服务名称重复：" + server.name);
+                    }
+                    result.mcp.servers.push_back(std::move(server));
+                }
+            } else if (servers.is_object()) {
+                for (auto it = servers.begin(); it != servers.end(); ++it) {
+                    McpServerConfig server = parse_server(it.value(), it.key());
+                    if (std::any_of(result.mcp.servers.begin(), result.mcp.servers.end(), [&](const McpServerConfig& existing) { return iequals(existing.name, server.name); })) {
+                        throw ConfigError("MCP 服务名称重复：" + server.name);
+                    }
+                    result.mcp.servers.push_back(std::move(server));
+                }
+            } else {
+                throw ConfigError("mcp.servers 必须是数组或名称映射。");
+            }
+        }
+    }
     return result;
 }
 
@@ -809,6 +881,10 @@ fs::path app_data_directory() {
 
 fs::path app_temp_directory() {
     return app_home_directory() / L"Temp";
+}
+
+fs::path user_skills_directory() {
+    return app_data_directory() / L"skills";
 }
 
 void clear_user_data() {
@@ -922,7 +998,8 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
         {"session", {{"persist", true}, {"dir", "sessions"}}},
         {"ui", {{"show_reasoning", true}, {"command_window", true}}},
-        {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}}
+        {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}},
+        {"mcp", {{"servers", json::array()}}}
     };
 }
 

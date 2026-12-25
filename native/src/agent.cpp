@@ -1,4 +1,5 @@
 #include "cmdagent/agent.hpp"
+#include "cmdagent/prompts.hpp"
 
 #include <regex>
 
@@ -183,9 +184,9 @@ const json& tool_schemas() {
 }
 
 Agent::Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
-             PermissionManager& permissions, EventHandler event_handler)
+             PermissionManager& permissions, EventHandler event_handler, McpManager* mcp)
     : config_(config), client_(std::move(client)), workspace_(workspace), skills_(skills), permissions_(permissions),
-      event_handler_(std::move(event_handler)), executor_(config, workspace, permissions) {
+      mcp_(mcp), event_handler_(std::move(event_handler)), executor_(config, workspace, permissions) {
     if (!client_) throw ConfigError("API 客户端不能为空。");
     reset();
 }
@@ -198,6 +199,14 @@ void Agent::reset() {
 void Agent::reload_skills() {
     skills_.reload();
     project_context_loaded_ = false;
+    if (!messages_.empty() && messages_.at(0).value("role", "") == "system") {
+        messages_.at(0)["content"] = system_prompt();
+    } else {
+        reset();
+    }
+}
+
+void Agent::refresh_system_prompt() {
     if (!messages_.empty() && messages_.at(0).value("role", "") == "system") {
         messages_.at(0)["content"] = system_prompt();
     } else {
@@ -253,7 +262,16 @@ const std::string& Agent::project_context() const {
 std::string Agent::run(const std::string& user_input, int max_iterations) {
     if (trim(user_input).empty()) return "请输入任务内容。";
     checkpoints_.clear(); // 只保留最近一轮的文件修改，供 /undo 回退
-    messages_.push_back({{"role", "user"}, {"content", user_input}});
+    json tools = tool_schemas();
+        if (mcp_) {
+            const json mcp_tools = mcp_->tool_schemas();
+            if (mcp_tools.is_array()) {
+                for (const json& item : mcp_tools) tools.push_back(item);
+            }
+        }
+        messages_.push_back({{"role", "user"}, {"content", user_input}});
+        // 每轮开始时刷新系统提示（MCP 连接状态可能已变化）；保留已有对话历史。
+        refresh_system_prompt();
     const int iteration_limit = max_iterations != 0 ? max_iterations : config_.agent.max_iterations;
     if (iteration_limit <= 0) throw ConfigError("最大迭代次数必须大于 0。");
     for (int iteration = 1; iteration <= iteration_limit; ++iteration) {
@@ -267,7 +285,7 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
             emit("assistant_delta", {{"text", text}});
         };
         callbacks.on_reasoning = [&](const std::string& text) { emit("reasoning_delta", {{"text", text}}); };
-        json message = client_->chat(messages_, tool_schemas(), callbacks);
+        json message = client_->chat(messages_, tools, callbacks);
         ++usage_.requests;
         record_usage(message);
         message.erase("_usage");
@@ -341,10 +359,14 @@ std::string Agent::compact(const std::string& instructions) {
         bool truncated = false;
         transcript = utf8_prefix(transcript, 150000, truncated) + "\n...[历史过长已截断]";
     }
-    std::string request = "请把下面这段 Agent 与用户的历史对话压缩成一份简洁但信息完整的摘要，供后续继续对话使用。\n"
-        "要求：保留用户目标与偏好、关键决策与结论、已修改的文件路径及改动要点、已执行命令的关键结果、尚未完成的事项与待办；不要编造未发生的内容；使用简体中文。\n";
-    if (!trim(instructions).empty()) request += "用户的额外要求：" + trim(instructions) + "\n";
-    request += "\n========== 历史对话 ==========\n" + transcript;
+    std::string extra_instructions;
+    if (!trim(instructions).empty()) extra_instructions = "用户的额外要求：" + trim(instructions);
+    const std::string transcript_fallback = "\n========== 历史对话 ==========\n" + transcript;
+    std::string request = load_prompt_template(
+        "compact.md", default_compact_prompt_template(),
+        {{"INSTRUCTIONS", extra_instructions}, {"TRANSCRIPT", transcript}});
+    // 用户修改 compact.md 时即使误删了 {{TRANSCRIPT}} 也仍把历史附上，避免压缩丢上下文。
+    if (request.find(transcript) == std::string::npos) request += transcript_fallback;
     json summary_messages = json::array({
         json{{"role", "system"}, {"content", "你是对话压缩助手，只输出压缩后的摘要正文。"}},
         json{{"role", "user"}, {"content", request}}
@@ -379,6 +401,31 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
         if (name == "make_directory") return make_directory(arguments);
         if (name == "glob") return glob_files(arguments);
         if (name == "grep") return grep_files(arguments);
+        if (name.starts_with("mcp__") && mcp_) {
+            const McpToolInfo* tool = mcp_->find_tool(name);
+            if (!tool) return dump_json(json_error("未知或未连接的 MCP 工具：" + name + "（可用 /mcp tools 查看已连接工具）。", "unknown_tool"));
+            const std::string tool_rule = "mcp:" + tool->server + "/" + tool->name;
+            const std::string server_rule = "mcp:" + tool->server;
+            if (!permissions_.is_full() && !permissions_.rule_allowed(tool_rule) && !permissions_.rule_allowed(server_rule)) {
+                PermissionRequest request;
+                request.kind = "mcp";
+                request.title = "调用 MCP 工具：" + tool->exposed_name;
+                request.detail = "MCP 服务：" + tool->server + "\n工具：" + tool->name + "\n参数：" + dump_json(arguments);
+                request.reasons.push_back("MCP 工具由外部服务提供，可能在本地或网络产生副作用。");
+                request.risks.push_back({"mcp", "外部 MCP 工具", "通过 stdio 服务 " + tool->server + " 执行 " + tool->name});
+                request.remember_label = "允许调用 MCP 工具 " + tool->server + "/" + tool->name;
+                request.session_rules = {tool_rule};
+                request.always_rules = {tool_rule};
+                request.judge_context = "MCP 服务清单：\n" + mcp_->summarize();
+                const PermissionResult outcome = permissions_.request(request);
+                if (!outcome.allowed) {
+                    std::string refusal = "用户拒绝调用 MCP 工具：" + tool->exposed_name;
+                    if (!outcome.comment.empty()) refusal += "（" + outcome.comment + "）";
+                    throw OperationCancelled(refusal);
+                }
+            }
+            return mcp_->call_tool(name, arguments);
+        }
         return dump_json(json_error("未知工具：" + name, "unknown_tool"));
     } catch (const CancelledByUser&) {
         throw;
@@ -703,8 +750,20 @@ void Agent::trim_history() {
 void Agent::record_usage(const json& message) {
     if (!message.contains("_usage") || !message.at("_usage").is_object()) return;
     const json& usage = message.at("_usage");
-    if (usage.contains("prompt_tokens") && usage.at("prompt_tokens").is_number()) usage_.prompt_tokens += usage.at("prompt_tokens").get<long long>();
-    if (usage.contains("completion_tokens") && usage.at("completion_tokens").is_number()) usage_.completion_tokens += usage.at("completion_tokens").get<long long>();
+    const auto number = [&](const json& object, const char* key) -> long long {
+        if (object.is_object() && object.contains(key) && object.at(key).is_number()) return object.at(key).get<long long>();
+        return 0;
+    };
+    long long prompt = number(usage, "prompt_tokens");
+    if (prompt == 0) prompt = number(usage, "input_tokens");
+    long long completion = number(usage, "completion_tokens");
+    if (completion == 0) completion = number(usage, "output_tokens");
+    usage_.prompt_tokens += prompt;
+    usage_.completion_tokens += completion;
+    if (usage.contains("prompt_tokens_details")) usage_.cached_prompt_tokens += number(usage.at("prompt_tokens_details"), "cached_tokens");
+    else if (usage.contains("input_tokens_details")) usage_.cached_prompt_tokens += number(usage.at("input_tokens_details"), "cached_tokens");
+    if (usage.contains("completion_tokens_details")) usage_.reasoning_tokens += number(usage.at("completion_tokens_details"), "reasoning_tokens");
+    else if (usage.contains("output_tokens_details")) usage_.reasoning_tokens += number(usage.at("output_tokens_details"), "reasoning_tokens");
 }
 
 std::string Agent::system_prompt() const {
@@ -726,25 +785,26 @@ std::string Agent::system_prompt() const {
         default:
             mode_rule = "询问授权（ask）——安全操作直接放行；风险命令、不在允许列表中的命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
     }
-    std::string prompt =
-        "你是 CMDAgent，一个运行在 Windows 上的命令行 AI 助手，通过多轮工具调用自主完成用户任务。\n"
-        "当前日期：" + local_time_string("%Y-%m-%d") + "\n"
-        "工作目录：" + path_text(workspace_.primary_root().path) + "\n"
-        "默认 Shell：" + config_.commands.default_shell + "\n"
-        "权限模式：" + mode_rule + "\n\n"
-        "可用工具：run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep。\n"
-        "工作规则：\n"
-        "1. 通过工具实际执行操作，再根据退出码、stdout、stderr 和工具结果继续迭代，直到任务完成或确实受阻；不得声称执行过未实际调用的操作。\n"
-        "2. 修改已有文件优先使用 edit_file 做精确替换（old_string 需唯一匹配）；新建或整体重写再用 write_file；覆盖已有文件需要用户确认。\n"
-        "3. 查找文件用 glob（支持 *、**、? 通配符）；搜索文本内容用 grep（正则）；读取大文件用 read_file 的 offset/limit。\n"
-        "4. 工具返回 cancelled 说明用户拒绝或取消了该操作：尊重用户决定，不要重复提交相同的被拒操作，可尝试非破坏性替代方案或说明原因。\n"
-        "5. 不要尝试绕过权限检查；需要更大权限时向用户说明理由。\n"
-        "6. 命令失败时分析原因并修正；达到迭代上限时明确说明进展与剩余工作。\n"
-        "7. 最终回答使用简体中文，简洁列出结果、修改的文件与验证情况。\n\n"
-        "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：" + allowed_text + "\n\n"
-        "工作区：\n" + workspace_.describe() + "\n";
+    std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep";
+    std::string mcp_context;
+    if (mcp_ && !mcp_->statuses().empty()) {
+        if (mcp_->tool_count() > 0) {
+            tools_text += "，以及 MCP 工具（名称形如 mcp__<服务>__<工具>）";
+        }
+        mcp_context = "\nMCP 服务：\n" + mcp_->summarize() + "\n调用 MCP 工具前会按当前权限模式授权（可记住规则 mcp:<服务>/<工具>；/mcp 管理服务）。\n";
+    }
+    std::string prompt = load_prompt_template(
+        "system.md", default_system_prompt_template(),
+        {{"DATE", local_time_string("%Y-%m-%d")},
+         {"WORKDIR", path_text(workspace_.primary_root().path)},
+         {"DEFAULT_SHELL", config_.commands.default_shell},
+         {"PERMISSION_MODE", mode_rule},
+         {"TOOLS", tools_text},
+         {"ALLOWED_COMMANDS", allowed_text},
+         {"WORKSPACE", workspace_.describe()}});
     const std::string& context = project_context();
     if (!context.empty()) prompt += "\n项目说明（" + project_context_source_ + "）：\n" + context + "\n";
+    prompt += mcp_context;
     prompt += "\nSkill 能力上下文：\n" + skills_.prompt_context();
     return prompt;
 }

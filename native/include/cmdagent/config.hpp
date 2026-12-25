@@ -117,6 +117,21 @@ struct SkillsConfig {
     int max_total_chars = 40000;
 };
 
+// 一个通过 stdio 启动的 MCP（Model Context Protocol）服务。
+struct McpServerConfig {
+    std::string name;
+    std::string command;
+    std::vector<std::string> args;
+    std::map<std::string, std::string> env;
+    std::string cwd;
+    bool enabled = true;
+    int timeout = 30;
+};
+
+struct McpConfig {
+    std::vector<McpServerConfig> servers;
+};
+
 struct AppConfig {
     fs::path path;
     json data;
@@ -131,6 +146,7 @@ struct AppConfig {
     SessionConfig session;
     SkillsConfig skills;
     UiConfig ui;
+    McpConfig mcp;
 
     fs::path base_dir() const { return path.parent_path(); }
     fs::path resolve_path(const std::string& value) const;
@@ -167,6 +183,8 @@ const std::vector<std::string>& default_blocked_executables();
 fs::path app_home_directory();
 fs::path app_data_directory();
 fs::path app_temp_directory();
+// 用户 Skill 目录（<Data>/skills）：可直接放入 <名称>/SKILL.md，也可用 /skill add 安装。
+fs::path user_skills_directory();
 // 清空所有用户数据：删除 Data 与 Temp 目录下的全部内容并重建空的 Data/Temp 目录。失败时抛出 AgentError。
 void clear_user_data();
 // 在 Temp 目录中创建一个唯一的空临时文件并返回路径（目录不存在时自动创建）。

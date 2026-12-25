@@ -37,15 +37,14 @@ void SkillManager::reload() {
     skills_.clear();
     warnings_.clear();
     std::set<std::wstring> seen;
-    for (const std::string& configured : config_.skills.paths) {
-        const fs::path source = config_.resolve_path(configured);
+    auto scan_source = [&](const fs::path& source, bool warn_missing) {
         if (!fs::exists(source)) {
-            warnings_.push_back("Skill 路径不存在：" + path_text(source));
-            continue;
+            if (warn_missing) warnings_.push_back("Skill 路径不存在：" + path_text(source));
+            return;
         }
         if (fs::is_regular_file(source)) {
             load_one(source, seen);
-            continue;
+            return;
         }
         std::error_code error;
         for (auto it = fs::recursive_directory_iterator(source, error); it != fs::recursive_directory_iterator(); it.increment(error)) {
@@ -57,6 +56,11 @@ void SkillManager::reload() {
             }
             if (iequals(path_text(item.filename()), "skill.md")) load_one(item, seen);
         }
+    };
+    // 用户 Skill 目录（<软件目录>/Data/skills）始终生效，放入 <名称>/SKILL.md 即可，无需修改配置。
+    scan_source(user_skills_directory(), false);
+    for (const std::string& configured : config_.skills.paths) {
+        scan_source(config_.resolve_path(configured), true);
     }
     std::sort(skills_.begin(), skills_.end(), [](const Skill& left, const Skill& right) {
         if (!iequals(left.name, right.name)) return lower_ascii(left.name) < lower_ascii(right.name);
@@ -100,6 +104,106 @@ std::string SkillManager::prompt_context() const {
         }
     }
     return result;
+}
+
+std::string skill_directory_slug(const std::string& name) {
+    std::string raw = trim(name);
+    if (raw.empty()) return "skill";
+    std::string result;
+    for (unsigned char ch : raw) {
+        if (ch < 0x20 || ch == '<' || ch == '>' || ch == ':' || ch == '"' || ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+            result.push_back('_');
+        } else if (ch >= 0x80 || std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == ' ' || ch == '(' || ch == ')') {
+            result.push_back(static_cast<char>(ch));
+        } else {
+            result.push_back('_');
+        }
+    }
+    while (!result.empty() && (result.back() == ' ' || result.back() == '.')) result.pop_back();
+    while (!result.empty() && (result.front() == ' ' || result.front() == '.')) result.erase(result.begin());
+    if (result.empty() || result == "." || result == "..") return "skill";
+    return result;
+}
+
+fs::path install_user_skill(const fs::path& source, bool overwrite) {
+    std::error_code error;
+    const fs::path input = normalized_path(source);
+    if (!fs::exists(input, error)) throw AgentError("Skill 来源不存在：" + path_text(input));
+    const fs::path root = user_skills_directory();
+    fs::create_directories(root, error);
+    if (error) throw AgentError("无法创建用户 Skill 目录：" + path_text(root) + " — " + error.message());
+
+    fs::path target;
+    if (fs::is_directory(input, error)) {
+        const fs::path manifest = input / L"SKILL.md";
+        if (!fs::is_regular_file(manifest, error)) {
+            throw AgentError("目录中缺少 SKILL.md：" + path_text(input) + "（需要直接包含 SKILL.md，或其子目录包含 SKILL.md）");
+        }
+        std::string folder = path_text(input.filename());
+        try {
+            const auto [metadata, body] = parse_frontmatter(read_text_file(manifest));
+            if (metadata.contains("name") && !trim(metadata.at("name")).empty()) folder = trim(metadata.at("name"));
+        } catch (const std::exception&) {
+        }
+        target = root / wide_from_utf8(skill_directory_slug(folder));
+        if (iequals(path_text(input), path_text(target))) throw AgentError("该 Skill 已经在用户 Skill 目录中：" + path_text(target));
+        if (fs::exists(target, error) && !overwrite) throw AgentError("Skill 已存在：" + path_text(target) + "（使用 --force 覆盖）");
+        if (fs::exists(target, error)) {
+            fs::remove_all(target, error);
+            if (error) throw AgentError("无法替换已有 Skill：" + path_text(target) + " — " + error.message());
+        }
+        fs::copy(input, target, fs::copy_options::recursive, error);
+        if (error) {
+            fs::remove_all(target, error);
+            throw AgentError("复制 Skill 失败：" + error.message());
+        }
+        return target;
+    }
+
+    if (!fs::is_regular_file(input, error)) throw AgentError("Skill 来源必须是 SKILL.md 或包含 SKILL.md 的目录：" + path_text(input));
+    const std::string content = read_text_file(input);
+    const auto [metadata, body] = parse_frontmatter(content);
+    std::string folder;
+    if (metadata.contains("name") && !trim(metadata.at("name")).empty()) folder = trim(metadata.at("name"));
+    else if (!first_heading(content).empty()) folder = first_heading(content);
+    else folder = path_text(input.stem());
+    target = root / wide_from_utf8(skill_directory_slug(folder));
+    if (fs::exists(target, error) && !overwrite) throw AgentError("Skill 已存在：" + path_text(target) + "（使用 --force 覆盖）");
+    if (fs::exists(target, error)) {
+        fs::remove_all(target, error);
+        if (error) throw AgentError("无法替换已有 Skill：" + path_text(target) + " — " + error.message());
+    }
+    fs::create_directories(target, error);
+    if (error) throw AgentError("无法创建 Skill 目录：" + path_text(target) + " — " + error.message());
+    fs::copy_file(input, target / L"SKILL.md", fs::copy_options::overwrite_existing, error);
+    if (error) {
+        fs::remove_all(target, error);
+        throw AgentError("复制 SKILL.md 失败：" + error.message());
+    }
+    return target;
+}
+
+fs::path create_user_skill_template(const std::string& name) {
+    const std::string clean = trim(name);
+    if (clean.empty()) throw AgentError("Skill 名称不能为空。");
+    const fs::path root = user_skills_directory();
+    std::error_code error;
+    fs::create_directories(root, error);
+    if (error) throw AgentError("无法创建用户 Skill 目录：" + path_text(root) + " — " + error.message());
+    const fs::path target = root / wide_from_utf8(skill_directory_slug(clean));
+    if (fs::exists(target, error)) throw AgentError("Skill 已存在：" + path_text(target));
+    fs::create_directories(target, error);
+    if (error) throw AgentError("无法创建 Skill 目录：" + path_text(target) + " — " + error.message());
+    const std::string content =
+        "---\nname: " + clean + "\ndescription: " + clean + " 的用途说明（请修改）\n---\n# " + clean + "\n\n"
+        "在这里描述适用场景、操作步骤、注意事项与示例。\n";
+    try {
+        write_text_file(target / L"SKILL.md", content);
+    } catch (...) {
+        fs::remove_all(target, error);
+        throw;
+    }
+    return target;
 }
 
 std::pair<std::map<std::string, std::string>, std::string> parse_frontmatter(const std::string& content) {

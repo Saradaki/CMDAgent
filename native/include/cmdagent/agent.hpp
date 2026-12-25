@@ -1,6 +1,7 @@
 #pragma once
 #include "cmdagent/client.hpp"
 #include "cmdagent/executor.hpp"
+#include "cmdagent/mcp.hpp"
 #include "cmdagent/permissions.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -11,15 +12,19 @@ using EventHandler = std::function<void(const std::string& event, const json& da
 struct UsageStats {
     long long prompt_tokens = 0;
     long long completion_tokens = 0;
+    long long cached_prompt_tokens = 0;
+    long long reasoning_tokens = 0;
     int requests = 0;
 };
 
 class Agent {
 public:
     Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
-          PermissionManager& permissions, EventHandler event_handler = {});
+          PermissionManager& permissions, EventHandler event_handler = {}, McpManager* mcp = nullptr);
     void reset();
     void reload_skills();
+    // 只刷新系统提示（例如 MCP 连接或权限变化后），不重新扫描 Skill。
+    void refresh_system_prompt();
     std::string run(const std::string& user_input, int max_iterations = 0);
     // 把当前对话压缩成摘要，替换历史（类似 /compact）。
     std::string compact(const std::string& instructions = "");
@@ -52,6 +57,7 @@ private:
     WorkspaceManager& workspace_;
     SkillManager& skills_;
     PermissionManager& permissions_;
+    McpManager* mcp_ = nullptr;
     EventHandler event_handler_;
     CommandExecutor executor_;
     json messages_;

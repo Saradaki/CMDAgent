@@ -1,0 +1,128 @@
+#include "cmdagent/prompts.hpp"
+
+namespace cmdagent {
+
+std::string default_system_prompt_template() {
+    return
+        "你是 CMDAgent，一个运行在 Windows 上的命令行 AI 助手，通过多轮工具调用自主完成用户任务。\n"
+        "当前日期：{{DATE}}\n"
+        "工作目录：{{WORKDIR}}\n"
+        "默认 Shell：{{DEFAULT_SHELL}}\n"
+        "权限模式：{{PERMISSION_MODE}}\n\n"
+        "可用工具：{{TOOLS}}\n"
+        "工作规则：\n"
+        "1. 通过工具实际执行操作，再根据退出码、stdout、stderr 和工具结果继续迭代，直到任务完成或确实受阻；不得声称执行过未实际调用的操作。\n"
+        "2. 修改已有文件优先使用 edit_file 做精确替换（old_string 需唯一匹配）；新建或整体重写再用 write_file；覆盖已有文件需要用户确认。\n"
+        "3. 查找文件用 glob（支持 *、**、? 通配符）；搜索文本内容用 grep（正则）；读取大文件用 read_file 的 offset/limit。\n"
+        "4. 工具返回 cancelled 说明用户拒绝或取消了该操作：尊重用户决定，不要重复提交相同的被拒操作，可尝试非破坏性替代方案或说明原因。\n"
+        "5. 不要尝试绕过权限检查；需要更大权限时向用户说明理由。\n"
+        "6. 命令失败时分析原因并修正；达到迭代上限时明确说明进展与剩余工作。\n"
+        "7. 最终回答使用简体中文，简洁列出结果、修改的文件与验证情况。\n\n"
+        "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：{{ALLOWED_COMMANDS}}\n\n"
+        "工作区：\n{{WORKSPACE}}\n";
+}
+
+std::string default_smart_approval_prompt() {
+    return
+        "你是 CMDAgent 的自动审批器（智能审批）。主 Agent 正在 Windows 电脑上帮用户完成任务，"
+        "现在有一个操作需要授权。请判断是否可以在不打扰用户的情况下直接放行。\n"
+        "放行原则：\n"
+        "1. 只读查询、查看目录、读取工作区内文件、构建、测试、格式化、在已授权工作区内新建或修改普通文件 → 放行。\n"
+        "2. 删除/覆盖大量文件、格式化磁盘、修改系统设置/注册表/服务/权限、关机或结束进程、下载并执行未知脚本、访问系统目录或用户敏感目录（如 C:\\Windows、凭据、密钥、浏览器数据）→ 拒绝。\n"
+        "3. 访问工作区之外但风险较低的普通目录（例如其他项目目录的读取）→ 可以放行；写入工作区外目录要谨慎，明显是用户任务所需时放行。\n"
+        "4. 命令与用户任务明显无关、或是为了绕过权限检查（例如嵌套 cmd/powershell 执行被禁止的操作）→ 拒绝。\n"
+        "5. 无法确定时拒绝。\n"
+        "只输出一个 JSON 对象，不要输出其他内容：{\"allow\": true 或 false, \"reason\": \"一句简短的中文理由\"}";
+}
+
+std::string default_compact_prompt_template() {
+    return
+        "请把下面这段 Agent 与用户的历史对话压缩成一份简洁但信息完整的摘要，供后续继续对话使用。\n"
+        "要求：保留用户目标与偏好、关键决策与结论、已修改的文件路径及改动要点、已执行命令的关键结果、尚未完成的事项与待办；不要编造未发生的内容；使用简体中文。\n"
+        "{{INSTRUCTIONS}}\n"
+        "========== 历史对话 ==========\n"
+        "{{TRANSCRIPT}}";
+}
+
+std::string prompt_readme_text() {
+    return
+        "# CMDAgent 提示词目录（Promot）\n\n"
+        "本目录中的文件可以直接用任意文本编辑器修改，保存后立即或在下次调用时生效：\n\n"
+        "- `system.md`：系统提示词模板。支持占位符：`{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`。\n"
+        "- `smart_approval.md`：智能审批模型使用的判断提示词（permissions.mode = smart 时生效）。\n"
+        "- `compact.md`：`/compact` 对话压缩提示词。支持 `{{INSTRUCTIONS}}`（用户附加要求）与 `{{TRANSCRIPT}}`（待压缩历史）。\n\n"
+        "修改 `system.md` 后在会话中输入 `/prompt reload` 即可刷新当前系统提示词；`smart_approval.md` 与 `compact.md` 在下一次调用时自动读取。\n"
+        "删除某个文件后重启或执行 `/prompt` 会重新生成默认模板。\n";
+}
+
+namespace {
+
+fs::path prompt_file_path(const std::string& filename) {
+    return app_prompts_directory() / wide_from_utf8(filename);
+}
+
+void write_default_if_missing(const std::string& filename, const std::string& content) {
+    std::error_code error;
+    const fs::path file = prompt_file_path(filename);
+    if (fs::exists(file, error)) return;
+    try {
+        write_text_file(file, content);
+    } catch (const std::exception&) {
+        // 无法写入（例如目录只读）时使用内置默认文本，不影响运行。
+    }
+}
+
+} // namespace
+
+fs::path app_prompts_directory() {
+    return app_home_directory() / L"Promot";
+}
+
+void ensure_prompt_files() {
+    std::error_code error;
+    fs::create_directories(app_prompts_directory(), error);
+    if (error) return;
+    write_default_if_missing("system.md", default_system_prompt_template());
+    write_default_if_missing("smart_approval.md", default_smart_approval_prompt());
+    write_default_if_missing("compact.md", default_compact_prompt_template());
+    write_default_if_missing("README.md", prompt_readme_text());
+}
+
+std::string render_prompt_variables(const std::string& text, const std::map<std::string, std::string>& variables) {
+    std::string result = text;
+    for (const auto& [key, value] : variables) {
+        const std::string token = "{{" + key + "}}";
+        std::size_t position = 0;
+        while ((position = result.find(token, position)) != std::string::npos) {
+            result.replace(position, token.size(), value);
+            position += value.size();
+        }
+    }
+    return result;
+}
+
+std::string load_prompt_template(const std::string& filename, const std::string& fallback,
+                                 const std::map<std::string, std::string>& variables) {
+    std::error_code error;
+    fs::create_directories(app_prompts_directory(), error);
+    const fs::path file = prompt_file_path(filename);
+    std::string text = fallback;
+    try {
+        if (fs::is_regular_file(file, error)) {
+            text = read_text_file(file);
+            if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                static_cast<unsigned char>(text[2]) == 0xBF) {
+                text.erase(0, 3);
+            }
+            if (trim(text).empty()) text = fallback;
+        } else {
+            write_text_file(file, fallback);
+            text = fallback;
+        }
+    } catch (const std::exception&) {
+        text = fallback;
+    }
+    return render_prompt_variables(text, variables);
+}
+
+} // namespace cmdagent

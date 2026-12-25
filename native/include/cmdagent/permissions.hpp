@@ -81,6 +81,7 @@ using PermissionNotifier = std::function<void(const std::string& event, const js
 //   cmd:<可执行程序名>            匹配该可执行程序开头的命令段（如 cmd:git）
 //   path:<read|write>:<目录>      允许读写该目录及其子目录（write 同时包含 read）
 //   overwrite:<绝对路径>          允许无确认覆盖该文件
+//   mcp:<server>/<tool>           允许调用该 MCP 工具（mcp:<server> 允许该服务全部工具）
 class PermissionManager {
 public:
     PermissionManager(AppConfig& config, Approver approver, std::shared_ptr<IApiClient> client = nullptr, PermissionNotifier notifier = {});
@@ -97,6 +98,7 @@ public:
     bool command_rule_matches(const std::string& executable) const;
     bool path_allowed(const fs::path& candidate, const std::string& access) const;
     bool overwrite_allowed(const fs::path& path) const;
+    bool rule_allowed(const std::string& rule) const;
 
     void clear_session_rules();
     void clear_always_rules();
