@@ -7,6 +7,7 @@ from pathlib import Path
 
 from cmdagent.agent import Agent
 from cmdagent.config import AppConfig, default_config_data
+from cmdagent.errors import ConfigError
 
 
 class FakeClient:
@@ -68,6 +69,11 @@ class AgentLoopTests(unittest.TestCase):
         result = agent.run("持续检查", max_iterations=2)
         self.assertIn("最大 Agent 迭代次数 2", result)
         self.assertEqual(len(client.calls), 2)
+
+    def test_nonpositive_iteration_limit_is_rejected(self) -> None:
+        agent = Agent(self.config, client=FakeClient([]))
+        with self.assertRaises(ConfigError):
+            agent.run("任务", max_iterations=-1)
 
     def test_declined_overwrite_does_not_modify_file(self) -> None:
         target = self.root / "existing.txt"

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
 from .client import OpenAIClient
 from .config import AppConfig
-from .errors import CMDAgentError, OperationCancelled, PermissionDenied
+from .errors import CMDAgentError, ConfigError, OperationCancelled
 from .executor import CommandExecutor, Confirmer
 from .permissions import WorkspaceManager
 from .safety import Risk
@@ -130,6 +131,8 @@ class Agent:
             return "请输入任务内容。"
         self.messages.append({"role": "user", "content": user_input})
         iteration_limit = max_iterations or self.config.agent.max_iterations
+        if iteration_limit <= 0:
+            raise ConfigError("最大迭代次数必须大于 0。")
 
         for iteration in range(1, iteration_limit + 1):
             self._emit("iteration", {"current": iteration, "maximum": iteration_limit})
@@ -230,9 +233,23 @@ class Agent:
             with path.open("a", encoding="utf-8", newline="") as handle:
                 handle.write(content)
         else:
-            temporary = path.with_name(path.name + ".cmdagent.tmp")
-            temporary.write_text(content, encoding="utf-8", newline="")
-            os.replace(temporary, path)
+            temporary_name: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    dir=path.parent,
+                    prefix=path.name + ".",
+                    suffix=".cmdagent.tmp",
+                    delete=False,
+                ) as handle:
+                    handle.write(content)
+                    temporary_name = handle.name
+                os.replace(temporary_name, path)
+            finally:
+                if temporary_name and os.path.exists(temporary_name):
+                    os.unlink(temporary_name)
         return json.dumps({
             "path": str(path),
             "written_chars": len(content),

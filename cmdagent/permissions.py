@@ -51,13 +51,14 @@ class WorkspaceManager:
         if access not in {"read", "write"}:
             raise ValueError("access 必须是 read 或 write")
         candidate = self.resolve(value, cwd=cwd)
-        for root in self.roots:
-            if not _is_within(candidate, root.path):
-                continue
+        matches = [root for root in self.roots if _is_within(candidate, root.path)]
+        matches.sort(key=lambda root: len(root.path.parts), reverse=True)
+        for root in matches:
             allowed = root.read if access == "read" else root.write
             if allowed:
                 return candidate
-            raise PermissionDenied(f"工作区 [{root.path}] 不允许{('读取' if access == 'read' else '写入')}：{candidate}")
+        if matches:
+            raise PermissionDenied(f"工作区 [{matches[0].path}] 不允许{('读取' if access == 'read' else '写入')}：{candidate}")
         raise PermissionDenied(f"路径超出已授权工作区：{candidate}")
 
     def describe(self) -> str:

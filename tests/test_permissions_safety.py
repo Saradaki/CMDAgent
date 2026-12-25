@@ -41,6 +41,19 @@ class PermissionAndSafetyTests(unittest.TestCase):
         with self.assertRaises(PermissionDenied):
             workspace.authorize("file.txt", "write")
 
+    def test_nested_writable_root_overrides_read_only_parent(self) -> None:
+        child = self.root / "editable"
+        child.mkdir()
+        data = default_config_data(self.root)
+        data["workspaces"] = [
+            {"path": str(self.root), "read": True, "write": False},
+            {"path": str(child), "read": True, "write": True},
+        ]
+        workspace = WorkspaceManager(AppConfig.from_mapping(self.config.path, data))
+        self.assertEqual(workspace.authorize("file.txt", "write"), child / "file.txt")
+        with self.assertRaises(PermissionDenied):
+            workspace.authorize(self.root / "other.txt", "write")
+
     def test_safe_command_has_no_risk(self) -> None:
         self.assertEqual(self.validator.validate("dir", "cmd").risks, [])
         self.assertEqual(
@@ -91,6 +104,9 @@ class PermissionAndSafetyTests(unittest.TestCase):
         result = executor.execute("echo hello", "cmd")
         self.assertEqual(result.exit_code, 0)
         self.assertIn("hello", result.stdout)
+        powershell_result = executor.execute("Write-Output hello", "powershell")
+        self.assertEqual(powershell_result.exit_code, 0)
+        self.assertIn("hello", powershell_result.stdout)
 
         declined = CommandExecutor(self.config, self.workspace, lambda _description, _risks: False)
         with self.assertRaises(OperationCancelled):
