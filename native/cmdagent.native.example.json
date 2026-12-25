@@ -1,0 +1,58 @@
+{
+  "api": {
+    "api_key": "",
+    "api_key_env": "CMDAGENT_API_KEY",
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "timeout": 120,
+    "max_tokens": 4096,
+    "temperature": 0.2,
+    "max_retries": 2,
+    "extra_headers": {}
+  },
+  "agent": {
+    "max_iterations": 16,
+    "max_tool_output_chars": 16000
+  },
+  "workspaces": [
+    {
+      "path": ".",
+      "read": true,
+      "write": true
+    }
+  ],
+  "commands": {
+    "default_shell": "cmd",
+    "allowed_shells": ["cmd", "powershell"],
+    "allowed_executables": [
+      "cd", "chdir", "dir", "pwd", "echo", "type", "tree", "where",
+      "find", "findstr", "mkdir", "md", "copy", "move", "ren", "rename",
+      "del", "erase", "rd", "rmdir", "xcopy", "robocopy",
+      "git", "python", "py", "pip", "pip3", "pytest", "node", "npm", "npx",
+      "dotnet", "go", "cargo", "rustc", "java", "javac", "cmake",
+      "Get-Location", "Get-ChildItem", "Get-Content", "Get-Date", "Test-Path",
+      "Resolve-Path", "Write-Output", "Select-String", "New-Item", "Set-Content",
+      "Add-Content", "Out-File", "Remove-Item", "Clear-Content", "Copy-Item",
+      "Move-Item", "Rename-Item", "Get-Acl", "Set-Acl", "Select-Object",
+      "Sort-Object", "Where-Object", "Measure-Object", "Compare-Object"
+    ],
+    "blocked_executables": ["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "wsl", "bash", "sh"],
+    "confirm_all_commands": false,
+    "default_timeout": 60,
+    "max_timeout": 600,
+    "restrict_paths_to_workspace": true,
+    "allow_nested_shell": false,
+    "allow_inline_code": false,
+    "allow_script_blocks": false,
+    "environment": {}
+  },
+  "safety": {
+    "confirmation_text": "YES",
+    "confirm_categories": ["delete", "overwrite", "format", "permission", "system"]
+  },
+  "skills": {
+    "paths": ["skills"],
+    "max_chars_per_skill": 16000,
+    "max_total_chars": 40000
+  }
+}

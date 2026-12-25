@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.20)
+project(CMDAgentNative VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMDAGENT_SOURCES
+    src/common.cpp
+    src/config.cpp
+    src/skills.cpp
+    src/permissions.cpp
+    src/safety.cpp
+    src/executor.cpp
+    src/client.cpp
+    src/agent.cpp
+    src/cli.cpp
+    src/bootstrap.cpp
+)
+
+add_library(cmdagent_native_lib ${CMDAGENT_SOURCES})
+target_include_directories(cmdagent_native_lib PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(cmdagent_native_lib PUBLIC winhttp)
+if(MSVC)
+    target_compile_options(cmdagent_native_lib PUBLIC /W4 /permissive- /utf-8)
+else()
+    target_compile_options(cmdagent_native_lib PUBLIC -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(CMDAgent src/main.cpp)
+target_link_libraries(CMDAgent PRIVATE cmdagent_native_lib)
+set_target_properties(CMDAgent PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+enable_testing()
+add_executable(cmdagent_native_tests tests/native_tests.cpp)
+target_link_libraries(cmdagent_native_tests PRIVATE cmdagent_native_lib)
+add_test(NAME cmdagent_native_tests COMMAND cmdagent_native_tests)

@@ -16,3 +16,9 @@ config.json
 *.log
 cmdagent-output/
 .workbuddy/
+
+# Native C++ toolchain and build products
+.tools/
+native/build/
+native/bin/
+native/.cache/
