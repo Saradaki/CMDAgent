@@ -12,6 +12,7 @@ dist/
 config.json
 .env
 
-# Runtime output
+# Runtime output and local assistant state
 *.log
 cmdagent-output/
+.workbuddy/
