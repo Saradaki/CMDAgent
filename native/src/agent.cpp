@@ -214,6 +214,7 @@ void Agent::set_messages(json messages) {
             restored.push_back(message);
         }
     }
+    project_context_loaded_ = false;
     json rebuilt = json::array();
     rebuilt.push_back({{"role", "system"}, {"content", system_prompt()}});
     for (auto& message : restored) rebuilt.push_back(std::move(message));

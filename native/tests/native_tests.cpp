@@ -681,6 +681,32 @@ void test_session_store(const fs::path& base, const fs::path& workspace) {
           after.value("model", "") == "model-c", "更新会话保留标题与创建时间");
     check(SessionStore::title_from_messages(json::array({json{{"role", "user"}, {"content", "  "}}})) == "空会话", "空消息标题回退");
     check(!store.save("", messages, "model", workspace), "空 ID 不保存");
+
+    // 工作区列表随会话保存，并可在恢复会话时还原；/clear 时回到配置默认工作区。
+    const fs::path added = base / L"added-workspace";
+    fs::create_directories(added);
+    const json saved_workspaces = json::array({
+        json{{"path", path_text(workspace)}, {"read", true}, {"write", true}},
+        json{{"path", path_text(added)}, {"read", true}, {"write", true}}
+    });
+    check(store.save("s3", messages, "model-w", workspace, saved_workspaces), "保存会话同时记录工作区列表");
+    const auto with_workspaces = store.load("s3");
+    check(with_workspaces.has_value() && with_workspaces->contains("workspaces") && with_workspaces->at("workspaces").size() == 2,
+          "会话记录包含工作区列表");
+    AppConfig session_config = test_config(base, workspace);
+    WorkspaceManager manager(session_config);
+    const std::vector<WorkspaceRoot> roots = {{path_text(workspace), true, true}, {path_text(added), true, true}};
+    check(manager.restore_roots(roots).empty() && manager.roots().size() == 2 &&
+          iequals(path_text(manager.primary_root().path), path_text(workspace)), "恢复会话工作区列表");
+    const fs::path vanished = base / L"vanished-workspace";
+    const std::vector<WorkspaceRoot> mixed = {{path_text(workspace), true, true}, {path_text(vanished), true, true}};
+    const std::vector<fs::path> missing = manager.restore_roots(mixed);
+    check(missing.size() == 1 && iequals(path_text(missing.front()), path_text(vanished)) && manager.roots().size() == 1,
+          "恢复会话工作区时跳过已不存在的目录");
+    manager.add_root(added, true, true);
+    manager.reset_to_config();
+    check(manager.roots().size() == 1 && iequals(path_text(manager.primary_root().path), path_text(workspace)),
+          "新对话可重置为配置默认工作区");
 }
 
 struct TestEnv {

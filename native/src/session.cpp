@@ -119,7 +119,8 @@ std::optional<SessionInfo> SessionStore::latest(const fs::path& cwd) const {
     return sessions.front();
 }
 
-bool SessionStore::save(const std::string& id, const json& messages, const std::string& model, const fs::path& cwd) const {
+bool SessionStore::save(const std::string& id, const json& messages, const std::string& model, const fs::path& cwd,
+                        const json& workspaces) const {
     if (id.empty() || !messages.is_array()) return false;
     std::error_code error;
     fs::create_directories(directory_, error);
@@ -139,6 +140,7 @@ bool SessionStore::save(const std::string& id, const json& messages, const std::
     record["updated_at"] = now_text();
     record["cwd"] = path_text(cwd);
     record["model"] = model;
+    if (workspaces.is_array() && !workspaces.empty()) record["workspaces"] = workspaces;
     record["messages"] = messages;
     fs::path temporary;
     try {

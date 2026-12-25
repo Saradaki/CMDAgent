@@ -30,6 +30,11 @@ public:
     fs::path authorize_path(const fs::path& value, const std::string& access, const fs::path& cwd = {}) const;
     PathCheck check_path(const fs::path& value, const std::string& access, const fs::path& cwd = {}) const;
     void add_root(const fs::path& path, bool read, bool write);
+    // 恢复为配置文件中定义的工作区（开始新对话时调用）。
+    void reset_to_config();
+    // 用会话保存的工作区列表替换当前根目录（第一个作为主工作区，跳过已不存在的目录）。
+    // 返回被跳过的目录；若没有可用目录则保持原工作区不变。
+    std::vector<fs::path> restore_roots(const std::vector<WorkspaceRoot>& roots);
     const ResolvedRoot& primary_root() const { return primary_root_; }
     const std::vector<ResolvedRoot>& roots() const { return roots_; }
     std::string describe() const;

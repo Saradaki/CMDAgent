@@ -1566,7 +1566,7 @@ const char* repl_help() {
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
            "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置\n"
            "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
-           "  /add-dir <目录>              把目录加入本次运行的授权工作区（读写）\n"
+           "  /add-dir <目录>              把目录加入当前对话的授权工作区（读写，随会话保存）\n"
            "  /sessions                    列出已保存的会话（在新窗口打开）\n"
            "  /resume <编号|ID>            清屏并载入已保存的会话，回放完整聊天记录后继续\n"
            "  /new | /clear                清屏并开始新会话\n"
@@ -1614,7 +1614,7 @@ const char* usage_text() {
            "  --model <模型>         指定本次运行的模型并写回配置（支持 [供应商] 模型名 / 供应商:模型名，交互会话与 run 均生效）\n"
            "  --provider <名称>      切换当前供应商（支持配置中的名称或序号，搭配 --model 时按该供应商执行）\n"
            "  --no-command-window    禁用辅助命令的新窗口，改为在当前窗口内执行\n"
-           "  --add-dir <目录>       额外授权一个工作区目录（可重复，仅本次运行）\n"
+           "  --add-dir <目录>       额外授权一个工作区目录（可重复，随当前对话保存）\n"
            "  --continue, -c         继续当前目录最近的会话\n"
            "  --resume <编号|ID>     恢复指定会话\n"
            "  --max-iterations <N>   run 模式：覆盖本轮最大迭代次数\n"
@@ -1731,7 +1731,16 @@ bool save_session(const AppConfig& config, const SessionStore& store, const std:
         if (message.is_object() && message.value("role", std::string()) == "user") { has_user_message = true; break; }
     }
     if (!has_user_message) return false;
-    return store.save(session_id, agent.messages(), config.active_model_label(), workspace.primary_root().path);
+    json workspaces = json::array();
+    const ResolvedRoot& primary = workspace.primary_root();
+    auto append_root = [&](const ResolvedRoot& root) {
+        workspaces.push_back({{"path", path_text(root.path)}, {"read", root.read}, {"write", root.write}});
+    };
+    append_root(primary);
+    for (const ResolvedRoot& root : workspace.roots()) {
+        if (!iequals(path_text(root.path), path_text(primary.path))) append_root(root);
+    }
+    return store.save(session_id, agent.messages(), config.active_model_label(), primary.path, workspaces);
 }
 
 // 子窗口（/model、/models、/setup 等）关闭后，把磁盘上的最新配置同步回内存。
@@ -1792,9 +1801,39 @@ int repl(AppConfig& config, const ReplOptions& options) {
 
     std::string session_id = unique_session_id(store);
     bool resumed = false;
+    // 把会话自己保存的工作区恢复回来（/add-dir 追加的目录随对话保留），旧会话没有记录时回到配置默认值。
+    auto restore_session_workspaces = [&](const json& record) {
+        std::vector<WorkspaceRoot> saved;
+        if (record.contains("workspaces") && record.at("workspaces").is_array()) {
+            for (const json& item : record.at("workspaces")) {
+                if (!item.is_object()) continue;
+                WorkspaceRoot root;
+                root.path = item.value("path", "");
+                if (trim(root.path).empty()) continue;
+                root.read = item.value("read", true);
+                root.write = item.value("write", false);
+                saved.push_back(std::move(root));
+            }
+        }
+        if (saved.empty()) {
+            workspace.reset_to_config();
+            return;
+        }
+        const std::size_t total = saved.size();
+        const std::vector<fs::path> missing = workspace.restore_roots(saved);
+        for (const fs::path& path : missing) {
+            out_line(yellow("提示：该对话保存的工作区已不存在，已跳过：") + path_text(path));
+        }
+        if (missing.size() >= total) workspace.reset_to_config();
+    };
     auto load_session = [&](const std::string& id) -> bool {
         const auto record = store.load(id);
         if (!record.has_value()) return false;
+        restore_session_workspaces(*record);
+        for (const std::string& dir : options.add_dirs) {
+            const fs::path path = normalized_path(wide_from_utf8(dir));
+            if (fs::is_directory(path)) workspace.add_root(path, true, true);
+        }
         json messages = record->contains("messages") ? record->at("messages") : json::array();
         agent.set_messages(std::move(messages));
         session_id = id;
@@ -1929,6 +1968,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             return true;
         }
         if (command == "/clear" || command == "/reset" || command == "/new") {
+            workspace.reset_to_config();
             agent.reset();
             agent.reset_usage();
             session_id = unique_session_id(store);
@@ -1936,7 +1976,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             renderer.begin_turn();
             clear_screen();
             print_banner();
-            out_line(green("✓ ") + "已开始新会话（对话历史已清空），Skill 与项目上下文保留。");
+            out_line(green("✓ ") + "已开始新会话（对话历史已清空），Skill、项目上下文与默认工作区保留。");
             return true;
         }
         if (command == "/history") {
@@ -2249,7 +2289,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             return true;
         }
         if (command == "/add-dir") {
-            if (argument.empty()) { out_line("用法：/add-dir <目录>；把目录加入本次运行的授权工作区（读写）。"); return true; }
+            if (argument.empty()) { out_line("用法：/add-dir <目录>；把目录加入当前对话的授权工作区（读写，随会话保存）。"); return true; }
             std::string raw_dir = argument;
             if (raw_dir.size() >= 2 && ((raw_dir.front() == '"' && raw_dir.back() == '"') || (raw_dir.front() == '\'' && raw_dir.back() == '\''))) {
                 raw_dir = raw_dir.substr(1, raw_dir.size() - 2);
@@ -2258,7 +2298,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (!fs::is_directory(path)) { out_line(red("目录不存在：") + path_text(path)); return true; }
             workspace.add_root(path, true, true);
             agent.reload_skills(); // 刷新系统提示中的工作区说明
-            out_line(green("✓ ") + "已添加工作区：" + path_text(path) + dim("（读写，仅本次运行）"));
+            save_session(config, store, session_id, agent, workspace);
+            out_line(green("✓ ") + "已添加工作区：" + path_text(path) + dim("（读写，本对话始终有效，随会话保存）"));
             return true;
         }
         if (command == "/compact") {

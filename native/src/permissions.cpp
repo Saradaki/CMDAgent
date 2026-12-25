@@ -62,6 +62,39 @@ void WorkspaceManager::add_root(const fs::path& path, bool read, bool write) {
     roots_.push_back({normalized, read, write});
 }
 
+void WorkspaceManager::reset_to_config() {
+    WorkspaceManager fresh(config_);
+    roots_ = fresh.roots_;
+    primary_root_ = fresh.primary_root_;
+}
+
+std::vector<fs::path> WorkspaceManager::restore_roots(const std::vector<WorkspaceRoot>& roots) {
+    std::vector<ResolvedRoot> restored;
+    std::vector<fs::path> missing;
+    for (const WorkspaceRoot& root : roots) {
+        if (trim(root.path).empty()) continue;
+        const fs::path path = normalized_path(fs::path(wide_from_utf8(root.path)), config_.base_dir());
+        std::error_code error;
+        if (!fs::is_directory(path, error)) {
+            missing.push_back(path);
+            continue;
+        }
+        bool duplicate = false;
+        for (const ResolvedRoot& existing : restored) {
+            if (iequals(path_text(existing.path), path_text(path))) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) restored.push_back({path, root.read, root.write});
+    }
+    if (!restored.empty()) {
+        roots_ = std::move(restored);
+        primary_root_ = roots_.front();
+    }
+    return missing;
+}
+
 fs::path WorkspaceManager::resolve(const std::string& value, const fs::path& cwd) const {
     const fs::path raw = wide_from_utf8(value);
     const fs::path base = !cwd.empty() ? cwd : primary_root_.path;
