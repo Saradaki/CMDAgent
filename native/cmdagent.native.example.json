@@ -37,7 +37,8 @@
     "dir": "sessions"
   },
   "ui": {
-    "show_reasoning": true
+    "show_reasoning": true,
+    "command_window": true
   },
   "commands": {
     "default_shell": "cmd",

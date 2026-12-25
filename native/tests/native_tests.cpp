@@ -106,6 +106,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
     check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
+    check(config.ui.command_window, "默认辅助命令在新窗口打开");
     check(parse_permission_mode("ask") == PermissionMode::Ask && parse_permission_mode("smart") == PermissionMode::Smart &&
           parse_permission_mode("auto") == PermissionMode::Smart && parse_permission_mode("yolo") == PermissionMode::Full &&
           parse_permission_mode("完全") == PermissionMode::Full && parse_permission_mode("智能") == PermissionMode::Smart &&
@@ -114,16 +115,19 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     config.set_model("vendor/model-a");
     config.set_model("vendor/model-b");
     config.set_model("vendor/model-a");
-    check(config.api.recent_models.size() == 2 && config.api.recent_models[0] == "vendor/model-a" && config.api.recent_models[1] == "vendor/model-b",
-          "最近模型去重并前插");
+    check(config.api.recent_models.size() == 3 && config.api.recent_models[0] == "vendor/model-a" &&
+          config.api.recent_models[1] == "vendor/model-b" && config.api.recent_models[2] == "gpt-4o-mini",
+          "最近模型去重并前插，初始模型保留在历史中");
     config.permissions.always_allow = {"cmd:whoami"};
     config.ui.show_reasoning = false;
+    config.ui.command_window = false;
     check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
-    check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 2, "模型与最近模型持久化");
+    check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 3, "模型与最近模型持久化");
     check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
     check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
+    check(!reloaded.ui.command_window, "新窗口面板开关持久化");
 
     json legacy = default_config_data(workspace, workspace / L"skills");
     legacy.erase("permissions");
@@ -134,7 +138,25 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     legacy["api"].erase("recent_models");
     AppConfig parsed = AppConfig::from_json(base / L"legacy.json", legacy);
     check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
-          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning, "不含新配置段的旧配置保持兼容");
+          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && parsed.ui.command_window,
+          "不含新配置段的旧配置保持兼容");
+    check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == parsed.api.model,
+          "旧配置缺少 recent_models 时补入当前模型");
+
+    // 旧版 recent_models 可能不含当前模型或含重复/空项：加载时规范化为当前模型置顶、去重、非空。
+    json messy = default_config_data(workspace, workspace / L"skills");
+    messy["api"]["model"] = "vendor/model-c";
+    messy["api"]["recent_models"] = json::array({"vendor/model-a", "vendor/model-b", "vendor/model-a", ""});
+    AppConfig normalized = AppConfig::from_json(base / L"messy.json", messy);
+    check(normalized.api.recent_models.size() == 3 && normalized.api.recent_models[0] == "vendor/model-c" &&
+          normalized.api.recent_models[1] == "vendor/model-a" && normalized.api.recent_models[2] == "vendor/model-b",
+          "加载配置时规范化 recent_models：当前模型置顶、保留历史并去重");
+    json current_first = default_config_data(workspace, workspace / L"skills");
+    current_first["api"]["model"] = "vendor/model-a";
+    current_first["api"]["recent_models"] = json::array({"vendor/model-a", "vendor/model-b"});
+    AppConfig kept = AppConfig::from_json(base / L"kept.json", current_first);
+    check(kept.api.recent_models.size() == 2 && kept.api.recent_models[0] == "vendor/model-a" && kept.api.recent_models[1] == "vendor/model-b",
+          "当前模型已在首位时保留其余最近模型");
 
     const std::vector<ModelInfo> matched = filter_models({
         {"other-gpt-4o", "vendor"}, {"gpt-4o-mini", "vendor"}, {"claude-sonnet", "vendor"}
@@ -479,6 +501,47 @@ void test_file_tools(const fs::path& base, const fs::path& workspace) {
     check(result.value("count", 0) == 1 && result.at("matches").at(0).value("file", "") == "skip.md", "grep ignore_case 生效");
 }
 
+void test_agent_undo(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent agent(config, client, manager, skills, permissions);
+    check(!agent.has_undo(), "初始没有可撤销修改");
+
+    agent.call_tool("write_file", {{"path", "undo-new.txt"}, {"content", "created"}});
+    check(fs::exists(workspace / L"undo-new.txt") && agent.has_undo(), "写文件后记录检查点");
+    std::vector<std::string> restored = agent.undo_last_turn();
+    check(restored.size() == 1 && !fs::exists(workspace / L"undo-new.txt") && !agent.has_undo(), "撤销新建文件会删除该文件");
+
+    write_text_file(workspace / L"undo-edit.txt", "original\n");
+    json edited = json::parse(agent.call_tool("edit_file", {{"path", "undo-edit.txt"}, {"old_string", "original"}, {"new_string", "changed"}}));
+    check(edited.value("replaced", 0) == 1 && read_text_file(workspace / L"undo-edit.txt") == "changed\n", "edit_file 修改已有文件");
+    restored = agent.undo_last_turn();
+    check(restored.size() == 1 && read_text_file(workspace / L"undo-edit.txt") == "original\n", "撤销编辑恢复旧内容");
+
+    write_text_file(workspace / L"undo-cover.txt", "before");
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    agent.call_tool("write_file", {{"path", "undo-cover.txt"}, {"content", "after"}});
+    check(read_text_file(workspace / L"undo-cover.txt") == "after", "覆盖已有文件生效");
+    restored = agent.undo_last_turn();
+    check(restored.size() == 1 && read_text_file(workspace / L"undo-cover.txt") == "before", "撤销覆盖恢复旧内容");
+
+    // 同一轮多次修改同一文件只记录轮首状态
+    agent.call_tool("write_file", {{"path", "undo-multi.txt"}, {"content", "first"}});
+    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
+    agent.call_tool("write_file", {{"path", "undo-multi.txt"}, {"content", "second"}});
+    check(read_text_file(workspace / L"undo-multi.txt") == "second", "同一轮多次写入生效");
+    restored = agent.undo_last_turn();
+    check(restored.size() == 1 && !fs::exists(workspace / L"undo-multi.txt"), "同一轮多次修改按轮首状态回退");
+
+    agent.call_tool("write_file", {{"path", "undo-reset.txt"}, {"content", "temp"}});
+    agent.reset();
+    check(!agent.has_undo(), "reset 清空撤销检查点");
+}
+
 void test_trim_and_compact(const fs::path& base, const fs::path& workspace) {
     AppConfig config = test_config(base, workspace);
     config.agent.max_history_chars = 400;
@@ -530,6 +593,12 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
     PermissionManager permissions(config, script.approver(), nullptr);
     auto client = std::make_shared<FakeClient>();
     Agent agent(config, client, manager, skills, permissions);
+
+    {
+        CommandExecutor direct_executor(config, manager, permissions);
+        const ExecutionResult direct = direct_executor.execute("whoami", "cmd", {}, 0, true);
+        check(direct.exit_code == 0 && !direct.stdout_text.empty() && script.requests.empty(), "skip_approval 直接执行命令且不触发审批");
+    }
 
     script.answers.push_back({ApprovalDecision::Deny, "不要写文件"});
     json declined = json::parse(agent.call_tool("run_command", {{"command", "echo forbidden > should-not-exist.txt"}, {"shell", "cmd"}}));
@@ -741,6 +810,10 @@ int main() {
     cmdagent::run_test("file tools", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_file_tools(env.base, env.workspace);
+    });
+    cmdagent::run_test("agent undo", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_agent_undo(env.base, env.workspace);
     });
     cmdagent::run_test("trim and compact", [&] {
         const auto env = cmdagent::make_env();

@@ -128,6 +128,7 @@ bool AppConfig::persist() {
     data["permissions"]["always_allow"] = permissions.always_allow;
     if (!data.contains("ui") || !data.at("ui").is_object()) data["ui"] = json::object();
     data["ui"]["show_reasoning"] = ui.show_reasoning;
+    data["ui"]["command_window"] = ui.command_window;
     try {
         return save();
     } catch (const std::exception&) {
@@ -153,8 +154,21 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.api.max_retries = nonnegative_int(api, "max_retries", 2, "api.max_retries");
     result.api.extra_headers = string_map(api.value("extra_headers", json::object()), "api.extra_headers");
     result.api.recent_models = string_list(api, "recent_models", {});
-    if (!result.api.recent_models.empty() && !iequals(result.api.recent_models.front(), result.api.model)) {
-        result.api.recent_models.erase(result.api.recent_models.begin());
+    // 规范化“最近使用”：当前模型始终排第一，去重并保留最多 10 个历史模型。
+    {
+        std::vector<std::string> recent;
+        recent.push_back(result.api.model);
+        for (const std::string& item : result.api.recent_models) {
+            const std::string value = trim(item);
+            if (value.empty()) continue;
+            bool duplicate = false;
+            for (const std::string& existing : recent) {
+                if (iequals(existing, value)) { duplicate = true; break; }
+            }
+            if (!duplicate) recent.push_back(value);
+        }
+        if (recent.size() > 10) recent.resize(10);
+        result.api.recent_models = std::move(recent);
     }
     if (!result.api.base_url.starts_with("http://") && !result.api.base_url.starts_with("https://")) {
         throw ConfigError("api.base_url 必须是 http:// 或 https:// URL。");
@@ -226,6 +240,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
 
     const auto& ui = section(input, "ui");
     result.ui.show_reasoning = ui.value("show_reasoning", true);
+    result.ui.command_window = ui.value("command_window", true);
     return result;
 }
 
@@ -336,7 +351,7 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
         {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()}}},
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
         {"session", {{"persist", true}, {"dir", "sessions"}}},
-        {"ui", {{"show_reasoning", true}}},
+        {"ui", {{"show_reasoning", true}, {"command_window", true}}},
         {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}}
     };
 }

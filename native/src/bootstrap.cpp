@@ -78,6 +78,23 @@ bool launch_client_in_new_shell(const fs::path& executable, const fs::path& conf
     return start_process(command, start_directory);
 }
 
+bool run_in_new_window(const std::wstring& command_line, const fs::path& working_directory, DWORD& exit_code) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const DWORD flags = CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT;
+    const fs::path directory = working_directory.empty() ? normalized_path(fs::current_path()) : normalized_path(working_directory);
+    std::wstring mutable_command_line = command_line;
+    if (!CreateProcessW(nullptr, mutable_command_line.data(), nullptr, nullptr, FALSE, flags, nullptr, directory.c_str(), &startup, &process)) return false;
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    exit_code = code;
+    return true;
+}
+
 int bootstrap_if_direct_launch(bool no_bootstrap) {
     if (no_bootstrap || environment_value("CMDAGENT_NO_BOOTSTRAP")) return -1;
     DWORD process_ids[64] = {};

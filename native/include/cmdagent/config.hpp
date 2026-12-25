@@ -74,6 +74,8 @@ struct SessionConfig {
 struct UiConfig {
     // 是否在终端展示模型的思考过程（CoT / reasoning）。
     bool show_reasoning = true;
+    // /model、/models 等辅助面板命令是否在独立的新窗口中打开。
+    bool command_window = true;
 };
 
 struct SkillsConfig {

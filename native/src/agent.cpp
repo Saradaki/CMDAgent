@@ -190,7 +190,10 @@ Agent::Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceMan
     reset();
 }
 
-void Agent::reset() { messages_ = json::array({json{{"role", "system"}, {"content", system_prompt()}}}); }
+void Agent::reset() {
+    messages_ = json::array({json{{"role", "system"}, {"content", system_prompt()}}});
+    checkpoints_.clear();
+}
 
 void Agent::reload_skills() {
     skills_.reload();
@@ -248,6 +251,7 @@ const std::string& Agent::project_context() const {
 
 std::string Agent::run(const std::string& user_input, int max_iterations) {
     if (trim(user_input).empty()) return "请输入任务内容。";
+    checkpoints_.clear(); // 只保留最近一轮的文件修改，供 /undo 回退
     messages_.push_back({{"role", "user"}, {"content", user_input}});
     const int iteration_limit = max_iterations != 0 ? max_iterations : config_.agent.max_iterations;
     if (iteration_limit <= 0) throw ConfigError("最大迭代次数必须大于 0。");
@@ -426,6 +430,37 @@ std::string Agent::read_file(const json& arguments) {
     });
 }
 
+void Agent::record_checkpoint(const fs::path& path) {
+    const std::string key = path_text(path);
+    for (const FileCheckpoint& checkpoint : checkpoints_) {
+        if (iequals(path_text(checkpoint.path), key)) return;
+    }
+    FileCheckpoint checkpoint;
+    checkpoint.path = path;
+    std::error_code error;
+    checkpoint.existed = fs::is_regular_file(path, error);
+    if (checkpoint.existed) checkpoint.old_content = read_text_file(path);
+    checkpoints_.push_back(std::move(checkpoint));
+}
+
+std::vector<std::string> Agent::undo_last_turn() {
+    std::vector<std::string> restored;
+    for (auto it = checkpoints_.rbegin(); it != checkpoints_.rend(); ++it) {
+        std::error_code error;
+        if (it->existed) {
+            fs::create_directories(it->path.parent_path(), error);
+            atomic_write_file(it->path, it->old_content);
+            restored.push_back("恢复 " + path_text(it->path));
+        } else if (fs::exists(it->path, error)) {
+            error.clear();
+            fs::remove(it->path, error);
+            if (!error) restored.push_back("删除 " + path_text(it->path));
+        }
+    }
+    checkpoints_.clear();
+    return restored;
+}
+
 std::string Agent::write_file(const json& arguments) {
     const fs::path path = authorize_path(arguments.at("path").get<std::string>(), "write");
     const std::string content = arguments.at("content").get<std::string>();
@@ -450,6 +485,7 @@ std::string Agent::write_file(const json& arguments) {
             throw OperationCancelled(result.comment.empty() ? "用户拒绝了文件写入；文件未修改。" : "用户拒绝了文件写入：" + result.comment + "；文件未修改。");
         }
     }
+    record_checkpoint(path);
     fs::create_directories(path.parent_path());
     if (append) {
         std::ofstream stream(path, std::ios::binary | std::ios::app);
@@ -494,6 +530,7 @@ std::string Agent::edit_file(const json& arguments) {
         cursor = position + old_string.size();
     }
     updated.append(original, cursor, std::string::npos);
+    record_checkpoint(path);
     atomic_write_file(path, updated);
     return dump_json({{"path", path_text(path)}, {"replaced", positions.size()}, {"replace_all", replace_all}, {"bytes_before", original.size()}, {"bytes_after", updated.size()}});
 }

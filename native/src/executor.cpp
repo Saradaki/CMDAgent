@@ -145,13 +145,13 @@ json ExecutionResult::to_json(int max_output_chars) const {
 CommandExecutor::CommandExecutor(AppConfig& config, WorkspaceManager& workspace, PermissionManager& permissions)
     : config_(config), workspace_(workspace), permissions_(permissions), validator_(config.commands, workspace, permissions) {}
 
-ExecutionResult CommandExecutor::execute(const std::string& command, std::string shell, const std::string& cwd, int timeout) const {
+ExecutionResult CommandExecutor::execute(const std::string& command, std::string shell, const std::string& cwd, int timeout, bool skip_approval) const {
     shell = lower_ascii(trim(shell.empty() ? config_.commands.default_shell : shell));
     if (shell != "cmd" && shell != "powershell") throw PermissionDenied("不支持的 Shell：" + shell);
     const fs::path working_directory = permissions_.authorize_path(workspace_, cwd.empty() ? "." : cwd, "read");
     if (!fs::is_directory(working_directory)) throw PermissionDenied("命令工作目录不是有效目录：" + path_text(working_directory));
 
-    if (!permissions_.is_full()) {
+    if (!skip_approval && !permissions_.is_full()) {
         const ValidationResult validation = validator_.validate(command, shell, working_directory);
         std::vector<Risk> pending_risks;
         for (const Risk& risk : validation.risks) {

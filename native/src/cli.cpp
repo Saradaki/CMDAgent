@@ -3,6 +3,8 @@
 #include <conio.h>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
+#include <ctime>
 
 #include "cmdagent/agent.hpp"
 #include "cmdagent/session.hpp"
@@ -536,7 +538,8 @@ bool prompt_line(const std::string& prompt, std::string& line) {
     return true;
 }
 
-bool select_model(AppConfig& config, const std::string& id) {
+// 注意：id 按值传入——调用方常直接传入 config.api.recent_models 里的引用，set_model 会重排该数组。
+bool select_model(AppConfig& config, std::string id) {
     config.set_model(id);
     const bool saved = config.persist();
     out_line(green("✓ ") + "已切换模型：" + bold(id) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
@@ -712,6 +715,69 @@ AppConfig load_or_create_config(const fs::path& path) {
     return config;
 }
 
+// 环境自检：配置、Key、工作区可写性、Skill、会话/临时目录、API 连通性。
+int run_doctor(AppConfig& config) {
+    int problems = 0;
+    auto report = [&](bool ok, const std::string& label, const std::string& detail) {
+        if (!ok) ++problems;
+        out_line((ok ? green("  ✓ ") : yellow("  ⚠ ")) + label + dim(" — " + detail));
+    };
+    out_line(bold("CMDAgent 诊断"));
+    out_line(dim("配置文件：") + path_text(config.path));
+    const std::string key = config.api.resolved_api_key();
+    std::string key_source = "未配置（可用 /setup 或环境变量 " + config.api.api_key_env + " 设置）";
+    if (!key.empty()) {
+        key_source = "已配置";
+        if (const auto env = environment_value(config.api.api_key_env); env && !trim(*env).empty()) key_source += "（来源：环境变量 " + config.api.api_key_env + "）";
+        else key_source += "（来源：配置文件）";
+    }
+    report(!key.empty(), "API Key", key_source);
+    out_line(dim("Base URL：") + config.api.base_url);
+    out_line(dim("模型：") + config.api.model);
+    out_line(bold("工作区："));
+    WorkspaceManager workspace(config);
+    for (const ResolvedRoot& root : workspace.roots()) {
+        std::error_code error;
+        const bool exists = fs::is_directory(root.path, error);
+        bool writable = false;
+        if (exists && root.write) {
+            const fs::path probe = root.path / (L".cmdagent-probe-" + std::to_wstring(GetCurrentProcessId()));
+            std::ofstream stream(probe, std::ios::binary);
+            if (stream) { stream << "probe"; stream.close(); writable = true; fs::remove(probe, error); }
+        }
+        std::string detail = exists ? (root.write ? (writable ? "存在，可写" : "存在，但不可写") : "存在，只读") : "目录不存在";
+        report(exists && (!root.write || writable), "工作区 " + path_text(root.path), detail);
+    }
+    SkillManager skills(config);
+    report(true, "Skill", skills.skills().empty() ? std::string("未安装 Skill（可选）") :
+           std::to_string(skills.skills().size()) + " 个" + (skills.warnings().empty() ? "" : "，" + std::to_string(skills.warnings().size()) + " 条警告"));
+    {
+        std::error_code error;
+        const fs::path sessions = config.base_dir() / wide_from_utf8(config.session.dir);
+        fs::create_directories(sessions, error);
+        report(fs::is_directory(sessions, error), "会话目录", path_text(sessions));
+        error.clear();
+        fs::create_directories(app_temp_directory(), error);
+        report(fs::is_directory(app_temp_directory(), error), "临时目录", path_text(app_temp_directory()));
+    }
+    out(dim("正在测试 API 连通性…"));
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        OpenAIClient client(config.api);
+        const std::vector<ModelInfo> models = client.list_models();
+        if (stdout_is_console()) out("\r\x1b[2K");
+        else out("\n");
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        report(true, "API 连通性", "GET /models 成功，返回 " + std::to_string(models.size()) + " 个模型，耗时 " + std::to_string(ms) + " ms");
+    } catch (const std::exception& error) {
+        if (stdout_is_console()) out("\r\x1b[2K");
+        else out("\n");
+        report(false, "API 连通性", std::string("失败：") + error.what());
+    }
+    out_line(problems == 0 ? green("全部检查通过。") : yellow("发现 " + std::to_string(problems) + " 个需要关注的问题。"));
+    return problems == 0 ? 0 : 1;
+}
+
 void print_skills(AppConfig& config) {
     SkillManager manager(config);
     if (manager.skills().empty()) out_line("未加载到 Skill。");
@@ -780,6 +846,193 @@ void print_conversation_history(const json& messages) {
     out_line(dim("──────────────────────── 以上为历史记录，可继续对话 ────────────────────────"));
 }
 
+// 辅助面板窗口结束前等待按键，避免窗口一闪而过（非交互输出时跳过，避免卡住管道）。
+void pause_before_close() {
+    if (!stdin_is_console() || !stdout_is_console()) return;
+    out_line(dim("按任意键关闭窗口…"));
+    while (true) {
+        const wint_t ch = _getwch();
+        if (ch == 0 || ch == 224) { _getwch(); continue; }
+        break;
+    }
+}
+
+std::wstring quote_windows_arg(const std::wstring& value) {
+    if (!value.empty() && value.find_first_of(L" \t\n\v\"") == std::wstring::npos) return value;
+    std::wstring result = L"\"";
+    std::size_t backslashes = 0;
+    for (wchar_t c : value) {
+        if (c == L'\\') { ++backslashes; continue; }
+        if (c == L'"') {
+            result.append(backslashes * 2 + 1, L'\\');
+            backslashes = 0;
+            result.push_back(L'"');
+            continue;
+        }
+        if (backslashes > 0) { result.append(backslashes, L'\\'); backslashes = 0; }
+        result.push_back(c);
+    }
+    if (backslashes > 0) result.append(backslashes * 2, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
+std::string local_time_text() {
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char buffer[32] = {};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
+    return buffer;
+}
+
+bool copy_to_clipboard(const std::string& text) {
+    const std::wstring wide = wide_from_utf8(text);
+    if (!OpenClipboard(nullptr)) return false;
+    EmptyClipboard();
+    const std::size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) { CloseClipboard(); return false; }
+    void* data = GlobalLock(memory);
+    if (!data) { GlobalFree(memory); CloseClipboard(); return false; }
+    std::memcpy(data, wide.c_str(), bytes);
+    GlobalUnlock(memory);
+    if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+        GlobalFree(memory);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+struct MentionExpansion {
+    std::string text;
+    std::vector<std::string> attached;
+    std::vector<std::string> missing;
+};
+
+// 展开消息里的 @文件 / @目录 / @"带空格路径"，把工作区内对应内容附在消息前面。
+MentionExpansion expand_file_mentions(const WorkspaceManager& workspace, const std::string& input, std::size_t per_file_limit) {
+    MentionExpansion result;
+    result.text = input;
+    std::vector<std::string> names;
+    std::size_t position = 0;
+    while (position < input.size()) {
+        while (position < input.size() && std::isspace(static_cast<unsigned char>(input[position]))) ++position;
+        if (position >= input.size()) break;
+        if (input[position] == '@') {
+            const std::size_t start = position + 1;
+            std::string value;
+            if (start < input.size() && input[start] == '"') {
+                const std::size_t close = input.find('"', start + 1);
+                if (close != std::string::npos) { value = input.substr(start + 1, close - start - 1); position = close + 1; }
+                else { value = input.substr(start); position = input.size(); }
+            } else {
+                std::size_t end = start;
+                while (end < input.size() && !std::isspace(static_cast<unsigned char>(input[end]))) ++end;
+                value = input.substr(start, end - start);
+                position = end;
+            }
+            while (!value.empty()) {
+                const char last = value.back();
+                if (last == ',' || last == '.' || last == ';' || last == '!' || last == '?' || last == ')' || last == ']' || last == ':') value.pop_back();
+                else break;
+            }
+            if (!value.empty() && value != "." && value != "..") names.push_back(value);
+            continue;
+        }
+        while (position < input.size() && !std::isspace(static_cast<unsigned char>(input[position]))) ++position;
+    }
+    if (names.empty()) return result;
+    std::string block;
+    for (const std::string& name : names) {
+        fs::path candidate = fs::path(wide_from_utf8(name));
+        if (candidate.is_relative()) candidate = workspace.primary_root().path / candidate;
+        candidate = normalized_path(candidate);
+        std::error_code error;
+        if (fs::is_regular_file(candidate, error)) {
+            std::string content;
+            try { content = read_text_file(candidate); } catch (const std::exception&) { result.missing.push_back(name); continue; }
+            bool truncated = false;
+            const std::string shown = utf8_prefix(content, per_file_limit, truncated);
+            block += "\n--- @ 引用文件：" + name + " ---\n" + shown + (truncated ? "\n...[内容已截断]" : "") + "\n--- 引用结束 ---\n";
+            result.attached.push_back(name);
+        } else if (fs::is_directory(candidate, error)) {
+            std::vector<std::string> entries;
+            for (fs::directory_iterator it(candidate, error), end; !error && it != end && entries.size() < 150; it.increment(error)) {
+                entries.push_back(path_text(it->path().filename()) + (it->is_directory() ? "/" : ""));
+            }
+            std::sort(entries.begin(), entries.end());
+            block += "\n--- @ 引用目录：" + name + " ---\n";
+            for (const std::string& entry : entries) block += entry + "\n";
+            block += "--- 引用结束 ---\n";
+            result.attached.push_back(name + "/");
+        } else {
+            result.missing.push_back(name);
+        }
+    }
+    if (!block.empty()) result.text = "[用户引用了以下工作区内容，请在回答时参考]\n" + block + "\n" + input;
+    return result;
+}
+
+// 把一条记忆追加到项目上下文文件（CMDAGENT.md / AGENTS.md）的“用户记忆”小节。
+fs::path append_project_memory(const AppConfig& config, const WorkspaceManager& workspace, const std::string& note) {
+    const fs::path root = workspace.primary_root().path;
+    fs::path target;
+    for (const std::string& name : config.context.files) {
+        const fs::path candidate = root / wide_from_utf8(name);
+        std::error_code error;
+        if (fs::is_regular_file(candidate, error)) { target = candidate; break; }
+    }
+    if (target.empty()) target = root / wide_from_utf8(config.context.files.empty() ? "CMDAGENT.md" : config.context.files.front());
+    std::error_code error;
+    std::string content;
+    if (fs::is_regular_file(target, error)) content = read_text_file(target);
+    if (content.empty()) content = "# 项目说明\n";
+    if (content.find("## 用户记忆") == std::string::npos) {
+        if (!content.empty() && content.back() != '\n') content.push_back('\n');
+        content += "\n## 用户记忆\n";
+    }
+    content += "\n- " + note + "\n";
+    fs::create_directories(target.parent_path(), error);
+    write_text_file(target, content);
+    return target;
+}
+
+fs::path export_conversation(const AppConfig& config, const WorkspaceManager& workspace, const std::string& session_id, const json& messages, const std::string& argument) {
+    fs::path target;
+    if (!argument.empty()) {
+        std::string raw = argument;
+        if (raw.size() >= 2 && ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) raw = raw.substr(1, raw.size() - 2);
+        target = normalized_path(fs::path(wide_from_utf8(raw)), workspace.primary_root().path);
+    } else {
+        target = workspace.primary_root().path / wide_from_utf8("cmdagent-export-" + session_id + ".md");
+    }
+    std::string markdown = "# CMDAgent 会话导出\n\n- 会话：" + session_id + "\n- 模型：" + config.api.model + "\n- 导出时间：" + local_time_text() + "\n";
+    int user_turns = 0;
+    int assistant_turns = 0;
+    for (const json& message : messages) {
+        if (!message.is_object()) continue;
+        const std::string role = message.value("role", std::string());
+        if (!message.contains("content") || !message.at("content").is_string()) continue;
+        const std::string content = message.at("content").get<std::string>();
+        if (role == "user") {
+            if (trim(content).empty()) continue;
+            ++user_turns;
+            markdown += "\n## 用户\n\n" + content + "\n";
+        } else if (role == "assistant") {
+            if (trim(content).empty()) continue;
+            ++assistant_turns;
+            markdown += "\n## 助手\n\n" + content + "\n";
+        }
+    }
+    markdown += "\n---\n\n共 " + std::to_string(user_turns) + " 条用户消息、" + std::to_string(assistant_turns) + " 条助手回复。\n";
+    fs::create_directories(target.parent_path());
+    write_text_file(target, markdown);
+    return target;
+}
+
 void print_sessions(const SessionStore& store, const std::string& current_id) {
     const std::vector<SessionInfo> sessions = store.list();
     if (sessions.empty()) {
@@ -797,6 +1050,56 @@ void print_sessions(const SessionStore& store, const std::string& current_id) {
         out_line(row);
     }
     out_line(dim("使用 /resume <编号|会话ID> 载入会话（命令行：--continue / --resume）。"));
+}
+
+// 模型面板（独立窗口 / 内联共用）：展示当前与最近使用的模型，并支持按序号或模型 ID 切换。
+void print_model_panel(AppConfig& config) {
+    out_line("当前模型：" + bold(config.api.model));
+    const std::vector<std::string>& recent = config.api.recent_models;
+    if (recent.size() > 1) {
+        out_line(dim("最近使用："));
+        for (std::size_t index = 0; index < recent.size(); ++index) {
+            out_line("  " + std::to_string(index + 1) + ". " + recent[index] + (iequals(recent[index], config.api.model) ? green("  ← 当前") : ""));
+        }
+    }
+    out_line(dim("输入序号或完整模型 ID 切换（?关键词 搜索供应商模型；回车退出）。"));
+    std::string answer;
+    if (!prompt_line(cyan("模型> "), answer)) return;
+    answer = trim(answer);
+    if (answer.empty()) return;
+    if (answer.starts_with("?")) {
+        const std::string query = trim(answer.substr(1));
+        try {
+            OpenAIClient client(config.api);
+            const std::vector<ModelInfo> models = client.search_models(query, 30);
+            if (models.empty()) { out_line(yellow("未找到匹配的模型。")); return; }
+            out_line(bold("搜索结果") + dim("（" + std::to_string(models.size()) + " 个）") + "：");
+            for (std::size_t index = 0; index < models.size(); ++index) {
+                out_line("  " + std::to_string(index + 1) + ". " + models[index].id + (models[index].owned_by.empty() ? "" : dim("  [" + models[index].owned_by + "]")));
+            }
+            std::string pick;
+            if (!prompt_line(cyan("选择序号或输入模型 ID（回车取消）："), pick)) return;
+            pick = trim(pick);
+            if (pick.empty()) return;
+            if (is_digits(pick)) {
+                const std::size_t index = static_cast<std::size_t>(std::stoul(pick));
+                if (index >= 1 && index <= models.size()) { select_model(config, models[index - 1].id); return; }
+                out_line(red("无效序号。"));
+                return;
+            }
+            select_model(config, pick);
+        } catch (const std::exception& error) {
+            out_line(red("搜索失败：") + error.what());
+        }
+        return;
+    }
+    if (is_digits(answer)) {
+        const std::size_t index = static_cast<std::size_t>(std::stoul(answer));
+        if (index >= 1 && index <= recent.size()) { select_model(config, recent[index - 1]); return; }
+        out_line(red("无效序号，请输入 1-" + std::to_string(recent.size()) + "，或直接输入模型 ID。"));
+        return;
+    }
+    select_model(config, answer);
 }
 
 void interactive_setup(AppConfig& config) {
@@ -827,25 +1130,37 @@ void interactive_setup(AppConfig& config) {
 
 const char* repl_help() {
     return "可用命令：\n"
-           "  /help                 显示帮助\n"
-           "  /status               查看当前会话、模型、权限、工作区与用量\n"
-           "  /models [关键词]      分页浏览供应商模型并切换（n 下一页 / p 上一页 / 序号 选择 / /关键词 筛选）\n"
-           "  /model [序号|模型ID]  查看当前与最近使用的模型，或切换模型\n"
-           "  /mode [ask|smart|full] 查看或切换权限模式\n"
-           "  /reasoning [on|off]   查看或切换思考过程（CoT）是否展示，并写入配置\n"
-           "  /permissions [操作]   查看权限规则；clear-session / clear-always / remove <序号>\n"
-           "  /add-dir <目录>       把目录加入本次运行的授权工作区（读写）\n"
-           "  /sessions             列出已保存的会话\n"
-           "  /resume <编号|ID>     载入已保存的会话继续对话\n"
-           "  /new | /clear         开始新会话（清空对话历史）\n"
-           "  /history              查看当前会话的用户消息列表\n"
-           "  /compact [要求]       把当前对话压缩成摘要，释放上下文长度\n"
-           "  /init                 让模型分析项目并生成 CMDAGENT.md 项目说明\n"
-           "  /skills               列出已加载的 Skill\n"
-           "  /reload               重新扫描 Skill 与项目说明文件\n"
-           "  /setup                设置 API 地址、Key 与模型\n"
-           "  /window               在新窗口中启动另一个 CMDAgent\n"
-           "  /exit | /quit         退出（会话会自动保存）\n\n"
+           "  /help                        显示帮助（在新窗口打开）\n"
+           "  /status                      查看当前会话、模型、权限、工作区与用量\n"
+           "  /models [关键词]             分页浏览供应商模型并切换（默认在新窗口打开）\n"
+           "  /model [序号|模型ID]         查看当前与最近使用的模型，或直接切换（无参数时在新窗口打开）\n"
+           "  /mode [ask|smart|full]       查看或切换权限模式\n"
+           "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置\n"
+           "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
+           "  /add-dir <目录>              把目录加入本次运行的授权工作区（读写）\n"
+           "  /sessions                    列出已保存的会话（在新窗口打开）\n"
+           "  /resume <编号|ID>            清屏并载入已保存的会话，回放完整聊天记录后继续\n"
+           "  /new | /clear                清屏并开始新会话\n"
+           "  /history                     查看当前会话的用户消息列表\n"
+           "  /context                     查看上下文占用：系统提示、历史、项目说明与 Skill\n"
+           "  /compact [要求]              把当前对话压缩成摘要，释放上下文长度\n"
+           "  /export [文件]               把当前会话导出为 Markdown（默认保存到工作区）\n"
+           "  /copy                        复制最后一条助手回复到剪贴板\n"
+           "  /undo                        撤销最近一轮对话对文件做的创建/覆盖/编辑\n"
+           "  /init                        让模型分析项目并生成 CMDAGENT.md 项目说明\n"
+           "  /doctor                      环境自检：配置、工作区、目录与 API 连通性（在新窗口打开）\n"
+           "  /skills                      列出已加载的 Skill（在新窗口打开）\n"
+           "  /reload                      重新扫描 Skill 与项目说明文件\n"
+           "  /setup                       设置 API 地址、Key 与模型（在新窗口打开）\n"
+           "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
+           "  /window                      在新窗口中启动另一个 CMDAgent\n"
+           "  /exit | /quit                退出（会话会自动保存）\n\n"
+           "输入快捷方式：\n"
+           "  !<命令>                      直接在工作区执行本地 Shell 命令（不经过模型）\n"
+           "  #<文字>                      写入项目记忆（CMDAGENT.md 的“用户记忆”）并重新加载\n"
+           "  @文件 或 @目录               在消息中引用工作区文件/目录，发送时自动附带内容（支持 @\"带 空格 的路径\"）\n\n"
+           "新窗口面板：/help、/model（无参数）、/models、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
+           "关闭窗口后自动回到当前会话并同步模型等配置；可用 /aux-window off 改为在当前窗口执行。\n"
            "快捷键：Ctrl+C 取消当前任务（再按一次强制退出）；输入框处 Ctrl+C 退出。\n";
 }
 
@@ -857,6 +1172,7 @@ const char* usage_text() {
            "  CMDAgent models [关键词] [选项]    浏览/切换供应商模型（交互终端下支持翻页）\n"
            "  CMDAgent sessions                  列出已保存的会话\n"
            "  CMDAgent init [选项]               创建配置文件\n"
+           "  CMDAgent doctor                    环境自检（配置、目录、API 连通性）\n"
            "  CMDAgent skills | check | window   其它子命令\n\n"
            "选项：\n"
            "  --config <文件>        指定配置文件（默认 %APPDATA%\\CMDAgent\\Data\\native-config.json）\n"
@@ -864,6 +1180,8 @@ const char* usage_text() {
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
            "  --reasoning <on|off>   是否展示模型的思考过程（CoT），默认取配置 ui.show_reasoning\n"
            "  --no-reasoning         等同 --reasoning off\n"
+           "  --model <模型>         指定本次运行的模型并写回配置（交互会话与 run 均生效）\n"
+           "  --no-command-window    禁用辅助命令的新窗口，改为在当前窗口内执行\n"
            "  --add-dir <目录>       额外授权一个工作区目录（可重复，仅本次运行）\n"
            "  --continue, -c         继续当前目录最近的会话\n"
            "  --resume <编号|ID>     恢复指定会话\n"
@@ -892,6 +1210,8 @@ struct Options {
     bool non_interactive = false;
     bool no_color = false;
     bool continue_latest = false;
+    bool model_explicit = false;
+    bool no_command_window = false;
     std::optional<PermissionMode> mode;
     std::optional<bool> show_reasoning;
     std::vector<std::string> add_dirs;
@@ -917,7 +1237,8 @@ Options parse_options(const std::vector<std::string>& arguments) {
         else if (item == "--help" || item == "-h") options.help = true;
         else if (item == "--no-bootstrap") options.no_bootstrap = true;
         else if (item == "--config") options.config_path = normalized_path(fs::path(wide_from_utf8(next(index, "--config"))));
-        else if (item == "init" || item == "run" || item == "models" || item == "skills" || item == "check" || item == "window" || item == "sessions") {
+        else if (item == "init" || item == "run" || item == "models" || item == "skills" || item == "check" || item == "window" || item == "sessions" ||
+                 item == "doctor" || item == "panel") {
             if (options.command.empty()) options.command = item;
             else options.positional.push_back(item);
         } else if (item == "--force") options.force = true;
@@ -938,10 +1259,11 @@ Options parse_options(const std::vector<std::string>& arguments) {
             else if (value == "off" || value == "hide" || value == "no" || value == "false" || value == "0") options.show_reasoning = false;
             else throw ConfigError("--reasoning 仅支持 on 或 off。");
         } else if (item == "--no-reasoning" || item == "--hide-reasoning") options.show_reasoning = false;
+        else if (item == "--no-command-window" || item == "--no-aux-window") options.no_command_window = true;
         else if (item == "--add-dir") options.add_dirs.push_back(next(index, "--add-dir"));
         else if (item == "--workspace") options.workspace = next(index, "--workspace");
         else if (item == "--base-url") options.base_url = next(index, "--base-url");
-        else if (item == "--model") options.model = next(index, "--model");
+        else if (item == "--model") { options.model = next(index, "--model"); options.model_explicit = true; }
         else if (item == "--api-key") options.api_key = next(index, "--api-key");
         else if (item == "--limit") options.limit = std::stoi(next(index, "--limit"));
         else if (item == "--max-iterations") options.max_iterations = std::stoi(next(index, "--max-iterations"));
@@ -977,6 +1299,29 @@ bool save_session(const AppConfig& config, const SessionStore& store, const std:
     return store.save(session_id, agent.messages(), config.api.model, workspace.primary_root().path);
 }
 
+// 子窗口（/model、/models、/setup 等）关闭后，把磁盘上的最新配置同步回内存。
+// 注意：OpenAIClient 持有 config.api 的引用，必须原地赋值而不是重建 config。
+void reload_config_values(AppConfig& config, bool preserve_show_reasoning) {
+    try {
+        AppConfig fresh = load_config(config.path);
+        config.api = fresh.api;
+        config.agent = fresh.agent;
+        config.workspaces = fresh.workspaces;
+        config.commands = fresh.commands;
+        config.safety = fresh.safety;
+        config.permissions = fresh.permissions;
+        config.context = fresh.context;
+        config.session = fresh.session;
+        config.skills = fresh.skills;
+        const bool reasoning = preserve_show_reasoning ? config.ui.show_reasoning : fresh.ui.show_reasoning;
+        config.ui = fresh.ui;
+        config.ui.show_reasoning = reasoning;
+        config.data = fresh.data;
+    } catch (const std::exception&) {
+        // 配置被外部改坏时保留内存中的旧配置，不影响当前会话。
+    }
+}
+
 // ---------------------------------------------------------------------------
 // REPL
 // ---------------------------------------------------------------------------
@@ -986,6 +1331,7 @@ struct ReplOptions {
     bool continue_latest = false;
     std::string resume_id;
     std::optional<PermissionMode> mode;
+    std::optional<bool> show_reasoning;
     std::vector<std::string> add_dirs;
 };
 
@@ -999,10 +1345,12 @@ int repl(AppConfig& config, const ReplOptions& options) {
     }
     auto client = std::make_shared<OpenAIClient>(config.api);
     ConsoleRenderer renderer;
-    renderer.show_reasoning = config.ui.show_reasoning;
+    renderer.show_reasoning = options.show_reasoning.value_or(config.ui.show_reasoning);
+    const bool reasoning_overridden = options.show_reasoning.has_value();
     PermissionManager permissions(config, console_approver(config, options.non_interactive || !stdin_is_console()), client,
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
+    CommandExecutor shell_executor(config, workspace, permissions);
     Agent agent(config, client, workspace, skills, permissions, [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
@@ -1025,6 +1373,33 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (info.has_value() && load_session(info->id)) resumed = true;
         else out_line(yellow("没有可继续的历史会话，已开始新会话。"));
     }
+
+    // 辅助面板新窗口：/model、/models、/sessions、/skills、/help、/setup、/doctor 在独立控制台窗口打开，
+    // 关闭后回到当前会话并同步模型等配置；非控制台（管道/重定向）或关闭开关时自动回退为内联输出。
+    auto aux_window_enabled = [&]() {
+        return config.ui.command_window && !options.non_interactive && stdin_is_console() && stdout_is_console();
+    };
+    auto launch_aux_panel = [&](const std::vector<std::string>& args) -> bool {
+        if (args.empty() || !aux_window_enabled()) return false;
+        const std::string previous_model = config.api.model;
+        const std::string previous_base_url = config.api.base_url;
+        std::wstring command_line = quote_windows_arg(current_executable_path().wstring()) + L" --no-bootstrap --config " +
+                                    quote_windows_arg(config.path.wstring()) + L" panel";
+        for (const std::string& arg : args) command_line += L" " + quote_windows_arg(wide_from_utf8(arg));
+        if (!g_color) command_line += L" --no-color";
+        out_line(dim("已在新窗口打开面板（关闭窗口后自动返回）…"));
+        DWORD exit_code = 0;
+        if (!run_in_new_window(command_line, workspace.primary_root().path, exit_code)) {
+            out_line(yellow("无法打开新窗口，改为在当前窗口执行。"));
+            return false;
+        }
+        reload_config_values(config, reasoning_overridden);
+        if (!reasoning_overridden) renderer.show_reasoning = config.ui.show_reasoning;
+        agent.reload_skills();
+        if (!iequals(previous_model, config.api.model)) out_line(green("✓ ") + "模型已切换为：" + bold(config.api.model));
+        if (!iequals(previous_base_url, config.api.base_url)) out_line(green("✓ ") + "API 地址已更新为：" + config.api.base_url);
+        return true;
+    };
 
     // 欢迎横幅（载入会话 / 新会话后也会重新打印）
     auto print_banner = [&]() {
@@ -1052,7 +1427,11 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         command = lower_ascii(command);
         if (command == "/exit" || command == "/quit") return false;
-        if (command == "/help" || command == "/?") { out(repl_help()); return true; }
+        if (command == "/help" || command == "/?") {
+            if (launch_aux_panel({"help"})) return true;
+            out(repl_help());
+            return true;
+        }
         if (command == "/status") {
             out_line(bold("会话 ") + session_id + dim(" · " + std::to_string(agent.messages().size()) + " 条消息") + (resumed ? dim("（已恢复）") : ""));
             out_line("模型：" + config.api.model + (config.api.recent_models.size() > 1 ? dim("（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）") : ""));
@@ -1069,6 +1448,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             out_line("会话目录：" + session_dir_text(config));
             out_line("配置文件：" + path_text(config.path));
             out_line(std::string("思考过程显示：") + (renderer.show_reasoning ? "展示（on）" : "不展示（off）") + dim(" · 用 /reasoning on|off 切换"));
+            out_line(std::string("新窗口面板：") + (config.ui.command_window ? "开启" : "关闭") + dim(" · /model、/models 等辅助命令在新窗口打开 · 用 /aux-window on|off 切换"));
             return true;
         }
         if (command == "/clear" || command == "/reset" || command == "/new") {
@@ -1096,7 +1476,96 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (turn == 0) out_line(dim("还没有用户消息。"));
             return true;
         }
-        if (command == "/sessions") { print_sessions(store, session_id); return true; }
+        if (command == "/sessions") {
+            if (launch_aux_panel({"sessions"})) return true;
+            print_sessions(store, session_id);
+            return true;
+        }
+        if (command == "/context") {
+            const std::string system = agent.system_prompt();
+            std::size_t history_chars = 0;
+            int user_count = 0;
+            int assistant_count = 0;
+            int tool_count = 0;
+            for (const json& message : agent.messages()) {
+                if (!message.is_object()) continue;
+                const std::string role = message.value("role", std::string());
+                if (role == "system") continue;
+                if (role == "user") ++user_count;
+                else if (role == "assistant") ++assistant_count;
+                else if (role == "tool") ++tool_count;
+                if (message.contains("content") && message.at("content").is_string()) history_chars += message.at("content").get<std::string>().size();
+                if (message.contains("tool_calls")) history_chars += message.at("tool_calls").dump().size();
+            }
+            out_line(bold("上下文概览") + dim(" · " + std::to_string(agent.messages().size()) + " 条消息"));
+            out_line("  系统提示：" + std::to_string(system.size()) + " 字符（含工作区、Skill、项目说明与权限模式）");
+            out_line("  对话历史：" + std::to_string(history_chars) + " 字符（用户 " + std::to_string(user_count) + " · 助手 " + std::to_string(assistant_count) +
+                     " · 工具 " + std::to_string(tool_count) + "）");
+            out_line("  项目上下文：" + (agent.project_context_source().empty() ? dim("未加载") : agent.project_context_source()));
+            out_line("  工作区：" + std::to_string(workspace.roots().size()) + " 个根目录 · Skill：" + std::to_string(skills.skills().size()) + " 个");
+            out_line(dim("  对话过长时可用 /compact 压缩；@ 引用文件按 " + std::to_string(config.context.max_file_chars) + " 字符截断。"));
+            return true;
+        }
+        if (command == "/export") {
+            try {
+                const fs::path target = export_conversation(config, workspace, session_id, agent.messages(), argument);
+                out_line(green("✓ ") + "会话已导出：" + path_text(target));
+            } catch (const std::exception& error) {
+                out_line(red("导出失败：") + error.what());
+            }
+            return true;
+        }
+        if (command == "/copy") {
+            std::string last;
+            for (auto it = agent.messages().rbegin(); it != agent.messages().rend(); ++it) {
+                if (!it->is_object() || it->value("role", std::string()) != "assistant") continue;
+                if (it->contains("content") && it->at("content").is_string()) {
+                    last = it->at("content").get<std::string>();
+                    if (!trim(last).empty()) break;
+                }
+            }
+            if (trim(last).empty()) { out_line(dim("还没有可复制的助手回复。")); return true; }
+            if (copy_to_clipboard(last)) out_line(green("✓ ") + "已复制最后一条助手回复到剪贴板（" + std::to_string(last.size()) + " 字符）。");
+            else out_line(red("复制失败：无法访问剪贴板。"));
+            return true;
+        }
+        if (command == "/undo") {
+            if (!agent.has_undo()) { out_line(dim("最近一轮没有可撤销的文件修改。")); return true; }
+            try {
+                const std::vector<std::string> restored = agent.undo_last_turn();
+                out_line(green("✓ ") + "已撤销最近一轮对话对文件的修改（" + std::to_string(restored.size()) + " 个）：");
+                for (const std::string& path : restored) out_line("  - " + path);
+                out_line(dim("对话记录保持不变；如果模型已基于旧内容作答，可继续追问让它按当前文件重新处理。"));
+            } catch (const std::exception& error) {
+                out_line(red("撤销失败：") + error.what());
+            }
+            return true;
+        }
+        if (command == "/doctor") {
+            if (launch_aux_panel({"doctor"})) return true;
+            run_doctor(config);
+            return true;
+        }
+        if (command == "/aux-window" || command == "/auxwindow") {
+            const std::string value = lower_ascii(argument);
+            if (value.empty()) {
+                out_line(std::string("辅助面板新窗口：") + bold(config.ui.command_window ? "开启" : "关闭"));
+                out_line(dim("  开启时 /help、/model（无参数）、/models、/sessions、/skills、/setup、/doctor 在独立新窗口打开，关闭后自动返回。"));
+                out_line(dim("  用 /aux-window on|off 切换并写入配置 ui.command_window；命令行 --no-command-window 可临时关闭。"));
+                return true;
+            }
+            bool enabled = true;
+            if (value == "on" || value == "true" || value == "1" || value == "yes") enabled = true;
+            else if (value == "off" || value == "false" || value == "0" || value == "no") enabled = false;
+            else { out_line(red("用法：/aux-window on|off")); return true; }
+            config.ui.command_window = enabled;
+            const bool saved = config.persist();
+            out_line(green("✓ ") + "新窗口面板已" + (enabled ? "开启" : "关闭") + dim(saved ? "，已写入配置" : "，但写入配置失败（仅本次运行生效）"));
+            if (enabled && (!stdin_is_console() || !stdout_is_console())) {
+                out_line(dim("当前不是交互式终端，无法真正弹出新窗口，将自动回退为当前窗口内执行。"));
+            }
+            return true;
+        }
         if (command == "/resume") {
             if (argument.empty()) { out_line("用法：/resume <编号|会话ID>；先输入 /sessions 查看列表。"); return true; }
             const auto info = store.find(argument);
@@ -1132,6 +1601,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         if (command == "/model") {
             if (argument.empty()) {
+                if (launch_aux_panel({"model"})) return true;
                 out_line("当前模型：" + bold(config.api.model));
                 if (config.api.recent_models.size() > 1) {
                     out_line(dim("最近使用："));
@@ -1140,7 +1610,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                         out_line("  " + std::to_string(index + 1) + ". " + model + (iequals(model, config.api.model) ? green("  ← 当前") : ""));
                     }
                 }
-                out_line(dim("使用 /model <序号|模型ID> 切换；/models 分页浏览全部模型。"));
+                out_line(dim("可输入 /model <序号|模型ID> 直接切换；/model 或 /models 在新窗口打开面板。"));
                 return true;
             }
             if (is_digits(argument)) {
@@ -1153,6 +1623,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             return true;
         }
         if (command == "/models") {
+            if (launch_aux_panel(argument.empty() ? std::vector<std::string>{"models"} : std::vector<std::string>{"models", argument})) return true;
             try {
                 browse_models(config, *client, argument);
             } catch (const std::exception& error) {
@@ -1251,13 +1722,18 @@ int repl(AppConfig& config, const ReplOptions& options) {
                            "内容简洁实用（不超过 80 行），使用简体中文，供后续 AI 助手快速了解本项目；写完后简要总结。";
             return true;
         }
-        if (command == "/skills") { print_skills(config); return true; }
+        if (command == "/skills") {
+            if (launch_aux_panel({"skills"})) return true;
+            print_skills(config);
+            return true;
+        }
         if (command == "/reload") {
             agent.reload_skills();
             out_line(green("✓ ") + "已重新加载 Skill 与项目上下文（" + std::to_string(skills.skills().size()) + " 个 Skill）。");
             return true;
         }
         if (command == "/setup") {
+            if (launch_aux_panel({"setup"})) return true;
             interactive_setup(config);
             agent.reload_skills();
             return true;
@@ -1286,12 +1762,64 @@ int repl(AppConfig& config, const ReplOptions& options) {
         std::string user_input = trim(line);
         if (user_input.empty()) continue;
         try {
+            // ! 直接执行本地 Shell 命令（不经过模型与审批）。
+            if (user_input.starts_with("!")) {
+                const std::string command_line = trim(user_input.substr(1));
+                if (command_line.empty()) { out_line("用法：!<命令>，例如 !dir 或 !git status"); continue; }
+                set_cancel_requested(false);
+                g_cancel_presses.store(0);
+                out_line(dim("$ ") + command_line);
+                renderer.spinner.start("执行中");
+                ExecutionResult result;
+                try {
+                    result = shell_executor.execute(command_line, config.commands.default_shell, {}, 0, true);
+                } catch (...) {
+                    renderer.spinner.stop();
+                    throw;
+                }
+                renderer.spinner.stop();
+                if (!result.stdout_text.empty()) out(result.stdout_text + (result.stdout_text.back() == '\n' ? "" : "\n"));
+                if (!result.stderr_text.empty()) out(red(result.stderr_text) + (result.stderr_text.back() == '\n' ? "" : "\n"));
+                std::ostringstream duration;
+                duration.setf(std::ios::fixed);
+                duration.precision(2);
+                duration << result.duration_seconds;
+                if (result.timed_out) out_line(yellow("命令超时") + dim(" · " + duration.str() + "s"));
+                else if (result.exit_code == 0) out_line(green("✓ 退出码 0") + dim(" · " + duration.str() + "s"));
+                else out_line(red("退出码 " + std::to_string(result.exit_code)) + dim(" · " + duration.str() + "s"));
+                continue;
+            }
+            // # 把内容追加到项目记忆文件并立即重新加载。
+            if (user_input.starts_with("#")) {
+                const std::string note = trim(user_input.substr(1));
+                if (note.empty()) { out_line("用法：#<记忆内容>，例如 #这个项目用 zig 编译"); continue; }
+                try {
+                    const fs::path target = append_project_memory(config, workspace, note);
+                    agent.reload_skills();
+                    out_line(green("✓ ") + "已写入项目记忆：" + path_text(target) + dim("（后续对话自动加载）"));
+                } catch (const std::exception& error) {
+                    out_line(red("写入记忆失败：") + error.what());
+                }
+                continue;
+            }
             std::string pending_task;
             if (user_input.starts_with("/")) {
                 if (!handle_command(user_input, pending_task)) break;
                 if (pending_task.empty()) continue;
                 user_input = pending_task;
             }
+            const MentionExpansion mention = expand_file_mentions(workspace, user_input, static_cast<std::size_t>(std::max(1, config.context.max_file_chars)));
+            if (!mention.attached.empty()) {
+                std::string joined;
+                for (const std::string& name : mention.attached) { if (!joined.empty()) joined += "、"; joined += name; }
+                out_line(dim("已引用：" + joined));
+            }
+            if (!mention.missing.empty()) {
+                std::string joined;
+                for (const std::string& name : mention.missing) { if (!joined.empty()) joined += "、"; joined += name; }
+                out_line(yellow("提示：未找到引用的工作区文件/目录：") + joined);
+            }
+            user_input = mention.text;
             set_cancel_requested(false);
             g_cancel_presses.store(0);
             renderer.begin_turn();
@@ -1336,7 +1864,7 @@ int run_task_command(AppConfig& config, const Options& options) {
     SkillManager skills(config);
     auto client = std::make_shared<OpenAIClient>(config.api);
     ConsoleRenderer renderer;
-    renderer.show_reasoning = config.ui.show_reasoning;
+    renderer.show_reasoning = options.show_reasoning.value_or(config.ui.show_reasoning);
     PermissionManager permissions(config, console_approver(config, options.non_interactive || !stdin_is_console()), client,
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
@@ -1365,11 +1893,17 @@ int run_task_command(AppConfig& config, const Options& options) {
             }
         }
     }
+    const MentionExpansion mention = expand_file_mentions(workspace, task, static_cast<std::size_t>(config.context.max_file_chars > 0 ? config.context.max_file_chars : 8000));
+    if (!mention.attached.empty()) {
+        std::string joined;
+        for (const std::string& name : mention.attached) { if (!joined.empty()) joined += "、"; joined += name; }
+        out_line(dim("已引用：" + joined));
+    }
     set_cancel_requested(false);
     g_cancel_presses.store(0);
     renderer.begin_turn();
     try {
-        const std::string result = agent.run(task, options.max_iterations);
+        const std::string result = agent.run(mention.text, options.max_iterations);
         renderer.finish_turn();
         if (!renderer.anything) out("\n" + result + "\n");
         save_session(config, store, session_id, agent, workspace);
@@ -1408,6 +1942,7 @@ int init_command(const Options& options) {
     data["api"]["base_url"] = options.base_url;
     data["api"]["model"] = options.model;
     data["api"]["api_key"] = options.api_key;
+    data["api"]["recent_models"] = json::array({options.model});
     AppConfig config = AppConfig::from_json(options.config_path, data);
     config.save();
     out_line("已创建配置：" + path_text(config.path));
@@ -1419,6 +1954,53 @@ int init_command(const Options& options) {
 int sessions_command(AppConfig& config) {
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
     print_sessions(store, "");
+    return 0;
+}
+
+// 隐藏子命令 panel：由 /model、/models 等命令在新窗口中启动，运行单个面板后关闭。
+int panel_command(AppConfig& config, const Options& options) {
+    const std::string name = options.positional.empty() ? "" : lower_ascii(options.positional.front());
+    std::vector<std::string> args;
+    if (options.positional.size() > 1) args.assign(options.positional.begin() + 1, options.positional.end());
+    if (name == "help") {
+        out(repl_help());
+        pause_before_close();
+        return 0;
+    }
+    if (name == "model") {
+        print_model_panel(config);
+        pause_before_close();
+        return 0;
+    }
+    if (name == "models") {
+        int code = 0;
+        try {
+            OpenAIClient client(config.api);
+            browse_models(config, client, args.empty() ? "" : args.front());
+        } catch (const std::exception& error) {
+            out_line(red("错误：") + error.what());
+            code = 1;
+        }
+        pause_before_close();
+        return code;
+    }
+    if (name == "sessions") {
+        SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
+        print_sessions(store, "");
+    } else if (name == "skills") {
+        print_skills(config);
+    } else if (name == "setup") {
+        interactive_setup(config);
+    } else if (name == "doctor") {
+        const int code = run_doctor(config);
+        pause_before_close();
+        return code;
+    } else {
+        err_line("未知面板：" + name + "；可用：model、models、sessions、skills、help、setup、doctor");
+        pause_before_close();
+        return 1;
+    }
+    pause_before_close();
     return 0;
 }
 
@@ -1443,7 +2025,19 @@ int run_cli(const std::vector<std::string>& arguments) {
     }
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);
-    if (options.show_reasoning.has_value()) config.ui.show_reasoning = *options.show_reasoning;
+    if (options.no_command_window) config.ui.command_window = false;
+    if (options.model_explicit) {
+        const std::string previous = config.api.model;
+        config.set_model(options.model);
+        config.persist();
+        if (!iequals(previous, config.api.model)) out_line(green("✓ ") + "已切换模型：" + bold(config.api.model));
+    }
+    if (options.command == "doctor") {
+        const int code = run_doctor(config);
+        if (stdin_is_console() && stdout_is_console()) pause_before_close();
+        return code;
+    }
+    if (options.command == "panel") return panel_command(config, options);
     if (options.command == "models") return models_command(config, options);
     if (options.command == "skills") { print_skills(config); return 0; }
     if (options.command == "check") { print_check(config); return 0; }
@@ -1458,6 +2052,7 @@ int run_cli(const std::vector<std::string>& arguments) {
     repl_options.continue_latest = options.continue_latest;
     repl_options.resume_id = options.resume_id;
     repl_options.mode = options.mode;
+    repl_options.show_reasoning = options.show_reasoning;
     repl_options.add_dirs = options.add_dirs;
     return repl(config, repl_options);
 }

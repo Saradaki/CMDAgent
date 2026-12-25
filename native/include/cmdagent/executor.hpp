@@ -20,7 +20,7 @@ struct ExecutionResult {
 class CommandExecutor {
 public:
     CommandExecutor(AppConfig& config, WorkspaceManager& workspace, PermissionManager& permissions);
-    ExecutionResult execute(const std::string& command, std::string shell, const std::string& cwd = {}, int timeout = 0) const;
+    ExecutionResult execute(const std::string& command, std::string shell, const std::string& cwd = {}, int timeout = 0, bool skip_approval = false) const;
 
 private:
     AppConfig& config_;

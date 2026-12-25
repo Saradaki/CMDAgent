@@ -33,8 +33,20 @@ public:
     WorkspaceManager& workspace() { return workspace_; }
     // 当前加载的项目上下文文件名（如 CMDAGENT.md）；未加载时为空。
     const std::string& project_context_source() const;
+    // 当前系统提示文本（用于 /context 统计上下文占用）。
+    std::string system_prompt() const;
+    // 文件修改回退：撤销最近一轮对话中对文件所做的创建、覆盖、追加与编辑。
+    bool has_undo() const { return !checkpoints_.empty(); }
+    std::vector<std::string> undo_last_turn();
 
 private:
+    struct FileCheckpoint {
+        fs::path path;
+        bool existed = false;
+        std::string old_content;
+    };
+    void record_checkpoint(const fs::path& path);
+
     const AppConfig& config_;
     std::shared_ptr<IApiClient> client_;
     WorkspaceManager& workspace_;
@@ -44,11 +56,11 @@ private:
     CommandExecutor executor_;
     json messages_;
     UsageStats usage_;
+    std::vector<FileCheckpoint> checkpoints_;
     mutable std::string project_context_cache_;
     mutable std::string project_context_source_;
     mutable bool project_context_loaded_ = false;
 
-    std::string system_prompt() const;
     const std::string& project_context() const;
     fs::path authorize_path(const std::string& value, const std::string& access, const fs::path& cwd = {});
     std::string read_file(const json& arguments);
