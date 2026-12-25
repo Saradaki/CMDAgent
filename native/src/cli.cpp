@@ -864,8 +864,12 @@ int run_doctor(AppConfig& config) {
                  dim("  " + provider.base_url) + dim(" · 模型 ") + (model_hint.empty() ? dim("(未指定)") : format_model_label(provider.name, model_hint)));
         const std::string key = provider.resolved_api_key();
         bool key_from_env = false;
-        if (const auto env = environment_value(provider.api_key_env); env && !trim(*env).empty()) key_from_env = true;
-        report(!key.empty(), "API Key", key.empty() ? ("未配置（可用 /setup 或环境变量 " + provider.api_key_env + " 设置）") :
+        if (trim(provider.api_key).empty() && !provider.api_key_env.empty()) {
+            if (const auto env = environment_value(provider.api_key_env); env && !trim(*env).empty()) key_from_env = true;
+        }
+        report(!key.empty(), "API Key", key.empty() ?
+               (provider.api_key_env.empty() ? std::string("未配置（可用 /setup 或 /provider add 输入 API Key）") :
+                "未配置（可用 /setup 输入 API Key，或设置环境变量 " + provider.api_key_env + "）") :
                (key_from_env ? "已配置（来源：环境变量 " + provider.api_key_env + "）" : "已配置（来源：配置文件）"));
         out(dim("  正在测试 API 连通性…"));
         const auto started = std::chrono::steady_clock::now();
@@ -927,10 +931,12 @@ void print_check(AppConfig& config) {
     WorkspaceManager workspace(config);
     SkillManager skills(config);
     std::string key_source = "未配置";
-    if (const auto value = environment_value(config.api.api_key_env)) {
-        if (!trim(*value).empty()) key_source = "环境变量 " + config.api.api_key_env;
+    if (!trim(config.api.api_key).empty()) key_source = "配置文件";
+    else if (!config.api.api_key_env.empty()) {
+        if (const auto value = environment_value(config.api.api_key_env)) {
+            if (!trim(*value).empty()) key_source = "环境变量 " + config.api.api_key_env;
+        }
     }
-    if (key_source == "未配置" && !config.api.api_key.empty()) key_source = "配置文件";
     out_line("配置文件：" + path_text(config.path));
     out_line("供应商：" + std::to_string(config.providers.size()) + " 个（当前 [" + config.api.provider + "] " + config.api.base_url + "）");
     out_line("当前模型：" + config.active_model_label() + (config.api.recent_models.size() > 1 ? "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）" : ""));
@@ -1268,11 +1274,18 @@ void interactive_setup(AppConfig& config) {
                 config.api.base_url = value;
             }
         }
-        if (prompt_line("API Key（输入可见；留空继续使用环境变量 " + provider->api_key_env + " / 当前值）：", value)) {
+        std::string key_prompt = "API Key（输入可见；留空";
+        if (trim(provider->api_key).empty() && !provider->api_key_env.empty()) key_prompt += "继续使用环境变量 " + provider->api_key_env;
+        else key_prompt += "保留当前值";
+        key_prompt += "）：";
+        if (prompt_line(key_prompt, value)) {
             value = trim(value);
             if (!value.empty()) {
+                // 用户重新输入了 API Key：使用这份 Key，并清掉旧的环境变量绑定，避免被环境变量覆盖或误导。
                 provider->api_key = value;
+                provider->api_key_env.clear();
                 config.api.api_key = value;
+                config.api.api_key_env.clear();
             }
         }
     } else {
@@ -1283,9 +1296,12 @@ void interactive_setup(AppConfig& config) {
                 while (config.api.base_url.ends_with('/')) config.api.base_url.pop_back();
             }
         }
-        if (prompt_line("API Key（输入可见；留空继续使用环境变量 / 当前值）：", value)) {
+        if (prompt_line("API Key（输入可见；留空保留当前值）：", value)) {
             value = trim(value);
-            if (!value.empty()) config.api.api_key = value;
+            if (!value.empty()) {
+                config.api.api_key = value;
+                config.api.api_key_env.clear();
+            }
         }
     }
     if (prompt_line("模型（支持 模型ID / [供应商] 模型名，当前 " + config.active_model_label() + "）：", value)) {
@@ -1324,7 +1340,7 @@ bool add_provider_interactive(AppConfig& config) {
     if (!prompt_line("API Base URL（如 https://api.deepseek.com/v1）：", base_url)) return false;
     base_url = trim(base_url);
     if (base_url.empty()) { out_line(red("Base URL 不能为空，已取消。")); return false; }
-    if (!prompt_line("API Key（输入可见，可留空改用环境变量）：", api_key)) return false;
+    if (!prompt_line("API Key（输入可见；留空则改用环境变量）：", api_key)) return false;
     api_key = trim(api_key);
     std::string default_env;
     for (unsigned char c : name) {
@@ -1338,10 +1354,15 @@ bool add_provider_interactive(AppConfig& config) {
     while (!default_env.empty() && default_env.back() == '_') default_env.pop_back();
     if (default_env.empty()) default_env = "CMDAGENT";
     default_env += "_API_KEY";
-    if (!prompt_line("API Key 环境变量 [" + default_env + "]：", key_env)) return false;
-    key_env = trim(key_env);
-    if (key_env.empty()) key_env = default_env;
-    if (!prompt_line("预置模型列表（逗号或空格分隔，可留空，之后可用 /models 在线获取）：", models_text)) return false;
+    // 已经输入 API Key 时不再追问环境变量；只有 Key 留空才需要填写要读取的环境变量名。
+    if (api_key.empty()) {
+        if (!prompt_line("API Key 环境变量 [" + default_env + "]：", key_env)) return false;
+        key_env = trim(key_env);
+        if (key_env.empty()) key_env = default_env;
+    } else {
+        key_env.clear();
+    }
+    if (!prompt_line("预置模型列表（可留空，之后可用 /models 在线获取；逗号或空格分隔）：", models_text)) return false;
     auto replace_all = [](std::string& text, const std::string& from, const std::string& to) {
         std::size_t position = 0;
         while ((position = text.find(from, position)) != std::string::npos) {
@@ -1363,16 +1384,12 @@ bool add_provider_interactive(AppConfig& config) {
         for (const std::string& existing : models) if (iequals(existing, item)) { duplicate = true; break; }
         if (!duplicate) models.push_back(item);
     }
+    // 把新供应商当作独立 JSON 构造：只使用自身字段与默认值，不复制当前供应商的超时/请求头等配置。
     ProviderConfig provider;
     provider.name = name;
     provider.base_url = base_url;
     provider.api_key = api_key;
     provider.api_key_env = key_env;
-    provider.timeout = config.api.timeout;
-    provider.max_tokens = config.api.max_tokens;
-    provider.temperature = config.api.temperature;
-    provider.max_retries = config.api.max_retries;
-    provider.extra_headers = config.api.extra_headers;
     provider.models = models;
     if (!models.empty()) provider.last_model = models.front();
     try {
@@ -1387,6 +1404,9 @@ bool add_provider_interactive(AppConfig& config) {
         const bool saved = config.persist();
         out_line(green("✓ ") + "已添加供应商 " + bold("[" + name + "]") + dim("，当前共 " + std::to_string(config.providers.size()) + " 个供应商 · 当前模型 ") +
                  bold(config.active_model_label()) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
+        if (make_active && config.api.model.empty()) {
+            out_line(dim("提示：[") + name + dim("] 尚未指定模型（不会沿用其他供应商的模型），请用 /models 获取并选择模型，或用 /model 指定模型。"));
+        }
         return true;
     } catch (const std::exception& error) {
         out_line(red("添加供应商失败：") + error.what());
@@ -1473,6 +1493,7 @@ void print_provider_panel(AppConfig& config) {
         const bool saved = config.persist();
         out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
                  dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+        if (config.api.model.empty()) out_line(dim("提示：该供应商尚未指定模型（不会沿用其他供应商的模型），请用 /models 或 /model 选择模型。"));
     } catch (const std::exception& error) {
         out_line(red("切换供应商失败：") + error.what());
     }
@@ -1767,7 +1788,11 @@ int repl(AppConfig& config, const ReplOptions& options) {
             "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
         out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · 思考过程 ") +
             (renderer.show_reasoning ? green("展示") : dim("不展示")) + "\n");
-        if (config.api.resolved_api_key().empty()) out_line(yellow("提示：") + "尚未配置 API Key，输入 /setup 快速设置（或设置环境变量 " + config.api.api_key_env + "）。");
+        if (config.api.resolved_api_key().empty()) {
+            std::string hint = "提示：尚未配置 API Key，输入 /setup 快速设置";
+            if (!config.api.api_key_env.empty()) hint += "（或设置环境变量 " + config.api.api_key_env + "）";
+            out_line(yellow(hint + "。"));
+        }
         out_line(dim("直接输入任务开始；/help 查看命令；/mode 切换权限模式；/exit 退出。"));
         if (permissions.mode() == PermissionMode::Full) out_line(yellow("⚠ 当前为完全权限模式（full）：所有命令与路径访问都会直接执行，不再询问。"));
     };
@@ -2062,6 +2087,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 const bool saved = config.persist();
                 out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
                          dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+                if (config.api.model.empty()) out_line(dim("提示：该供应商尚未指定模型（不会沿用其他供应商的模型），请用 /models 或 /model 选择模型。"));
             } catch (const std::exception& error) {
                 out_line(red("切换供应商失败：") + error.what());
             }
@@ -2265,6 +2291,10 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 out_line(yellow("提示：未找到引用的工作区文件/目录：") + joined);
             }
             user_input = mention.text;
+            if (trim(config.api.model).empty()) {
+                out_line(yellow("当前供应商 [") + config.api.provider + "] 尚未指定模型，请先用 /models 或 /model 选择模型（不会自动使用其他供应商的模型）。");
+                continue;
+            }
             set_cancel_requested(false);
             g_cancel_presses.store(0);
             renderer.begin_turn();
@@ -2337,6 +2367,9 @@ int run_task_command(AppConfig& config, const Options& options) {
                 session_id = info->id;
             }
         }
+    }
+    if (trim(config.api.model).empty()) {
+        throw ConfigError("当前供应商 [" + config.api.provider + "] 尚未指定模型，请先指定模型（例如 --model <模型> 或在交互会话中用 /models、/model 选择）。");
     }
     const MentionExpansion mention = expand_file_mentions(workspace, task, static_cast<std::size_t>(config.context.max_file_chars > 0 ? config.context.max_file_chars : 8000));
     if (!mention.attached.empty()) {

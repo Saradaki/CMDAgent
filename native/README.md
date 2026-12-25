@@ -5,7 +5,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 
 ## 相比 0.1.0 的改进
 
-- **多模型供应商共存**：配置 `providers` 可同时接入多个 OpenAI 兼容服务（OpenAI、DeepSeek、OpenRouter、本地模型等），每个供应商有独立的 `base_url`、`api_key` / `api_key_env` 与预置模型列表；所有模型统一显示为 `[供应商名] 模型名`（例如 `[openai] gpt-4o-mini`）。旧版顶层 `api` 配置与 `providers` 混写时会自动保留为独立供应商，不会丢掉原有配置；会话内可用 `/provider add|remove|rename` 新增、删除、重命名供应商，切换后同一会话的下一次请求立即使用对应供应商的 URL / Key / 模型。`/models` 聚合展示并并发拉取所有供应商的模型，`/model`、`--model` 支持 `[供应商] 模型名`、`供应商:模型名` 或自动匹配的裸模型名。
+- **多模型供应商共存**：配置 `providers` 可同时接入多个 OpenAI 兼容服务（OpenAI、DeepSeek、OpenRouter、本地模型等），**每个供应商都是独立的 JSON 配置对象**，拥有自己的 `base_url`、`api_key` / `api_key_env`、超时与预置模型列表，不从顶层 `api` 或其他供应商继承；所有模型统一显示为 `[供应商名] 模型名`（例如 `[openai] gpt-4o-mini`）。填了 `api_key` 就直接使用它（同名环境变量不会覆盖），环境变量只在 Key 留空时兜底；未填写模型时保持“未指定模型”，不会借用其他供应商的模型名。旧版顶层 `api` 配置与 `providers` 混写时会自动保留为独立供应商，不会丢掉原有配置；会话内可用 `/provider add|remove|rename` 新增、删除、重命名供应商，切换后同一会话的下一次请求立即使用对应供应商的 URL / Key / 模型。`/models` 聚合展示并并发拉取所有供应商的模型，`/model`、`--model` 支持 `[供应商] 模型名`、`供应商:模型名` 或自动匹配的裸模型名。
 - **会话历史**：对话自动保存到 `<Data 目录>/sessions/<时间戳>.json`，支持 `--continue` / `--resume <编号|ID>`、`/sessions`、`/resume`、`/history`；最近使用的模型也记在配置的 `api.recent_models` 中（格式为 `[供应商名] 模型名`）。
 - **工作区不再卡死**：默认工作区自动探测项目根；越界路径/只读目录写入可以在提示中**单次 / 本会话 / 永久**授权；`/add-dir <目录>` 和 `--add-dir` 可临时追加工作区；配置里不存在的工作区会自动回退并提示。
 - **工具更全**：`read_file`（支持 `offset` / `limit` / `max_chars` 分页）、`write_file`、`edit_file`（精确替换，支持 `replace_all`）、`list_directory`、`make_directory`、`glob`（`*`、`**`、`?`）、`grep`（正则 + `include` 过滤）、`run_command`。
@@ -142,7 +142,7 @@ CMDAgent skills | check | window   其它子命令
     {
       "name": "openai",
       "base_url": "https://api.openai.com/v1",
-      "api_key": "", "api_key_env": "CMDAGENT_API_KEY",
+      "api_key": "", "api_key_env": "OPENAI_API_KEY",
       "models": ["gpt-4o-mini", "gpt-4o"],
       "last_model": "gpt-4o-mini"
     },
@@ -163,19 +163,19 @@ CMDAgent skills | check | window   其它子命令
 
 也可以写成映射：`"providers": { "openai": { "base_url": "...", ... }, "deepseek": { ... } }`。说明：
 
-- 每个供应商可配置 `name`、`base_url`、`api_key`、`api_key_env`、`models`（预置模型列表，离线或 `/models` 请求失败时仍可浏览/切换）、`last_model`（该供应商上次使用的模型），以及可选的 `timeout`、`max_tokens`、`temperature`、`max_retries`、`extra_headers`（缺省继承顶层 `api` 的对应默认值）。
-- **显式供应商不会继承顶层 `api.api_key`**，避免把一家的密钥发给另一家；密钥请写在各供应商自己的 `api_key` 或通过各自的 `api_key_env` 环境变量提供。
-- 切换供应商（`/provider <名称|序号>`、`--provider <名称>`、或直接切换/指定其他供应商的模型）时，会恢复该供应商的 `last_model`（没有时用 `models` 第一项）；顶层 `api` 的 `base_url`、`api_key`、`api_key_env` 等连接字段会同步为当前供应商。
+- **每个供应商按独立 JSON 看待**：可配置 `name`、`base_url`、`api_key`、`api_key_env`、`models`（预置模型列表，离线或 `/models` 请求失败时仍可浏览/切换）、`last_model`（该供应商上次使用的模型，留空表示未指定），以及可选的 `timeout`、`max_tokens`、`temperature`、`max_retries`、`extra_headers`。缺少的可选字段使用该供应商自己的内置默认值（`timeout` 120、`max_tokens` 4096、`temperature` 0.2、`max_retries` 2、`extra_headers` 空、`api_key_env` 空），**不从顶层 `api` 段或其他供应商继承**；顶层 `api` 段只是当前供应商的兼容快照，不代表其他供应商的默认值。
+- **API Key 与环境变量**：每个供应商只使用自己的 `api_key` / `api_key_env`。`api_key` 非空时直接使用它（优先于环境变量，同名环境变量不会覆盖已填写的 Key）；只有 `api_key` 为空时才读取自己 `api_key_env` 指定的环境变量。`api_key_env` 缺省为空，不会自动共享 `CMDAGENT_API_KEY` 等其他供应商的环境变量。
+- 切换供应商（`/provider <名称|序号>`、`--provider <名称>`、或直接切换/指定其他供应商的模型）时，只恢复该供应商自己的 `last_model` / `models` 第一项；如果它没有指定过模型，当前模型保持为空并显示 `[供应商名] (未指定模型)`，此时发送消息会提示先选择模型，不会借用其他供应商的模型名。顶层 `api` 的 `base_url`、`api_key`、`api_key_env` 等连接字段会同步为当前供应商（仅作兼容快照）。
 - **模型显示格式统一为 `[供应商名] 模型名`**，例如 `[openai] gpt-4o-mini`、`[deepseek] deepseek-chat`；`/status`、横幅、`/model`、`/models`、`/provider`、`/doctor`、会话记录、`/export` 均使用该格式。
 - 模型引用支持三种写法：`[供应商名] 模型名`、`供应商:模型名`（仅冒号前是已配置供应商时生效）、裸模型名（优先当前供应商的预置 `models`，其次其他供应商预置列表的唯一命中，再次最近使用记录，最后归入当前供应商）。
 - `/models` 会并发向所有供应商请求 `/models` 并与各自预置的 `models` 合并去重，按供应商配置顺序分组显示；某个供应商失败时显示警告并继续展示其他供应商的模型。`/models` 支持 `n`/`p` 翻页、`/关键词` 筛选（可匹配供应商名、模型 ID、owned_by）、输入序号或完整模型名切换。
 - 智能审批 `permissions.smart_model` 同样支持 `[供应商名] 模型名` 语法，可指定任意已配置供应商的模型做审批判断。
 - **应用内管理供应商**：
-  - `/provider add` 交互式新增供应商（名称、Base URL、API Key、Key 环境变量、预置模型、是否设为当前），立即写入配置；供应商面板里输入 `a` 等价于 `/provider add`。
+  - `/provider add` 交互式新增供应商（名称、Base URL、API Key、预置模型、是否设为当前），立即写入配置；供应商面板里输入 `a` 等价于 `/provider add`。**输入了 API Key 就直接保存并跳过环境变量提问**；只有 API Key 留空时才会询问 Key 环境变量名（默认 `<名称>_API_KEY`）。预置模型可以留空，此时即使设为当前供应商也会显示 `(未指定模型)`，不会沿用上一个供应商的模型。
   - `/provider remove <名称|序号>` 删除供应商（至少保留一个；删除当前供应商会自动切换到剩余第一个并恢复其上次模型；同时清理 `api.recent_models` 中该供应商的 `[名称] ...` 条目）；面板里输入 `d <名称|序号>` 等价。
   - `/provider rename <旧名> <新名>` 重命名供应商（校验重名与方括号，同步当前供应商名与最近模型列表里的 `[旧名]` 前缀）；`/setup` 里修改名称也走同一逻辑。
   - `/provider <名称|序号>` 切换当前供应商；`--provider <名称>` 等价。切换后同一会话的下一次对话请求立即发往该供应商的 `base_url`，携带它自己的 `api_key` / `api_key_env` 与模型。
-- `/setup` 可修改当前供应商的名称（同步更新最近模型列表里的 `[旧名]` 前缀，重名或包含方括号会被拒绝）、Base URL、API Key 与模型；`doctor` 会逐个供应商检查 Key 来源与 `/models` 连通性。
+- `/setup` 可修改当前供应商的名称（同步更新最近模型列表里的 `[旧名]` 前缀，重名或包含方括号会被拒绝）、Base URL、API Key 与模型；在 `/setup` 中新输入 API Key 会同时清除该供应商旧的环境变量绑定，确保使用刚填写的 Key。`doctor` 会逐个供应商检查 Key 来源（配置文件优先，其次各自的环境变量）与 `/models` 连通性。
 
 ## 权限模式与规则
 
@@ -226,4 +226,4 @@ CMDAgent skills | check | window   其它子命令
 
 ## 测试
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通）、会话存储、Data/Temp 目录布局与旧布局迁移。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通）、会话存储、Data/Temp 目录布局与旧布局迁移。

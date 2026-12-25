@@ -260,8 +260,15 @@ std::optional<json> read_chat_response(HANDLE request_handle, bool sse_hint, con
 OpenAIClient::OpenAIClient(const ApiConfig& config) : config_(config) {}
 
 json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallbacks& callbacks) {
+    if (trim(config_.model).empty()) {
+        throw OpenAIError("当前供应商 [" + config_.provider + "] 尚未指定模型。请先用 /models 或 /model 选择模型，或在 /setup 中设置模型。");
+    }
     if (config_.resolved_api_key().empty()) {
-        throw OpenAIError("未配置 API Key。请设置环境变量 " + config_.api_key_env + "，或在配置文件的 api.api_key 中填写；也可以在 REPL 输入 /setup 快速配置。");
+        std::string hint = "未配置 API Key。";
+        if (!config_.api_key_env.empty()) hint += "请设置环境变量 " + config_.api_key_env + "，或";
+        else hint += "请";
+        hint += "在配置文件对应供应商的 api_key 中填写，或在 REPL 输入 /setup 快速配置。";
+        throw OpenAIError(hint);
     }
     json payload = {
         {"model", config_.model}, {"messages", messages},

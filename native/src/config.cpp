@@ -57,7 +57,7 @@ ModelSelection parse_recent_entry(const std::string& entry, const std::string& d
     return {default_provider, value};
 }
 
-ProviderConfig parse_provider_json(const json& item, const std::string& fallback_name, const ApiConfig& defaults) {
+ProviderConfig parse_provider_json(const json& item, const std::string& fallback_name) {
     if (!item.is_object()) throw ConfigError("providers 中的每一项必须是 JSON 对象。");
     auto pick = [&](std::initializer_list<const char*> keys) -> const json* {
         for (const char* key : keys) {
@@ -65,6 +65,9 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
         }
         return nullptr;
     };
+    // 每个供应商都是独立的 JSON 对象：缺少的字段使用供应商自身的默认值，
+    // 不从顶层 api 段或其他供应商继承连接参数、环境变量名或模型。
+    const ProviderConfig defaults;
     ProviderConfig provider;
     std::string raw_name = fallback_name;
     if (const json* value = pick({"name", "id", "provider"})) {
@@ -81,20 +84,14 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
     if (!provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://")) {
         throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
     }
-    // 显式供应商不默认继承顶层 api_key（避免把一家供应商的密钥发给另一家），但继承其余连接默认值。
     if (const json* value = pick({"api_key", "apiKey"})) {
         if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 api_key 必须是字符串。");
         provider.api_key = value->get<std::string>();
-    } else {
-        provider.api_key = "";
     }
     if (const json* value = pick({"api_key_env", "apiKeyEnv"})) {
         if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 api_key_env 必须是字符串。");
-        provider.api_key_env = value->get<std::string>();
-    } else {
-        provider.api_key_env = defaults.api_key_env;
+        provider.api_key_env = trim(value->get<std::string>());
     }
-    if (provider.api_key_env.empty()) provider.api_key_env = "CMDAGENT_API_KEY";
     const auto read_positive = [&](std::initializer_list<const char*> keys, int fallback, const std::string& label) {
         if (const json* value = pick(keys)) {
             if (!value->is_number_integer() || value->get<int>() <= 0) throw ConfigError(label + " 必须大于 0。");
@@ -108,17 +105,12 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
         if (value->is_null()) provider.temperature.reset();
         else if (value->is_number()) provider.temperature = value->get<double>();
         else throw ConfigError("供应商 " + provider.name + " 的 temperature 必须是数字。");
-    } else {
-        provider.temperature = defaults.temperature;
     }
     if (const json* value = pick({"max_retries", "maxRetries"})) {
         if (!value->is_number_integer() || value->get<int>() < 0) throw ConfigError("供应商 " + provider.name + " 的 max_retries 不能小于 0。");
         provider.max_retries = value->get<int>();
-    } else {
-        provider.max_retries = defaults.max_retries;
     }
     if (const json* value = pick({"extra_headers", "extraHeaders"})) provider.extra_headers = string_map(*value, "供应商 " + provider.name + " 的 extra_headers");
-    else provider.extra_headers = defaults.extra_headers;
     if (const json* value = pick({"models"})) {
         if (!value->is_array()) throw ConfigError("供应商 " + provider.name + " 的 models 必须是字符串数组。");
         for (const json& raw_model : *value) {
@@ -150,7 +142,8 @@ json provider_to_json(const ProviderConfig& provider) {
 
 std::vector<std::string> normalize_recent_models(const ApiConfig& api, const std::vector<ProviderConfig>& providers, const std::vector<std::string>& raw) {
     std::vector<ModelSelection> entries;
-    entries.push_back({api.provider, api.model});
+    // 当前供应商尚未指定模型时不生成占位条目，也不从其他供应商借用模型名。
+    if (!trim(api.provider).empty() && !trim(api.model).empty()) entries.push_back({api.provider, trim(api.model)});
     const std::string default_provider = api.provider;
     for (const std::string& item : raw) {
         const std::string value = trim(item);
@@ -263,19 +256,24 @@ const std::vector<std::string>& default_blocked_executables() {
 }
 
 std::string ApiConfig::resolved_api_key() const {
+    // 明文 API Key 优先：用户明确输入的 Key 不会被同名/默认环境变量覆盖；环境变量只在 Key 留空时兜底。
+    const std::string configured = trim(api_key);
+    if (!configured.empty()) return configured;
     if (!api_key_env.empty()) {
         const auto value = environment_value(api_key_env);
         if (value && !trim(*value).empty()) return trim(*value);
     }
-    return trim(api_key);
+    return "";
 }
 
 std::string ProviderConfig::resolved_api_key() const {
+    const std::string configured = trim(api_key);
+    if (!configured.empty()) return configured;
     if (!api_key_env.empty()) {
         const auto value = environment_value(api_key_env);
         if (value && !trim(*value).empty()) return trim(*value);
     }
-    return trim(api_key);
+    return "";
 }
 
 fs::path AppConfig::resolve_path(const std::string& value) const {
@@ -314,10 +312,10 @@ ApiConfig AppConfig::api_config_for(const ProviderConfig& provider, const std::s
     result.extra_headers = provider.extra_headers;
     std::string chosen = trim(model);
     if (chosen.empty()) {
+        // 只使用该供应商自己的模型：last_model -> 自己的预置模型；当前供应商才参考自己的 api.model 快照。
         if (!provider.last_model.empty()) chosen = provider.last_model;
         else if (!provider.models.empty()) chosen = provider.models.front();
-        else if (iequals(provider.name, api.provider)) chosen = api.model;
-        else chosen = "gpt-4o-mini";
+        else if (iequals(provider.name, api.provider)) chosen = trim(api.model);
     }
     result.model = chosen;
     result.recent_models.clear();
@@ -325,6 +323,10 @@ ApiConfig AppConfig::api_config_for(const ProviderConfig& provider, const std::s
 }
 
 std::string AppConfig::active_model_label() const {
+    if (trim(api.model).empty()) {
+        if (trim(api.provider).empty()) return "(未指定模型)";
+        return "[" + trim(api.provider) + "] (未指定模型)";
+    }
     return format_model_label(api.provider, api.model);
 }
 
@@ -374,11 +376,10 @@ ModelSelection AppConfig::parse_model_selection(const std::string& text) const {
     return {default_provider, value};
 }
 
-void AppConfig::select_model(const std::string& provider_name, const std::string& model) {
-    const std::string selected = trim(model);
-    if (selected.empty()) throw ConfigError("模型 ID 不能为空。");
+void AppConfig::activate_provider(const std::string& provider_name, const std::string& model) {
     ProviderConfig* provider = find_provider(provider_name);
     if (!provider) throw ConfigError("未知供应商：" + trim(provider_name) + "（可用 /provider 查看已配置供应商）。");
+    const std::string selected = trim(model);
     api.provider = provider->name;
     api.model = selected;
     api.base_url = provider->base_url;
@@ -389,19 +390,27 @@ void AppConfig::select_model(const std::string& provider_name, const std::string
     api.temperature = provider->temperature;
     api.max_retries = provider->max_retries;
     api.extra_headers = provider->extra_headers;
-    provider->last_model = selected;
-    const std::string label = format_model_label(provider->name, selected);
-    auto& recent = api.recent_models;
-    recent.erase(std::remove_if(recent.begin(), recent.end(), [&](const std::string& item) {
-        const ModelSelection parsed = parse_recent_entry(item, provider->name);
-        return iequals(parsed.provider, provider->name) && iequals(parsed.model, selected);
-    }), recent.end());
-    recent.insert(recent.begin(), label);
-    if (recent.size() > 10) recent.resize(10);
+    if (!selected.empty()) {
+        provider->last_model = selected;
+        const std::string label = format_model_label(provider->name, selected);
+        auto& recent = api.recent_models;
+        recent.erase(std::remove_if(recent.begin(), recent.end(), [&](const std::string& item) {
+            const ModelSelection parsed = parse_recent_entry(item, provider->name);
+            return iequals(parsed.provider, provider->name) && iequals(parsed.model, selected);
+        }), recent.end());
+        recent.insert(recent.begin(), label);
+        if (recent.size() > 10) recent.resize(10);
+    }
     if (!data.contains("api") || !data.at("api").is_object()) data["api"] = json::object();
     data["api"]["provider"] = api.provider;
     data["api"]["model"] = api.model;
-    data["api"]["recent_models"] = recent;
+    data["api"]["recent_models"] = api.recent_models;
+}
+
+void AppConfig::select_model(const std::string& provider_name, const std::string& model) {
+    const std::string selected = trim(model);
+    if (selected.empty()) throw ConfigError("模型 ID 不能为空。");
+    activate_provider(provider_name, selected);
 }
 
 void AppConfig::set_model(const std::string& model) {
@@ -412,10 +421,10 @@ void AppConfig::set_model(const std::string& model) {
 void AppConfig::switch_provider(const std::string& name) {
     ProviderConfig* provider = find_provider(name);
     if (!provider) throw ConfigError("未知供应商：" + trim(name) + "（可用 /provider 查看已配置供应商）。");
+    // 只恢复目标供应商自己的模型，绝不借用当前/其他供应商的模型名；没有就留空，等待用户选择。
     std::string model = trim(provider->last_model);
     if (model.empty() && !provider->models.empty()) model = provider->models.front();
-    if (model.empty()) model = api.model;
-    select_model(provider->name, model);
+    activate_provider(provider->name, model);
 }
 
 void AppConfig::add_provider(ProviderConfig provider, bool make_active) {
@@ -427,7 +436,8 @@ void AppConfig::add_provider(ProviderConfig provider, bool make_active) {
         throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
     }
     if (find_provider(provider.name)) throw ConfigError("供应商名称已存在：" + provider.name + "（大小写不敏感）。");
-    if (trim(provider.api_key_env).empty()) provider.api_key_env = "CMDAGENT_API_KEY";
+    provider.api_key = trim(provider.api_key);
+    provider.api_key_env = trim(provider.api_key_env);
     // 去重预置模型并清理空白。
     std::vector<std::string> models;
     for (const std::string& raw : provider.models) {
@@ -443,10 +453,10 @@ void AppConfig::add_provider(ProviderConfig provider, bool make_active) {
     providers.push_back(std::move(provider));
     if (make_active) {
         const ProviderConfig& added = providers.back();
-        std::string model = added.last_model;
+        std::string model = trim(added.last_model);
         if (model.empty() && !added.models.empty()) model = added.models.front();
-        if (model.empty()) model = api.model.empty() ? "gpt-4o-mini" : api.model;
-        select_model(added.name, model);
+        // 新增供应商没填模型时留空，不沿用之前供应商的模型。
+        activate_provider(added.name, model);
     }
 }
 
@@ -468,10 +478,10 @@ void AppConfig::remove_provider(const std::string& name) {
         const ProviderConfig& next = providers.front();
         std::string model = trim(next.last_model);
         if (model.empty() && !next.models.empty()) model = next.models.front();
-        if (model.empty()) model = api.model.empty() ? "gpt-4o-mini" : api.model;
-        select_model(next.name, model);
+        // 回退到剩余第一个供应商时只用它自己的模型，不沿用被删供应商的模型。
+        activate_provider(next.name, model);
     }
-    if (api.recent_models.empty()) api.recent_models.push_back(active_model_label());
+    if (api.recent_models.empty() && !trim(api.model).empty()) api.recent_models.push_back(active_model_label());
 }
 
 void AppConfig::rename_provider(const std::string& old_name, const std::string& new_name) {
@@ -495,7 +505,7 @@ void AppConfig::rename_provider(const std::string& old_name, const std::string& 
         entry = format_model_label(target, trim(trimmed.substr(close + 1)));
     }
     // 保证当前模型在最近列表中并带有新前缀。
-    if (was_active) {
+    if (was_active && !trim(api.model).empty()) {
         const std::string label = active_model_label();
         bool found = false;
         for (const std::string& entry : api.recent_models) if (iequals(entry, label)) { found = true; break; }
@@ -585,14 +595,14 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         };
         const json& node = *providers_node;
         if (node.is_array()) {
-            for (const json& item : node) append_provider(parse_provider_json(item, fallback_name_for(item), result.api));
+            for (const json& item : node) append_provider(parse_provider_json(item, fallback_name_for(item)));
         } else if (node.is_object()) {
             const bool single_provider = node.contains("base_url") || node.contains("baseUrl");
             if (single_provider) {
-                append_provider(parse_provider_json(node, fallback_name_for(node), result.api));
+                append_provider(parse_provider_json(node, fallback_name_for(node)));
             } else {
                 for (auto it = node.begin(); it != node.end(); ++it) {
-                    append_provider(parse_provider_json(it.value(), it.key(), result.api));
+                    append_provider(parse_provider_json(it.value(), it.key()));
                 }
             }
         } else {
@@ -660,14 +670,23 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
             if (!requested_provider.empty()) throw ConfigError("api.provider 指向未知供应商：" + requested_provider);
             active = &result.providers.front();
         }
-        std::string active_model;
+        // 每个供应商是独立 JSON：当前模型只从当前供应商自己的 last_model / models / 自己的 api 快照推导，
+        // 不借用其他供应商或全局默认的模型名。
+        std::string top_model;
         if (api.contains("model")) {
-            if (!api.at("model").is_string() || trim(api.at("model").get<std::string>()).empty()) throw ConfigError("api.model 不能为空。");
-            active_model = trim(api.at("model").get<std::string>());
+            if (!api.at("model").is_string()) throw ConfigError("api.model 必须是字符串。");
+            top_model = trim(api.at("model").get<std::string>());
         }
-        if (active_model.empty()) active_model = trim(active->last_model);
+        const bool top_api_belongs_to_active = requested_provider.empty() || iequals(requested_provider, active->name);
+        std::string active_model = trim(active->last_model);
+        if (active_model.empty() && top_api_belongs_to_active && !top_model.empty()) {
+            bool top_model_is_own = active->models.empty();
+            for (const std::string& item : active->models) {
+                if (iequals(item, top_model)) { top_model_is_own = true; break; }
+            }
+            if (top_model_is_own) active_model = top_model;
+        }
         if (active_model.empty() && !active->models.empty()) active_model = active->models.front();
-        if (active_model.empty()) active_model = "gpt-4o-mini";
         result.api.provider = active->name;
         result.api.model = active_model;
         result.api.base_url = active->base_url;

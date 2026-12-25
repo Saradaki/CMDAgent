@@ -25,12 +25,15 @@ struct ApiConfig {
     std::string resolved_api_key() const;
 };
 
-// 一个模型供应商（OpenAI 兼容接口）。未填写的连接参数继承顶层 api 段的默认值。
+// 一个模型供应商（OpenAI 兼容接口）。每个供应商都是独立的 JSON 配置对象：
+// 连接参数（base_url、API Key / 环境变量、超时等）、预置模型与上次使用的模型都只属于它自己，
+// 不从顶层 api 段或其他供应商继承，也不会借用其他供应商的模型名。
 struct ProviderConfig {
     std::string name;
     std::string base_url;
     std::string api_key;
-    std::string api_key_env = "CMDAGENT_API_KEY";
+    // 仅当 api_key 为空时才读取该环境变量；显式供应商默认不绑定任何环境变量。
+    std::string api_key_env;
     int timeout = 120;
     int max_tokens = 4096;
     std::optional<double> temperature = 0.2;
@@ -141,9 +144,11 @@ struct AppConfig {
     // 切换当前供应商与模型（同步连接参数、记录最近模型与供应商 last_model）。
     void select_model(const std::string& provider, const std::string& model);
     void set_model(const std::string& model);
-    // 切换当前供应商，恢复该供应商上次使用的模型（没有则用预置列表第一个模型）。
+    // 切换当前供应商：只恢复该供应商自己的 last_model / 预置模型；都没有时模型留空，不借用其他供应商的模型。
     void switch_provider(const std::string& name);
-    // 新增一个供应商（校验重名/地址；make_active 时同步设为当前供应商及其模型）。
+    // 激活指定供应商并写入指定模型（model 允许为空，表示该供应商尚未指定模型）。
+    void activate_provider(const std::string& provider_name, const std::string& model);
+    // 新增一个供应商（校验重名/地址；make_active 时同步设为当前供应商，仅使用它自己的模型，不借用其他供应商的模型）。
     void add_provider(ProviderConfig provider, bool make_active);
     // 删除一个供应商（至少保留一个；删除当前供应商时自动切换到剩余第一个，并清理最近模型中的对应条目）。
     void remove_provider(const std::string& name);

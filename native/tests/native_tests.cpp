@@ -795,12 +795,12 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
     AppConfig config = AppConfig::from_json(base / L"multi.json", data);
     check(config.providers.size() == 3 && config.api.provider == "openai" && config.active_model_label() == "[openai] gpt-4o-mini",
           "多供应商加载并统一显示为 [供应商名] 模型名");
-    check(config.api.api_key == "sk-openai" && config.api.api_key_env == "TEST_OPENAI_KEY" && config.api.timeout == 77,
-          "当前供应商连接参数同步到 api");
+    check(config.api.api_key == "sk-openai" && config.api.api_key_env == "TEST_OPENAI_KEY" && config.api.timeout == 120,
+          "当前供应商连接参数同步到 api（timeout 使用该供应商自己的默认值，不继承顶层 api.timeout）");
     check(config.providers[1].base_url == "https://api.deepseek.com/v1", "供应商 base_url 末尾斜杠被规范化");
-    check(config.providers[2].api_key.empty() && config.providers[2].api_key_env == "CMDAGENT_API_KEY",
-          "显式供应商不继承顶层 api_key，但继承其余默认连接参数");
-    check(config.providers[2].timeout == 77, "显式供应商继承顶层 api.timeout 默认值");
+    check(config.providers[2].api_key.empty() && config.providers[2].api_key_env.empty(),
+          "显式供应商不继承顶层 api_key / api_key_env，Key 与环境变量只属于供应商自己");
+    check(config.providers[2].timeout == 120, "显式供应商使用独立默认 timeout，不继承顶层 api.timeout");
     check(config.api.recent_models.size() == 2 && config.api.recent_models[0] == "[openai] gpt-4o-mini" &&
           config.api.recent_models[1] == "[openai] deepseek-chat",
           "recent_models 规范化：丢弃未知供应商、旧裸模型名归入当前供应商、去重并带供应商前缀");
@@ -848,11 +848,28 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
 
     const ApiConfig local_api = config.api_config_for(*config.find_provider("local"), "qwen2.5-max");
     check(local_api.provider == "local" && local_api.base_url == "http://127.0.0.1:11434/v1" && local_api.model == "qwen2.5-max" &&
-          local_api.api_key.empty() && local_api.timeout == 77 && local_api.recent_models.empty(),
-          "api_config_for 为各供应商构造独立连接参数");
+          local_api.api_key.empty() && local_api.timeout == 120 && local_api.recent_models.empty(),
+          "api_config_for 为各供应商构造独立连接参数（不继承顶层 api.timeout）");
     const ApiConfig deepseek_api = config.api_config_for(*config.find_provider("deepseek"));
     check(deepseek_api.provider == "deepseek" && deepseek_api.model == "deepseek-reasoner" && deepseek_api.api_key == "sk-deepseek" &&
           deepseek_api.base_url == "https://api.deepseek.com/v1", "api_config_for 默认使用供应商 last_model");
+
+    // 每个供应商的 API Key 独立：填写了 api_key 就优先用它，环境变量只在 api_key 为空时兜底。
+    set_env(L"TEST_OPENAI_KEY", L"env-key-should-not-win");
+    set_env(L"TEST_ENV_ONLY_KEY", L"env-only-key");
+    const ApiConfig openai_api = config.api_config_for(*config.find_provider("openai"));
+    check(config.find_provider("openai")->resolved_api_key() == "sk-openai" && openai_api.resolved_api_key() == "sk-openai",
+          "供应商填写了 API Key 时优先使用该 Key，不被同名环境变量覆盖");
+    ProviderConfig env_only;
+    env_only.name = "envonly";
+    env_only.base_url = "https://envonly.example/v1";
+    env_only.api_key_env = "TEST_ENV_ONLY_KEY";
+    config.add_provider(env_only, false);
+    check(config.find_provider("envonly")->resolved_api_key() == "env-only-key",
+          "供应商 api_key 留空时才从自己的 api_key_env 环境变量读取 Key");
+    set_env(L"TEST_OPENAI_KEY", L"");
+    set_env(L"TEST_ENV_ONLY_KEY", L"");
+    config.remove_provider("envonly");
 
     config.permissions.mode = PermissionMode::Smart;
     config.permissions.smart_model = "[deepseek] deepseek-reasoner";
@@ -935,6 +952,35 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
     AppConfig alias_loaded = AppConfig::from_json(base / L"model-providers.json", alias_config);
     check(alias_loaded.providers.size() == 2 && alias_loaded.api.provider == "openai" && alias_loaded.find_provider("deepseek") != nullptr,
           "支持 model_providers 别名并保留全部供应商");
+    check(alias_loaded.api.model.empty() && alias_loaded.active_model_label() == "[openai] (未指定模型)",
+          "providers 全部未指定模型时保持空模型，不回退到全局默认 gpt-4o-mini");
+
+    // 新增供应商时没有填写模型：当前模型必须留空，不能借用之前供应商的模型。
+    AppConfig no_model = AppConfig::from_json(base / L"no-model.json", data);
+    ProviderConfig empty_model;
+    empty_model.name = "bare";
+    empty_model.base_url = "https://bare.example/v1";
+    empty_model.api_key = "sk-bare";
+    no_model.add_provider(empty_model, true);
+    check(no_model.api.provider == "bare" && no_model.api.model.empty() && no_model.active_model_label() == "[bare] (未指定模型)" &&
+          no_model.find_provider("bare")->last_model.empty() && no_model.find_provider("bare")->models.empty(),
+          "新增供应商未填写模型时当前模型留空，不借用其他供应商的模型");
+    check(no_model.api.api_key == "sk-bare" && no_model.api.api_key_env.empty(),
+          "新增供应商只使用自己的 API Key 字段，不带入其他供应商的环境变量");
+    check(no_model.api_config_for(*no_model.find_provider("bare")).model.empty(),
+          "api_config_for 对未指定模型的供应商返回空模型");
+    bool bare_in_recent = false;
+    for (const std::string& entry : no_model.api.recent_models) if (entry.starts_with("[bare] ")) bare_in_recent = true;
+    check(!bare_in_recent, "未指定模型的供应商不会写入错误的最近模型");
+    check(no_model.persist(), "未指定模型的供应商配置可持久化");
+    AppConfig no_model_reloaded = load_config(no_model.path);
+    check(no_model_reloaded.providers.size() == 4 && no_model_reloaded.api.provider == "bare" && no_model_reloaded.api.model.empty() &&
+          no_model_reloaded.active_model_label() == "[bare] (未指定模型)" && !no_model_reloaded.api.recent_models.empty() &&
+          no_model_reloaded.api.recent_models.front() != "[bare] (未指定模型)",
+          "重新加载后未指定模型的供应商仍保持空模型，不回退到其他供应商模型");
+    no_model_reloaded.switch_provider("openai");
+    check(no_model_reloaded.api.provider == "openai" && no_model_reloaded.api.model == "gpt-4o-mini",
+          "从空模型供应商切回有模型的供应商正常恢复其自己的模型");
 
     // 在应用内新增、删除、重命名供应商。
     AppConfig manage = AppConfig::from_json(base / L"manage.json", data);
