@@ -126,6 +126,8 @@ bool AppConfig::persist() {
     data["api"]["model"] = api.model;
     data["api"]["recent_models"] = api.recent_models;
     data["permissions"]["always_allow"] = permissions.always_allow;
+    if (!data.contains("ui") || !data.at("ui").is_object()) data["ui"] = json::object();
+    data["ui"]["show_reasoning"] = ui.show_reasoning;
     try {
         return save();
     } catch (const std::exception&) {
@@ -221,6 +223,9 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.skills.paths = skills.value("paths", std::vector<std::string>{"skills"});
     result.skills.max_chars_per_skill = positive_int(skills, "max_chars_per_skill", 16000, "skills.max_chars_per_skill");
     result.skills.max_total_chars = positive_int(skills, "max_total_chars", 40000, "skills.max_total_chars");
+
+    const auto& ui = section(input, "ui");
+    result.ui.show_reasoning = ui.value("show_reasoning", true);
     return result;
 }
 
@@ -331,6 +336,7 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
         {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()}}},
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
         {"session", {{"persist", true}, {"dir", "sessions"}}},
+        {"ui", {{"show_reasoning", true}}},
         {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}}
     };
 }

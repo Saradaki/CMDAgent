@@ -71,6 +71,11 @@ struct SessionConfig {
     std::string dir = "sessions";
 };
 
+struct UiConfig {
+    // 是否在终端展示模型的思考过程（CoT / reasoning）。
+    bool show_reasoning = true;
+};
+
 struct SkillsConfig {
     std::vector<std::string> paths = {"skills"};
     int max_chars_per_skill = 16000;
@@ -89,6 +94,7 @@ struct AppConfig {
     ContextConfig context;
     SessionConfig session;
     SkillsConfig skills;
+    UiConfig ui;
 
     fs::path base_dir() const { return path.parent_path(); }
     fs::path resolve_path(const std::string& value) const;

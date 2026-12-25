@@ -105,6 +105,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(config.agent.max_history_chars == 200000, "默认历史长度上限");
     check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
+    check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
     check(parse_permission_mode("ask") == PermissionMode::Ask && parse_permission_mode("smart") == PermissionMode::Smart &&
           parse_permission_mode("auto") == PermissionMode::Smart && parse_permission_mode("yolo") == PermissionMode::Full &&
           parse_permission_mode("完全") == PermissionMode::Full && parse_permission_mode("智能") == PermissionMode::Smart &&
@@ -116,21 +117,24 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(config.api.recent_models.size() == 2 && config.api.recent_models[0] == "vendor/model-a" && config.api.recent_models[1] == "vendor/model-b",
           "最近模型去重并前插");
     config.permissions.always_allow = {"cmd:whoami"};
+    config.ui.show_reasoning = false;
     check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
     check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 2, "模型与最近模型持久化");
     check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
     check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
+    check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
 
     json legacy = default_config_data(workspace, workspace / L"skills");
     legacy.erase("permissions");
     legacy.erase("context");
     legacy.erase("session");
+    legacy.erase("ui");
     legacy["agent"].erase("max_history_chars");
     legacy["api"].erase("recent_models");
     AppConfig parsed = AppConfig::from_json(base / L"legacy.json", legacy);
     check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
-          parsed.context.files.size() == 2 && parsed.session.persist, "不含新配置段的旧配置保持兼容");
+          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning, "不含新配置段的旧配置保持兼容");
 
     const std::vector<ModelInfo> matched = filter_models({
         {"other-gpt-4o", "vendor"}, {"gpt-4o-mini", "vendor"}, {"claude-sonnet", "vendor"}

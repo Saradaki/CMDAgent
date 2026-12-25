@@ -361,6 +361,7 @@ void render_tool_result(const std::string& name, const std::string& raw_result) 
 
 struct ConsoleRenderer {
     Spinner spinner;
+    bool show_reasoning = true; // 对应配置 ui.show_reasoning：关闭后不展示模型的思考过程
     bool text_open = false;
     bool reasoning_open = false;
     bool anything = false;
@@ -393,6 +394,7 @@ struct ConsoleRenderer {
             close_text();
             spinner.start("思考中");
         } else if (event == "reasoning_delta") {
+            if (!show_reasoning) return; // 关闭展示时忽略思考文本，等待动画继续转
             spinner.stop();
             const std::string text = json_string(data, "text");
             if (text.empty()) return;
@@ -745,6 +747,39 @@ void print_check(AppConfig& config) {
     out_line("配置检查通过；未发起网络请求。");
 }
 
+void clear_screen() {
+    if (!stdout_is_console()) return;
+    // VT：清屏 + 清空回滚缓冲 + 光标回到左上角。
+    out("\x1b[2J\x1b[3J\x1b[H");
+}
+
+// 把一段已保存会话的完整对话记录打印到窗口（用户消息 + 助手正文，跳过 system / tool 消息）。
+void print_conversation_history(const json& messages) {
+    std::size_t turns = 0;
+    out("\n" + dim("──────────────────────── 完整会话记录 ────────────────────────") + "\n");
+    for (const json& message : messages) {
+        if (!message.is_object()) continue;
+        const std::string role = message.value("role", std::string());
+        if (!message.contains("content") || !message.at("content").is_string()) continue;
+        const std::string content = message.at("content").get<std::string>();
+        if (role == "user") {
+            if (trim(content).empty()) continue;
+            ++turns;
+            if (content.starts_with("以下是此前对话的压缩摘要")) {
+                out("\n" + dim("❯ [压缩摘要]") + "\n" + dim(content) + "\n");
+            } else {
+                out("\n" + paint("36", "❯") + " " + content + "\n");
+            }
+        } else if (role == "assistant") {
+            if (trim(content).empty()) continue;
+            ++turns;
+            out("\n" + content + (content.back() == '\n' ? "" : "\n"));
+        }
+    }
+    if (turns == 0) out_line(dim("（这个会话还没有对话内容）"));
+    out_line(dim("──────────────────────── 以上为历史记录，可继续对话 ────────────────────────"));
+}
+
 void print_sessions(const SessionStore& store, const std::string& current_id) {
     const std::vector<SessionInfo> sessions = store.list();
     if (sessions.empty()) {
@@ -797,6 +832,7 @@ const char* repl_help() {
            "  /models [关键词]      分页浏览供应商模型并切换（n 下一页 / p 上一页 / 序号 选择 / /关键词 筛选）\n"
            "  /model [序号|模型ID]  查看当前与最近使用的模型，或切换模型\n"
            "  /mode [ask|smart|full] 查看或切换权限模式\n"
+           "  /reasoning [on|off]   查看或切换思考过程（CoT）是否展示，并写入配置\n"
            "  /permissions [操作]   查看权限规则；clear-session / clear-always / remove <序号>\n"
            "  /add-dir <目录>       把目录加入本次运行的授权工作区（读写）\n"
            "  /sessions             列出已保存的会话\n"
@@ -826,6 +862,8 @@ const char* usage_text() {
            "  --config <文件>        指定配置文件（默认 %APPDATA%\\CMDAgent\\Data\\native-config.json）\n"
            "  --mode <模式>          权限模式：ask（询问，默认）| smart（智能审批）| full（完全权限）\n"
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
+           "  --reasoning <on|off>   是否展示模型的思考过程（CoT），默认取配置 ui.show_reasoning\n"
+           "  --no-reasoning         等同 --reasoning off\n"
            "  --add-dir <目录>       额外授权一个工作区目录（可重复，仅本次运行）\n"
            "  --continue, -c         继续当前目录最近的会话\n"
            "  --resume <编号|ID>     恢复指定会话\n"
@@ -855,6 +893,7 @@ struct Options {
     bool no_color = false;
     bool continue_latest = false;
     std::optional<PermissionMode> mode;
+    std::optional<bool> show_reasoning;
     std::vector<std::string> add_dirs;
     std::string resume_id;
     int limit = 0;
@@ -893,6 +932,12 @@ Options parse_options(const std::vector<std::string>& arguments) {
             if (!parsed.has_value()) throw ConfigError("--mode 仅支持 ask、smart 或 full。");
             options.mode = *parsed;
         } else if (item == "--yolo" || item == "--dangerously-skip-permissions" || item == "--full-access") options.mode = PermissionMode::Full;
+        else if (item == "--reasoning" || item == "--show-reasoning" || item == "--cot") {
+            const std::string value = lower_ascii(trim(next(index, "--reasoning")));
+            if (value == "on" || value == "show" || value == "yes" || value == "true" || value == "1") options.show_reasoning = true;
+            else if (value == "off" || value == "hide" || value == "no" || value == "false" || value == "0") options.show_reasoning = false;
+            else throw ConfigError("--reasoning 仅支持 on 或 off。");
+        } else if (item == "--no-reasoning" || item == "--hide-reasoning") options.show_reasoning = false;
         else if (item == "--add-dir") options.add_dirs.push_back(next(index, "--add-dir"));
         else if (item == "--workspace") options.workspace = next(index, "--workspace");
         else if (item == "--base-url") options.base_url = next(index, "--base-url");
@@ -923,6 +968,12 @@ std::string unique_session_id(const SessionStore& store) {
 
 bool save_session(const AppConfig& config, const SessionStore& store, const std::string& session_id, const Agent& agent, const WorkspaceManager& workspace) {
     if (!config.session.persist || session_id.empty()) return false;
+    // 没有任何用户消息的空会话不落盘，避免污染 /sessions 列表和 --continue 的结果。
+    bool has_user_message = false;
+    for (const json& message : agent.messages()) {
+        if (message.is_object() && message.value("role", std::string()) == "user") { has_user_message = true; break; }
+    }
+    if (!has_user_message) return false;
     return store.save(session_id, agent.messages(), config.api.model, workspace.primary_root().path);
 }
 
@@ -948,6 +999,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
     }
     auto client = std::make_shared<OpenAIClient>(config.api);
     ConsoleRenderer renderer;
+    renderer.show_reasoning = config.ui.show_reasoning;
     PermissionManager permissions(config, console_approver(config, options.non_interactive || !stdin_is_console()), client,
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
@@ -974,14 +1026,21 @@ int repl(AppConfig& config, const ReplOptions& options) {
         else out_line(yellow("没有可继续的历史会话，已开始新会话。"));
     }
 
-    // 欢迎横幅
-    out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.api.model) + "  " +
-        dim("权限 ") + (permissions.mode() == PermissionMode::Full ? red(std::string(permission_mode_name(permissions.mode()))) : yellow(std::string(permission_mode_name(permissions.mode())))) +
-        "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
-    out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个") + "\n");
-    if (config.api.resolved_api_key().empty()) out_line(yellow("提示：") + "尚未配置 API Key，输入 /setup 快速设置（或设置环境变量 " + config.api.api_key_env + "）。");
-    out_line(dim("直接输入任务开始；/help 查看命令；/mode 切换权限模式；/exit 退出。"));
-    if (permissions.mode() == PermissionMode::Full) out_line(yellow("⚠ 当前为完全权限模式（full）：所有命令与路径访问都会直接执行，不再询问。"));
+    // 欢迎横幅（载入会话 / 新会话后也会重新打印）
+    auto print_banner = [&]() {
+        out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.api.model) + "  " +
+            dim("权限 ") + (permissions.mode() == PermissionMode::Full ? red(std::string(permission_mode_name(permissions.mode()))) : yellow(std::string(permission_mode_name(permissions.mode())))) +
+            "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
+        out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · 思考过程 ") +
+            (renderer.show_reasoning ? green("展示") : dim("不展示")) + "\n");
+        if (config.api.resolved_api_key().empty()) out_line(yellow("提示：") + "尚未配置 API Key，输入 /setup 快速设置（或设置环境变量 " + config.api.api_key_env + "）。");
+        out_line(dim("直接输入任务开始；/help 查看命令；/mode 切换权限模式；/exit 退出。"));
+        if (permissions.mode() == PermissionMode::Full) out_line(yellow("⚠ 当前为完全权限模式（full）：所有命令与路径访问都会直接执行，不再询问。"));
+    };
+    // 载入已有会话（--resume / --continue / /resume）：先清屏，再带完整聊天记录进入。
+    if (resumed) clear_screen();
+    print_banner();
+    if (resumed) print_conversation_history(agent.messages());
 
     auto handle_command = [&](const std::string& input, std::string& pending_task) -> bool {
         std::string command = input;
@@ -1009,6 +1068,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             out_line("会话目录：" + session_dir_text(config));
             out_line("配置文件：" + path_text(config.path));
+            out_line(std::string("思考过程显示：") + (renderer.show_reasoning ? "展示（on）" : "不展示（off）") + dim(" · 用 /reasoning on|off 切换"));
             return true;
         }
         if (command == "/clear" || command == "/reset" || command == "/new") {
@@ -1016,6 +1076,9 @@ int repl(AppConfig& config, const ReplOptions& options) {
             agent.reset_usage();
             session_id = unique_session_id(store);
             resumed = false;
+            renderer.begin_turn();
+            clear_screen();
+            print_banner();
             out_line(green("✓ ") + "已开始新会话（对话历史已清空），Skill 与项目上下文保留。");
             return true;
         }
@@ -1040,10 +1103,31 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (!info.has_value()) { out_line(red("未找到会话：") + argument); return true; }
             if (load_session(info->id)) {
                 resumed = true;
-                out_line(green("✓ ") + "已载入会话 " + bold(info->id) + dim(" · " + info->title + " · " + std::to_string(agent.messages().size() - 1) + " 条消息"));
+                renderer.begin_turn();
+                clear_screen();
+                print_banner();
+                print_conversation_history(agent.messages());
             } else {
                 out_line(red("无法载入会话：") + argument);
             }
+            return true;
+        }
+        if (command == "/reasoning" || command == "/thinking" || command == "/cot") {
+            if (argument.empty()) {
+                out_line("思考过程（CoT）显示：" + bold(renderer.show_reasoning ? "on（展示）" : "off（不展示）"));
+                out_line(dim("  使用 /reasoning on|off 切换；设置会写入配置 ui.show_reasoning，下次启动继续生效。"));
+                return true;
+            }
+            const std::string value = lower_ascii(argument);
+            bool enabled = true;
+            if (value == "on" || value == "show" || value == "yes" || value == "true" || value == "1") enabled = true;
+            else if (value == "off" || value == "hide" || value == "no" || value == "false" || value == "0") enabled = false;
+            else { out_line(red("用法：/reasoning on|off")); return true; }
+            config.ui.show_reasoning = enabled;
+            renderer.show_reasoning = enabled;
+            const bool saved = config.persist();
+            out_line(green("✓ ") + "思考过程显示已" + (enabled ? "开启（展示）" : "关闭（不展示）") +
+                     dim(saved ? "，已写入配置" : "，但写入配置失败（仅本次运行生效）"));
             return true;
         }
         if (command == "/model") {
@@ -1252,6 +1336,7 @@ int run_task_command(AppConfig& config, const Options& options) {
     SkillManager skills(config);
     auto client = std::make_shared<OpenAIClient>(config.api);
     ConsoleRenderer renderer;
+    renderer.show_reasoning = config.ui.show_reasoning;
     PermissionManager permissions(config, console_approver(config, options.non_interactive || !stdin_is_console()), client,
                                   [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); });
     if (options.mode.has_value()) permissions.set_mode(*options.mode);
@@ -1358,6 +1443,7 @@ int run_cli(const std::vector<std::string>& arguments) {
     }
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);
+    if (options.show_reasoning.has_value()) config.ui.show_reasoning = *options.show_reasoning;
     if (options.command == "models") return models_command(config, options);
     if (options.command == "skills") { print_skills(config); return 0; }
     if (options.command == "check") { print_check(config); return 0; }

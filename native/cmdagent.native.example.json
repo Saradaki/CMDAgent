@@ -36,6 +36,9 @@
     "persist": true,
     "dir": "sessions"
   },
+  "ui": {
+    "show_reasoning": true
+  },
   "commands": {
     "default_shell": "cmd",
     "allowed_shells": ["cmd", "powershell"],

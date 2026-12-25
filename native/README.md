@@ -66,9 +66,10 @@ CMDAgent skills | check | window   其它子命令
 | `--config <文件>` | 指定配置文件（默认 `%APPDATA%\CMDAgent\Data\native-config.json`） |
 | `--mode <ask\|smart\|full>` | 权限模式（默认取配置 `permissions.mode`，缺省为 `ask`） |
 | `--yolo` | 等同 `--mode full`，跳过所有审批 |
+| `--reasoning <on\|off>` | 是否展示模型思考过程（CoT），默认取配置 `ui.show_reasoning`（缺省 `on`）；`--no-reasoning` 等同 `off` |
 | `--add-dir <目录>` | 额外授权一个工作区目录（可重复，仅本次运行） |
-| `--continue`, `-c` | 继续当前目录最近的会话 |
-| `--resume <编号\|ID>` | 恢复指定会话 |
+| `--continue`, `-c` | 继续当前目录最近的会话（清屏并展示完整聊天记录后继续） |
+| `--resume <编号\|ID>` | 恢复指定会话（清屏并展示完整聊天记录后继续） |
 | `--max-iterations <N>` | `run` 模式覆盖本轮最大迭代次数 |
 | `--non-interactive` | 自动拒绝需要授权的操作（适合脚本/管道） |
 | `--no-color` | 关闭彩色输出 |
@@ -81,11 +82,12 @@ CMDAgent skills | check | window   其它子命令
 /models [关键词]           分页浏览并切换供应商模型
 /model [序号|模型ID]       查看/切换最近使用的模型
 /mode [ask|smart|full]     查看/切换权限模式
+/reasoning [on|off]        查看/切换思考过程（CoT）是否展示，并写入配置
 /permissions [操作]        查看规则；clear-session / clear-always / remove <序号>
 /add-dir <目录>            临时追加读写工作区
 /sessions                  列出已保存会话
-/resume <编号|ID>          载入会话
-/new | /clear              开始新会话
+/resume <编号|ID>          清屏并载入会话，打印完整聊天记录后继续
+/new | /clear              清屏并开始新会话
 /history                   查看当前会话的用户消息
 /compact [要求]            把当前对话压缩成摘要
 /init                      让模型分析项目并生成 CMDAGENT.md
@@ -122,11 +124,14 @@ CMDAgent skills | check | window   其它子命令
   "agent": { "max_history_chars": 200000 },
   "permissions": { "mode": "ask", "smart_model": "", "always_allow": [] },
   "context": { "files": ["CMDAGENT.md", "AGENTS.md"], "max_file_chars": 8000 },
-  "session": { "persist": true, "dir": "sessions" }
+  "session": { "persist": true, "dir": "sessions" },
+  "ui": { "show_reasoning": true }
 }
 ```
 
-缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。
+缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。`ui.show_reasoning` 控制是否在终端展示思考过程（`true` 展示 / `false` 不展示）；也可以用 `--reasoning on|off` 临时覆盖，或在会话里用 `/reasoning on|off` 切换并写回配置。
+
+载入已有会话（`--continue` / `--resume` / `/resume`）时会先清屏（`ESC[2J` + 清回滚缓冲），重新打印横幅，再把该会话的完整聊天记录（全部用户消息与助手回复正文）输出到窗口后继续对话；`/new`、`/clear` 同样会清屏后开始新会话。
 
 ## 数据与临时文件目录
 
