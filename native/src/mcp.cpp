@@ -326,7 +326,7 @@ struct McpManager::Impl {
         const json params = {
             {"protocolVersion", "2025-06-18"},
             {"capabilities", json::object()},
-            {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.3.2"}}}
+            {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.3.3"}}}
         };
         const json message = {{"jsonrpc", "2.0"}, {"id", id}, {"method", "initialize"}, {"params", params}};
         const json result = http_exchange(state, message, "initialize", timeout_ms, false);
@@ -681,7 +681,7 @@ struct McpManager::Impl {
             const json init_params = {
                 {"protocolVersion", http_transport ? "2025-06-18" : "2024-11-05"},
                 {"capabilities", json::object()},
-                {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.3.2"}}}
+                {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.3.3"}}}
             };
             send_request(state, "initialize", init_params, timeout_ms);
             send_notification(state, "notifications/initialized");

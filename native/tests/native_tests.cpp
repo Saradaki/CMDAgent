@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 
 #include "cmdagent/agent.hpp"
+#include "cmdagent/cli.hpp"
 #include "cmdagent/client.hpp"
 #include "cmdagent/config.hpp"
 #include "cmdagent/executor.hpp"
@@ -1695,6 +1696,61 @@ TestEnv make_env() {
     return env;
 }
 
+std::wstring decode_base64_utf16le(const std::wstring& encoded) {
+    static const std::wstring alphabet = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::vector<unsigned char> bytes;
+    unsigned int accumulator = 0;
+    int bits = 0;
+    for (wchar_t ch : encoded) {
+        if (ch == L'=') break;
+        const std::size_t index = alphabet.find(ch);
+        if (index == std::wstring::npos) break;
+        accumulator = (accumulator << 6) | static_cast<unsigned int>(index);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes.push_back(static_cast<unsigned char>((accumulator >> bits) & 0xFFu));
+        }
+    }
+    std::wstring decoded;
+    for (std::size_t i = 0; i + 1 < bytes.size(); i += 2) {
+        decoded.push_back(static_cast<wchar_t>(bytes[i] | (static_cast<unsigned int>(bytes[i + 1]) << 8)));
+    }
+    return decoded;
+}
+
+void test_bootstrap_window_launch() {
+    const fs::path wt = L"C:\\Program Files\\Windows Terminal\\wt.exe";
+    const fs::path shell = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const fs::path exe = L"D:\\Test Dir;X\\O'Brien\\CMDAgent.exe";
+    const fs::path cfg = L"D:\\Test Dir;X\\O'Brien\\Data\\native-config.json";
+    const fs::path dir = L"D:\\Test Dir;X\\work space";
+    const fs::path home = L"D:\\Test Dir;X\\O'Brien";
+    const std::wstring command = build_windows_terminal_command_line(wt, shell, exe, cfg, dir, home);
+    check(command.find(L"\"C:\\Program Files\\Windows Terminal\\wt.exe\" -w new new-tab --title CMDAgent ") == 0,
+          "双击启动优先构造 Windows Terminal 新窗口命令");
+    check(command.find(L"\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoExit -EncodedCommand ") != std::wstring::npos,
+          "Windows Terminal 中使用 PowerShell -NoExit 保持窗口");
+    const std::wstring marker = L"-EncodedCommand ";
+    const std::size_t pos = command.find(marker);
+    check(pos != std::wstring::npos, "Windows Terminal 命令包含 EncodedCommand");
+    if (pos != std::wstring::npos) {
+        const std::wstring encoded = command.substr(pos + marker.size());
+        check(encoded.find(L' ') == std::wstring::npos && encoded.find(L';') == std::wstring::npos,
+              "编码后的脚本不包含会被 wt 解析的空格或分号");
+        const std::wstring script = decode_base64_utf16le(encoded);
+        check(script.find(L"$env:CMDAGENT_HOME = 'D:\\Test Dir;X\\O''Brien'") != std::wstring::npos,
+              "编码脚本保留主目录并转义单引号");
+        check(script.find(L"Set-Location -LiteralPath 'D:\\Test Dir;X\\work space'") != std::wstring::npos,
+              "编码脚本切换到工作区目录");
+        check(script.find(L"& 'D:\\Test Dir;X\\O''Brien\\CMDAgent.exe' --no-bootstrap --config 'D:\\Test Dir;X\\O''Brien\\Data\\native-config.json'") != std::wstring::npos,
+              "编码脚本以 --no-bootstrap 与显式配置启动客户端");
+    }
+    const std::wstring fallback = build_windows_terminal_command_line(L"wt.exe", L"pwsh.exe", L"a b\\CMDAgent.exe", L"a b\\cfg.json", L"a b", L"a b");
+    check(fallback.find(L"\"wt.exe\" -w new new-tab --title CMDAgent \"pwsh.exe\" -NoLogo -NoExit -EncodedCommand ") == 0,
+          "Windows Terminal 命令也兼容 pwsh 与空格路径");
+}
+
 } // namespace
 } // namespace cmdagent
 
@@ -1763,6 +1819,9 @@ int main() {
     });
     cmdagent::run_test("prompts and runtime", [&] {
         cmdagent::test_prompts_and_runtime();
+    });
+    cmdagent::run_test("bootstrap window launch", [&] {
+        cmdagent::test_bootstrap_window_launch();
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

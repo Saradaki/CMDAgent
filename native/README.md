@@ -4,9 +4,15 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.3.3 更新（修复首次直接启动打开独立 PowerShell 而非 Windows Terminal）
+
+- **双击 / 直接启动优先进入 Windows Terminal**：修复 0.3.2 初次打开时直接弹出独立 Windows PowerShell（conhost）窗口的问题。检测到系统已安装 Windows Terminal（`wt.exe`，含 `%LOCALAPPDATA%\Microsoft\WindowsApps` 应用执行别名）时，直接以 `wt.exe -w new new-tab --title CMDAgent` 新建 Windows Terminal 窗口，并在其中运行 PowerShell（`-NoLogo -NoExit`）承载 CMDAgent；`/window` 与 `window` 子命令复用同一逻辑。
+- **特殊路径健壮性**：传给 Windows Terminal 的启动脚本使用 PowerShell `-EncodedCommand`（UTF-16LE Base64）传递，软件路径、配置路径、工作区或 CMDAGENT_HOME 含空格、单引号、分号、中文时不会被 `wt.exe` 的命令行分号规则拆坏；脚本显式设置 `CMDAGENT_HOME`、切换工作目录并以 `--no-bootstrap --config` 启动客户端。
+- **兼容回退**：Windows 10 等未安装 Windows Terminal 的机器自动回退到原有 Windows PowerShell 5.1 / PowerShell 7 新控制台窗口（仍优先于 cmd）；若 `wt.exe` 启动失败也会继续回退，不会打不开客户端。从已有的 PowerShell / CMD / Windows Terminal 标签页启动时仍直接在当前窗口内运行；`--no-bootstrap` 与 `CMDAGENT_NO_BOOTSTRAP=1` 行为不变。
+
 ## 0.3.2 更新（版权许可、首次启动 EULA 与原生 Windows 能力强化）
 
-- **CMD / PowerShell 自动编写并执行**：模型通过 `run_command` 工具直接写 CMD 或 Windows PowerShell 命令并自行执行，强制指定 `shell: "cmd"` 或 `shell: "powershell"`（PowerShell 5.1 绝对路径），实时返回退出码、stdout、stderr、耗时；支持超时、Ctrl+C 立即取消、工作区边界与风险权限检查。用户也可用 `!<命令>` 本地直达执行。本程序本身是原生 C++/Win32 可执行文件，直接运行在 Windows Terminal / PowerShell / CMD 控制台里（双击时由轻量 PowerShell 窗口承载），不依赖 .NET / Node / Python 运行时，HTTP 通过系统 WinHTTP 直连；系统提示词明确要求查询 Windows 状态或执行系统操作时直接写 CMD / PowerShell，不绕道 Python。
+- **CMD / PowerShell 自动编写并执行**：模型通过 `run_command` 工具直接写 CMD 或 Windows PowerShell 命令并自行执行，强制指定 `shell: "cmd"` 或 `shell: "powershell"`（PowerShell 5.1 绝对路径），实时返回退出码、stdout、stderr、耗时；支持超时、Ctrl+C 立即取消、工作区边界与风险权限检查。用户也可用 `!<命令>` 本地直达执行。本程序本身是原生 C++/Win32 可执行文件，直接运行在 Windows Terminal / PowerShell / CMD 控制台里（双击时优先由 Windows Terminal 窗口承载，未安装 Windows Terminal 时回退为 PowerShell 窗口），不依赖 .NET / Node / Python 运行时，HTTP 通过系统 WinHTTP 直连；系统提示词明确要求查询 Windows 状态或执行系统操作时直接写 CMD / PowerShell，不绕道 Python。
 - **原生 Windows 特性展示**：欢迎横幅新增“内核：原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”说明，`--help` 与 `--version` 标明原生 Win32、作者与 MIT 许可。
 - **版权与 MIT 许可证**：新增 `LICENSE`（软件目录、`native\` 与仓库根目录各一份），版权署名 **Saradiki**；`--version`、`--help`、欢迎横幅、README 与 EULA 均包含版权声明。
 - **首次启动 EULA**：首次运行显示《CMDAgent 最终用户许可协议（EULA 1.0）》，须输入“同意”或 `AGREE` 接受（交互终端）；接受记录保存在 `Data\eula.json`，`/clear-data` 清空用户数据后会重新要求接受。EULA 包含三项声明：① 使用用途不得违反中华人民共和国法律及所在地法律法规；② 用户知道本软件是个人开源玩具，不能替代成熟的 CLI Agent；③ 用户因自身不当操作导致的误操作/数据损失，或 API Key 泄露、账号损失与费用，均与作者 Saradiki 无关，由用户自行承担。非交互/自动化首次运行需显式传入 `--accept-eula`（表示已阅读并同意）或先在交互终端接受一次；未接受会打印协议并以退出码 3 退出。

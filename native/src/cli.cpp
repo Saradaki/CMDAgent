@@ -25,7 +25,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.3.2";
+const char* kVersion = "0.3.3";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -2085,7 +2085,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.3.2 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+    return "CMDAgent Native 0.3.3 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
