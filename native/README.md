@@ -6,7 +6,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 ## 0.3.0 新增与改进
 
 - **随时打断 Agent**：新增基于异步 WinHTTP 的可取消 HTTP 请求层（`src/http.cpp`），等待模型流式输出、拉取模型列表、智能审批、MCP（stdio 与 Streamable HTTP）以及本地命令执行期间按 `Ctrl+C` 都能立即取消当前任务并回到输入行；取消时会自动补齐未完成的 tool 消息，保证会话历史仍符合供应商格式，可以继续对话；不会退出程序（在空输入行按 `Ctrl+C` 才退出；任务中连按两次强制退出）。
-- **MCP Streamable HTTP（含 HTTPS）**：MCP 客户端新增 Streamable HTTP 传输（MCP 2025-03-26 / 2025-06-18 / 2025-11-25 会话模式）：`POST` + `Accept: application/json, text/event-stream`，支持 JSON 与 SSE 响应、`Mcp-Session-Id` 会话、`MCP-Protocol-Version` 请求头、初始化握手、服务端通知跳过、收到 HTTP 404 自动重新 `initialize` 并重试一次、停止时 `DELETE` 结束会话；`headers` 可配置 `Authorization: Bearer ...` 等鉴权头；HTTPS 走 WinHTTP 系统 TLS 校验（不会跳过证书校验）。配置或 `/mcp add --url <URL>` 即可使用，stdio 方式完全兼容。
+- **MCP Streamable HTTP（含 HTTPS）与快速添加向导**：MCP 客户端新增 Streamable HTTP 传输（MCP 2025-03-26 / 2025-06-18 / 2025-11-25 会话模式）：`POST` + `Accept: application/json, text/event-stream`，支持 JSON 与 SSE 响应、`Mcp-Session-Id` 会话、`MCP-Protocol-Version` 请求头、初始化握手、服务端通知跳过、收到 HTTP 404 自动重新 `initialize` 并重试一次、停止时 `DELETE` 结束会话；`headers` 可配置 `Authorization: Bearer ...` 等鉴权头；HTTPS 走 WinHTTP 系统 TLS 校验（不会跳过证书校验）。**添加 MCP 更简单**：直接输入 `/mcp add` 进入逐项提问的快速向导——按提示回答名称、连接方式（HTTP 远程服务只需填一个 URL；本地 stdio 只需填启动命令，可顺便配置工作目录、环境变量、超时），请求头/环境变量逐个添加且摘要中隐藏值，确认后自动保存并连接测试；`/mcp add <名称>` 可预填名称。熟悉命令行的用户仍可使用 `/mcp add <名称> --url <URL> --header "K: V"` 或 `/mcp add <名称> <命令> [参数...]` 一行写法，stdio 方式完全兼容。
 - **内置 Python 3.15**：软件目录下 `Python\` 随包分发官方 Python 3.15.3（32 位，含 pip、ssl、sqlite3 等标准库）。启动命令时自动把 `<软件目录>\Python` 与 `Scripts` 放到 `PATH` 最前，并设置 `CMDAGENT_PYTHON`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`；模型和用户都能直接运行 `python`。`doctor` 会探测并显示内置解释器版本与位数。
 - **约束模型不过度依赖 Python**：系统提示词（`Promot\system.md`）明确要求优先使用内置文件工具与 cmd / PowerShell，仅复杂数据计算、脚本处理或用户明确要求时才用 Python，并优先使用内置解释器与标准库。
 - **输出更适合 Windows 终端**：系统提示词要求除 Markdown 管道表格外全部使用纯文本加换行（不输出 `#` 标题、`**加粗**`、代码围栏、反引号、Markdown 列表），因为 PowerShell / cmd 不渲染 Markdown。
@@ -132,10 +132,12 @@ CMDAgent skills | check | window   其它子命令
 /prompt [reload]           查看/重新加载可编辑提示词目录 Promot（system.md 等）
 /mcp [list]                查看 MCP 服务状态（显示 [HTTP] / [stdio] 徽标）
 /mcp tools [服务名]        列出已连接 MCP 工具
+/mcp add                    快速添加向导：逐项输入名称、连接方式（HTTP URL 或本地 stdio 命令）、请求头/环境变量、超时，确认后自动保存并连接
+/mcp add <名称>             带名称进入快速添加向导
 /mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]
-                           添加并保存 stdio MCP 服务，尝试启动连接
+                           高级用法：一行添加并保存 stdio MCP 服务，尝试启动连接
 /mcp add <名称> --url <URL> [--header "名: 值"] [--transport http|stdio] [--timeout 秒] [--disabled]
-                           添加并保存 Streamable HTTP / HTTPS MCP 服务（可配 Authorization 等请求头）
+                           高级用法：一行添加 Streamable HTTP / HTTPS MCP 服务（可配 Authorization 等请求头）
 /mcp remove <名称>         删除 MCP 服务
 /mcp enable|disable <名称> 启用/禁用 MCP 服务
 /mcp restart [名称]        重启指定或全部已启用 MCP 服务
@@ -291,6 +293,7 @@ MCP 服务支持两种传输：
 | `Temp\` | 临时文件：保存配置、保存会话、写入/编辑工作区文件时用于原子替换的暂存文件（`GetTempFileNameW` 生成），替换完成后立即清理，启动时自动确保目录存在 |
 | `Promot\` | 可自由编辑的提示词模板：`system.md`、`smart_approval.md`、`compact.md`、`README.md`（位于软件目录下，与 `Data`、`Temp` 同级；缺失时自动生成默认模板，不覆盖已有修改；`/clear-data` 不会删除它） |
 | `Python\` | 随软件分发的内置 Python 3.15.3 运行时（32 位，含 pip 与标准库）；固定按可执行文件所在目录查找，不受 `CMDAGENT_HOME` 影响，`/clear-data` 不会删除它 |
+| `..\qa\` | QA 测试辅助脚本（`mock_server.py` 模拟模型 API 与 HTTP MCP，`mock_mcp_stdio.py` 模拟 stdio MCP）；不参与正常运行 |
 
 配置目录、提示词目录与临时目录都位于 `CMDAGENT_HOME`（默认即软件目录）；内置 Python 是软件运行时而非用户数据，始终位于 `CMDAgent.exe` 同级的 `Python\`。
 
@@ -303,6 +306,8 @@ MCP 服务支持两种传输：
 3. 第 3 层（英语打字确认）：完整输入大写英文短语 `DELETE ALL USER DATA`。
 
 任何一层取消或短语不完全匹配都不会删除任何数据；三层全部通过后会删除并重建空的 `Data\`、`Temp\` 目录，然后立即退出程序（下次启动重新生成默认配置）。
+
+完整测试步骤、用例表、通过标准与模拟服务使用方法见 **[QA.md](QA.md)**（配套测试夹具在 `native\qa\`）。
 
 ## 内置 Python 与运行环境
 

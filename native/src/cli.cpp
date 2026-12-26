@@ -7,6 +7,7 @@
 #include <ctime>
 #include <cwctype>
 #include <future>
+#include <optional>
 
 #include "cmdagent/agent.hpp"
 #include "cmdagent/mcp.hpp"
@@ -2255,6 +2256,255 @@ std::string strip_outer_quotes(const std::string& raw) {
     return value;
 }
 
+// 交互式 MCP 快速添加向导：一次只问一个问题，留空使用默认值，适合不熟悉命令行参数的用户。
+std::optional<McpServerConfig> prompt_mcp_add_wizard(const McpManager& mcp, const fs::path& default_cwd, const std::string& initial_name) {
+    out_line(bold("MCP 快速添加向导") + dim("（按提示逐项输入；留空使用默认值；输入 :cancel 可随时取消）"));
+    auto read = [&](const std::string& prompt, std::string& value) -> bool {
+        if (!prompt_line(prompt, value)) {
+            out_line();
+            out_line(dim("输入已结束，已取消添加。"));
+            return false;
+        }
+        value = trim(value);
+        if (iequals(value, ":cancel") || iequals(value, ":q")) {
+            out_line(dim("已取消添加，未保存任何配置。"));
+            return false;
+        }
+        return true;
+    };
+    auto existing_server = [&](const std::string& name) {
+        for (const McpServerStatus& item : mcp.statuses()) {
+            if (iequals(item.name, name)) return true;
+        }
+        return false;
+    };
+
+    McpServerConfig server;
+    server.timeout = 30;
+    std::string input;
+
+    out_line(dim("第 1 步 · 服务名称"));
+    out_line(dim("  用于显示工具名：mcp__<服务名>__<工具名>；建议只用英文、数字、短横线或下划线。"));
+    std::string candidate_name = trim(initial_name);
+    for (;;) {
+        if (!candidate_name.empty()) {
+            input = candidate_name;
+            candidate_name.clear();
+            out_line(dim("  服务名称：") + input);
+        } else if (!read(cyan("MCP 名称> "), input)) {
+            return std::nullopt;
+        }
+        if (input.empty())         { out_line(yellow("名称不能为空，请重新输入。")); continue; }
+        if (input.find_first_of(" \t\r\n/\\") != std::string::npos) {
+            out_line(yellow("名称不能包含空格、斜杠或反斜杠，请重新输入。"));
+            continue;
+        }
+        if (existing_server(input)) {
+            out_line(yellow("已存在同名 MCP 服务：" + input + "。请换一个名称，或先执行 /mcp remove " + input + " 删除旧服务。"));
+            continue;
+        }
+        server.name = input;
+        break;
+    }
+
+    out_line(dim("第 2 步 · 连接方式"));
+    out_line("  " + cyan("1") + "  HTTP / HTTPS 远程服务（推荐：只要填一个 URL，不需要本机安装 Node.js 或 Python）");
+    out_line("  " + cyan("2") + "  本地 stdio 命令（用 npx、python 等启动本机 MCP 服务）");
+    for (;;) {
+        if (!read(cyan("请选择连接方式 [1/2，回车默认 1]> "), input)) return std::nullopt;
+        const std::string choice = lower_ascii(input);
+        if (choice.empty() || choice == "1" || choice == "http" || choice == "https") {
+            server.transport = "http";
+            break;
+        }
+        if (choice == "2" || choice == "stdio") {
+            server.transport = "stdio";
+            break;
+        }
+        out_line(yellow("请输入 1 或 2。"));
+    }
+
+    if (server.transport == "http") {
+        out_line(dim("第 3 步 · 服务地址"));
+        out_line(dim("  例如 https://example.com/mcp 或本机 http://127.0.0.1:8765/mcp（以 /mcp 结尾很常见）。"));
+        for (;;) {
+            if (!read(cyan("MCP URL> "), input)) return std::nullopt;
+            input = strip_outer_quotes(input);
+            const std::string lower = lower_ascii(input);
+            if (!lower.starts_with("http://") && !lower.starts_with("https://")) {
+                out_line(yellow("地址必须以 http:// 或 https:// 开头，请重新输入。"));
+                continue;
+            }
+            if (input.find_first_of(" \t\r\n") != std::string::npos) {
+                out_line(yellow("地址中不能包含空格或换行，请重新输入。"));
+                continue;
+            }
+            server.url = input;
+            break;
+        }
+        out_line(dim("第 4 步 · 认证请求头（可选）"));
+        out_line(dim("  需要 API Key 的服务通常填 Authorization，值形如 Bearer sk-xxx；不需要认证就直接回车。"));
+        bool want_headers = false;
+        for (;;) {
+            if (!read(cyan("是否需要添加请求头？[y/N]> "), input)) return std::nullopt;
+            if (input.empty() || iequals(input, "n") || iequals(input, "no")) { want_headers = false; break; }
+            if (iequals(input, "y") || iequals(input, "yes")) { want_headers = true; break; }
+            out_line(yellow("请输入 y 或 n。"));
+        }
+        if (want_headers) {
+            out_line(dim("  逐个添加请求头：先输入名称，再输入值；名称直接回车表示结束。也可以一次输入 “名称: 值”。"));
+            for (;;) {
+                if (!read(cyan("请求头名称（直接回车结束）> "), input)) return std::nullopt;
+                if (input.empty()) break;
+                std::string header_name;
+                std::string header_value;
+                const std::size_t colon = input.find(':');
+                if (colon != std::string::npos) {
+                    header_name = trim(input.substr(0, colon));
+                    header_value = trim(input.substr(colon + 1));
+                    if (header_name.empty()) { out_line(yellow("请求头名称不能为空。")); continue; }
+                    if (header_value.empty() && !read(cyan("请求头的值> "), header_value)) return std::nullopt;
+                } else {
+                    header_name = input;
+                    if (header_name.find_first_of(" \t") != std::string::npos) {
+                        out_line(yellow("请求头名称不能包含空格；如果要一次输入名称和值，请用 “名称: 值” 格式。"));
+                        continue;
+                    }
+                    if (!read(cyan("请求头的值> "), header_value)) return std::nullopt;
+                }
+                if (header_name.find_first_of("\r\n") != std::string::npos || header_value.find_first_of("\r\n") != std::string::npos) {
+                    out_line(yellow("请求头名称和值不能包含换行符。"));
+                    continue;
+                }
+                server.headers[header_name] = header_value;
+                out_line(green("  ✓ ") + "已添加请求头：" + header_name);
+            }
+        }
+        out_line(dim("第 5 步 · 超时时间"));
+    } else {
+        out_line(dim("第 3 步 · 启动命令"));
+        out_line(dim("  把命令和参数写在一行，例如：npx -y @modelcontextprotocol/server-filesystem \"C:\\Users\\你的名字\\Documents\""));
+        out_line(dim("  路径含空格请用双引号包住；使用 npx 需要本机已安装 Node.js。"));
+        for (;;) {
+            if (!read(cyan("启动命令> "), input)) return std::nullopt;
+            bool words_ok = true;
+            std::vector<std::string> words = split_shell_words(input, &words_ok);
+            if (!words_ok) { out_line(yellow("引号没有配对，请重新输入。")); continue; }
+            if (words.empty()) { out_line(yellow("启动命令不能为空，请重新输入。")); continue; }
+            server.command = strip_outer_quotes(words.front());
+            server.args.assign(words.begin() + 1, words.end());
+            break;
+        }
+        out_line(dim("第 4 步 · 工作目录（可选）"));
+        out_line(dim("  直接回车使用当前主工作区：" + path_text(default_cwd)));
+        if (!read(cyan("工作目录> "), input)) return std::nullopt;
+        if (!input.empty()) server.cwd = strip_outer_quotes(input);
+
+        out_line(dim("第 5 步 · 环境变量（可选）"));
+        out_line(dim("  需要给 MCP 子进程传 API Key 等变量时填写，例如 GITHUB_TOKEN；没有就直接回车。"));
+        bool want_env = false;
+        for (;;) {
+            if (!read(cyan("是否需要设置环境变量？[y/N]> "), input)) return std::nullopt;
+            if (input.empty() || iequals(input, "n") || iequals(input, "no")) { want_env = false; break; }
+            if (iequals(input, "y") || iequals(input, "yes")) { want_env = true; break; }
+            out_line(yellow("请输入 y 或 n。"));
+        }
+        if (want_env) {
+            out_line(dim("  逐个添加环境变量：先输入变量名，再输入值；变量名直接回车结束。也可以一次输入 KEY=VALUE。"));
+            for (;;) {
+                if (!read(cyan("环境变量名（直接回车结束）> "), input)) return std::nullopt;
+                if (input.empty()) break;
+                std::string env_name;
+                std::string env_value;
+                const std::size_t equals = input.find('=');
+                if (equals != std::string::npos) {
+                    env_name = trim(input.substr(0, equals));
+                    env_value = trim(input.substr(equals + 1));
+                    if (env_name.empty()) { out_line(yellow("环境变量名不能为空。")); continue; }
+                    if (env_value.empty() && !read(cyan("环境变量的值> "), env_value)) return std::nullopt;
+                } else {
+                    env_name = input;
+                    if (env_name.find_first_of(" \t") != std::string::npos) {
+                        out_line(yellow("环境变量名不能包含空格；如果要一次输入名称和值，请用 KEY=VALUE 格式。"));
+                        continue;
+                    }
+                    if (!read(cyan("环境变量的值> "), env_value)) return std::nullopt;
+                }
+                if (env_name.find_first_of("\r\n") != std::string::npos || env_value.find_first_of("\r\n") != std::string::npos) {
+                    out_line(yellow("环境变量名和值不能包含换行符。"));
+                    continue;
+                }
+                server.env[env_name] = env_value;
+                out_line(green("  ✓ ") + "已设置环境变量：" + env_name);
+            }
+        }
+        out_line(dim("第 6 步 · 超时时间"));
+    }
+
+    for (;;) {
+        if (!read(cyan("超时秒数 [回车默认 30]> "), input)) return std::nullopt;
+        if (input.empty()) { server.timeout = 30; break; }
+        try {
+            std::size_t used = 0;
+            const int parsed = std::stoi(input, &used);
+            if (used != input.size() || parsed < 1 || parsed > 3600) throw std::invalid_argument("timeout");
+            server.timeout = parsed;
+            break;
+        } catch (const std::exception&) {
+            out_line(yellow("请输入 1 到 3600 之间的整数秒数。"));
+        }
+    }
+
+    out_line();
+    out_line(bold("请确认要添加的 MCP 服务"));
+    out_line("  名称：" + bold(server.name));
+    if (server.transport == "http") {
+        out_line("  类型：HTTP / HTTPS 流式（Streamable HTTP）");
+        out_line("  地址：" + server.url);
+        if (!server.headers.empty()) {
+            std::string names;
+            for (const auto& [key, value] : server.headers) {
+                if (!names.empty()) names += "、";
+                names += key;
+            }
+            out_line("  请求头：" + names + dim("（值已隐藏）"));
+        }
+    } else {
+        out_line("  类型：本地 stdio 命令");
+        std::string command_line = server.command;
+        for (const std::string& part : server.args) {
+            command_line += " ";
+            if (part.find_first_of(" \t\"") == std::string::npos) command_line += part;
+            else {
+                command_line += "\"";
+                for (char c : part) { if (c == '"') command_line += "\\\""; else command_line += c; }
+                command_line += "\"";
+            }
+        }
+        out_line("  命令：" + command_line);
+        out_line("  工作目录：" + (server.cwd.empty() ? path_text(default_cwd) + dim("（主工作区）") : server.cwd));
+        if (!server.env.empty()) {
+            std::string names;
+            for (const auto& [key, value] : server.env) {
+                if (!names.empty()) names += "、";
+                names += key;
+            }
+            out_line("  环境变量：" + names + dim("（值已隐藏）"));
+        }
+    }
+    out_line("  超时：" + std::to_string(server.timeout) + " 秒");
+    for (;;) {
+        if (!read(cyan("确认保存并连接？[Y/n]> "), input)) return std::nullopt;
+        if (input.empty() || iequals(input, "y") || iequals(input, "yes")) break;
+        if (iequals(input, "n") || iequals(input, "no")) {
+            out_line(dim("已取消，未保存任何配置。"));
+            return std::nullopt;
+        }
+        out_line(yellow("请输入 y 或 n。"));
+    }
+    return server;
+}
+
 UsageStats usage_delta(const UsageStats& before, const UsageStats& after) {
     UsageStats delta;
     delta.prompt_tokens = std::max(0LL, after.prompt_tokens - before.prompt_tokens);
@@ -2992,10 +3242,12 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 out_line(bold("MCP 命令") + dim("（stdio 子进程 或 Streamable HTTP / HTTPS 流式服务器）"));
                 out_line("  /mcp | /mcp list                  查看 MCP 服务状态、传输方式与工具数量");
                 out_line("  /mcp tools [服务名]               列出已连接 MCP 工具（暴露为 mcp__<服务>__<工具>）");
+                out_line("  /mcp add                          快速添加向导：逐项提问（名称、HTTP URL 或本地命令、请求头/环境变量等），回车用默认值");
+                out_line("  /mcp add <名称>                   带上名称进入向导（其余问题逐项回答）");
                 out_line("  /mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]");
-                out_line("                                     添加 stdio MCP 服务，例如：/mcp add fs npx -y @modelcontextprotocol/server-filesystem C:\\temp");
+                out_line("                                     高级用法：一行添加 stdio MCP 服务，例如：/mcp add fs npx -y @modelcontextprotocol/server-filesystem C:\\temp");
                 out_line("  /mcp add <名称> --url <URL> [--header \"名称: 值\" ...] [--timeout 秒] [--disabled]");
-                out_line("                                     添加 HTTP/HTTPS Streamable HTTP 服务（POST + JSON/SSE 流，自动处理 Mcp-Session-Id）");
+                out_line("                                     高级用法：一行添加 HTTP/HTTPS Streamable HTTP 服务（POST + JSON/SSE 流，自动处理 Mcp-Session-Id）");
                 out_line("                                     例如：/mcp add remote --url https://example.com/mcp --header \"Authorization: Bearer <token>\"");
                 out_line("  /mcp remove <名称>                删除 MCP 服务并停止连接/进程");
                 out_line("  /mcp enable|disable <名称>        启用/禁用 MCP 服务（保存到配置）");
@@ -3005,7 +3257,9 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (action == "list") {
                 const std::vector<McpServerStatus> list = mcp.statuses();
                 if (list.empty()) {
-                    out_line(dim("尚未配置 MCP 服务。用 /mcp add <名称> <命令> [参数...] 添加，例如 /mcp add demo npx -y @modelcontextprotocol/server-filesystem C:\\temp"));
+                    out_line("  " + cyan("/mcp add") + " 快速添加：直接输入 /mcp add 回车，按提示一项一项填（HTTP 只需填 URL；本地 stdio 只需填启动命令）。");
+                    out_line(dim("  也可用一行高级写法：/mcp add <名称> --url <URL> 或 /mcp add <名称> <命令> [参数...]。"));
+                    out_line(dim("  更多说明：/mcp help"));
                 } else {
                     out_line(bold("MCP 服务") + dim(" · 运行中 " + std::to_string(mcp.running_count()) + " 个 · 工具 " + std::to_string(mcp.tool_count()) + " 个"));
                     for (const McpServerStatus& item : list) {
@@ -3037,16 +3291,16 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 return true;
             }
             if (action == "add") {
-                // 两种形式：/mcp add <名称> <命令> [参数...] 或 /mcp add <名称> --url <URL> [--header "K: V"]。
-                if (tokens.size() < 3) {
-                    out_line(red("用法：/mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]"));
-                    out_line(red("      /mcp add <名称> --url <URL> [--header \"名称: 值\" ...] [--timeout 秒] [--disabled]"));
-                    return true;
-                }
+                // 两种用法：/mcp add [名称] 进入逐项提问向导；或一行高级写法 /mcp add <名称> <命令...> / --url <URL>。
                 McpServerConfig server;
-                server.name = tokens[1];
-                bool parse_error = false;
-                std::size_t option_start = 2;
+                if (tokens.size() <= 2) {
+                    std::optional<McpServerConfig> guided = prompt_mcp_add_wizard(mcp, workspace.primary_root().path, tokens.size() == 2 ? tokens[1] : "");
+                    if (!guided.has_value()) return true;
+                    server = std::move(*guided);
+                } else {
+                    server.name = tokens[1];
+                    bool parse_error = false;
+                    std::size_t option_start = 2;
                 const std::string first_lower = lower_ascii(tokens[2]);
                 if (!first_lower.starts_with("--")) {
                     server.command = strip_outer_quotes(tokens[2]);
@@ -3146,6 +3400,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     }
                 }
                 if (parse_error) return true;
+                }
                 std::string error;
                 if (!mcp.add_server(server, &error)) {
                     out_line(red("添加 MCP 服务失败：") + error);
@@ -3163,6 +3418,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                         out_line(green("✓ ") + "连接成功，发现 " + std::to_string(count) + " 个 MCP 工具。");
                     } else {
                         out_line(yellow("⚠ ") + "服务已保存，但启动/握手失败：" + start_error);
+                        out_line(dim("  请检查 URL/启动命令/请求头/超时；修正后可用 /mcp restart " + server.name + " 重试，或 /mcp remove " + server.name + " 删除。"));
                     }
                 } else {
                     out_line(dim("该服务已标记为禁用；可用 /mcp enable " + server.name + " 启用。"));
