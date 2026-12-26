@@ -22,3 +22,6 @@ cmdagent-output/
 native/build/
 native/bin/
 native/.cache/
+
+# Compiled executables and installers (ship binaries via GitHub Releases)
+*.exe
