@@ -28,7 +28,7 @@ public:
     std::optional<SessionInfo> find(const std::string& id_or_index) const;
     std::optional<SessionInfo> latest(const fs::path& cwd) const;
     bool save(const std::string& id, const json& messages, const std::string& model, const fs::path& cwd,
-              const json& workspaces = json()) const;
+              const json& workspaces = json(), const std::string& reasoning_effort = "") const;
 
 private:
     fs::path directory_;

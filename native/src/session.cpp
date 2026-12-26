@@ -120,7 +120,7 @@ std::optional<SessionInfo> SessionStore::latest(const fs::path& cwd) const {
 }
 
 bool SessionStore::save(const std::string& id, const json& messages, const std::string& model, const fs::path& cwd,
-                        const json& workspaces) const {
+                        const json& workspaces, const std::string& reasoning_effort) const {
     if (id.empty() || !messages.is_array()) return false;
     std::error_code error;
     fs::create_directories(directory_, error);
@@ -141,6 +141,10 @@ bool SessionStore::save(const std::string& id, const json& messages, const std::
     record["cwd"] = path_text(cwd);
     record["model"] = model;
     if (workspaces.is_array() && !workspaces.empty()) record["workspaces"] = workspaces;
+    // 会话级思考强度覆盖（-强度 或 /effort 设置）；为空表示跟随模型默认，不写入记录。
+    const std::string effort = trim(reasoning_effort);
+    if (!effort.empty() && !iequals(effort, "auto")) record["reasoning_effort"] = effort;
+    else record.erase("reasoning_effort");
     record["messages"] = messages;
     fs::path temporary;
     try {

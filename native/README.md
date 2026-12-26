@@ -4,6 +4,14 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.3.4 更新（思考强度 reasoning_effort：模型展示、默认分配与对话内切换）
+
+- **模型名后显示可用思考强度**：欢迎横幅、`/status`、`/model`、模型面板与模型切换提示统一显示 `可用思考强度: auto/minimal/low/medium/high/xhigh/max`；横幅同时显示当前生效强度及来源（模型默认 / 会话覆盖）；`/models` 与 `models` 列表会给配置过默认强度的模型标注 `默认思考强度 <档位>`。
+- **`/dealful <模型> <强度|auto>` 调整模型默认强度**：按供应商独立保存在该供应商 JSON 的 `reasoning_defaults` 对象中（不污染其他供应商、不改供应商的 `models` / `last_model`）；支持 `/dealful [deepseek] deepseek-reasoner high`、`/dealful deepseek-reasoner max`、`/dealful high`（作用当前模型）与 `/dealful <模型> auto`（清除默认）；别名 `/default`、`/default-effort`。`/dealful` 无参数时列出全部模型默认与当前对话强度。
+- **对话内结尾 `-<思考强度>`**：在消息末尾追加独立 token（如 `帮我检查代码 -high`、`-max`、`-auto`），立即从该条消息起对当前对话持续生效；`-auto` 恢复模型默认。仅当尾部 `-词` 是合法档位（含别名）时才剥离，`foo-bar-high`、`... -unknown` 等普通文本不受影响；只输入 `-high` 不发送空消息，只切换强度。`/effort [强度|auto]` 提供等价的控制与查看，`/new` / `/clear` 清空会话覆盖。
+- **会话级持久化与配置优先级**：优先级为 会话覆盖 > 当前供应商该模型的 `reasoning_defaults` > `auto`（空，不发送 `reasoning_effort`）；切换模型/供应商、从辅助面板返回、恢复会话后都会重新解析并写回运行时配置。交互会话与 `run` / `--continue` / `--resume` 都会携带会话保存的 `reasoning_effort`；未设置的模型不发送该字段，兼容不支持该参数的接口。
+- **解耦实现**：新增独立模块 `include/cmdagent/reasoning.hpp` + `src/reasoning.cpp`，只负责档位定义、输入规范化/别名、尾部标记解析、默认/会话解析与展示；`OpenAIClient` 通过统一 `build_chat_request_payload` 读取运行时 `config.api.reasoning_effort`，不把供应商/模型特判散落到 Agent 与工具层。QA mock 服务日志同步打印每次请求的 `reasoning_effort`，便于核对。
+
 ## 0.3.3 更新（修复首次直接启动打开独立 PowerShell 而非 Windows Terminal）
 
 - **双击 / 直接启动优先进入 Windows Terminal**：修复 0.3.2 初次打开时直接弹出独立 Windows PowerShell（conhost）窗口的问题。检测到系统已安装 Windows Terminal（`wt.exe`，含 `%LOCALAPPDATA%\Microsoft\WindowsApps` 应用执行别名）时，直接以 `wt.exe -w new new-tab --title CMDAgent` 新建 Windows Terminal 窗口，并在其中运行 PowerShell（`-NoLogo -NoExit`）承载 CMDAgent；`/window` 与 `window` 子命令复用同一逻辑。
@@ -134,7 +142,9 @@ CMDAgent skills | check | window   其它子命令
 /model [序号|模型]         查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）
 /provider [名称|序号]      查看/切换模型供应商；add 新增、remove 删除、rename 重命名（无参数时新窗口打开）
 /mode [ask|smart|full]     查看/切换权限模式
-/reasoning [on|off]        查看/切换思考过程（CoT）是否展示，并写入配置
+/effort [强度|auto]        查看或设置本对话思考强度（同消息末尾 -强度；auto 恢复模型默认）
+/dealful <模型> <强度|auto> 调整模型默认思考强度（别名 /default；按供应商独立保存；省略模型则作用当前模型）
+/reasoning [on|off]        查看/切换思考过程（CoT）是否展示，并写入配置（思考强度用 /effort 或 /dealful）
 /permissions [操作]        查看规则；clear-session / clear-always / remove <序号>
 /add-dir <目录>            临时追加读写工作区
 /sessions                  列出已保存会话（新窗口打开）
@@ -180,6 +190,8 @@ CMDAgent skills | check | window   其它子命令
 !<命令>                    直接在工作区执行本地 Shell 命令（不触发审批）
 #<文字>                    追加写入项目记忆（CMDAGENT.md 的“用户记忆”）并重新加载
 @文件 或 @目录             在消息中引用工作区文件/目录，发送时自动附带内容（支持 @"带 空格 的路径"）
+-<思考强度>                消息末尾追加（如 帮我检查代码 -high），从这条起本对话持续使用该强度；-auto 恢复模型默认
+                          可用档位：auto/minimal/low/medium/high/xhigh/max（/effort 等价，/dealful 设置模型默认）
 ```
 
 输入行快捷键：`↑` / `↓`（或 `Ctrl+P` / `Ctrl+N`）翻历史（保存在 `Data\history.txt`，最多 500 条）；`Tab` 补全斜杠命令；`←` / `→` / `Home` / `End` / `Delete` 移动与删除；`Ctrl+A` / `Ctrl+E` 行首行尾；`Ctrl+U` / `Ctrl+K` / `Ctrl+W` 行编辑；`Ctrl+L` 清屏。
@@ -308,6 +320,8 @@ MCP 服务支持两种传输：
 - **Streamable HTTP**（配置 `url`，可加 `transport: "http"` 与 `headers`）：向 `url` 发送 `POST`，`Accept: application/json, text/event-stream`；`initialize` 响应中的 `Mcp-Session-Id` 会用于后续请求的 `Mcp-Session-Id` 头，同时发送 `MCP-Protocol-Version`（默认 `2025-06-18`，若服务端返回其他版本则采用协商结果）；响应既可以是普通 `application/json`，也可以是 `text/event-stream`（支持多 `data:` 行拼接、忽略注释/服务端通知、匹配对应请求 id）；HTTP 404 视为会话失效，自动重新 `initialize` 后重试一次；`/mcp remove` 或退出时发送 `DELETE` 结束会话（服务端不支持时忽略）。`headers` 中的 `Content-Type` / `Accept` / `Mcp-Session-Id` / `MCP-Protocol-Version` 由客户端统一管理，不允许覆盖，含换行的头会被配置校验拒绝。旧版已废弃的 HTTP+SSE（`transport: "sse"`）不再支持，请改用 Streamable HTTP。
 
 缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。`ui.show_reasoning` 控制是否在终端展示思考过程（`true` 展示 / `false` 不展示）；也可以用 `--reasoning on|off` 临时覆盖，或在会话里用 `/reasoning on|off` 切换并写回配置。`ui.command_window` 控制 `/model`、`/models`、`/provider` 等辅助面板是否在新窗口打开（缺省 `true`），可在会话内用 `/aux-window on|off` 切换。
+
+思考强度（`reasoning_effort`）按“会话覆盖 > 供应商模型默认 > auto”解析：每个供应商的 JSON 可单独配置 `reasoning_defaults`（模型 ID -> 档位），例如在 `/dealful` 中设置后会自动写入对应供应商对象；可用档位为 `auto/minimal/low/medium/high/xhigh/max`（接受 `default`/`med`/`hi`/`xh`/`ultra` 及中文别名）。仅当有效档位非 `auto` 时，聊天请求体才附带 `reasoning_effort` 字段；会话级覆盖保存在会话 JSON 的 `reasoning_effort` 字段，随 `--continue` / `--resume` / `/resume` 恢复。
 
 `api.recent_models` 使用统一的 `[供应商名] 模型名` 格式，加载配置时自动规范化为：当前模型始终排第一、去重、丢弃指向未知供应商的条目、旧版裸模型名归入当前供应商、最多保留 10 个；`init` 会把初始模型写入该列表，任何方式切换模型（`/model`、`/models`、`panel model`、`--model`、`/setup`）都会更新它。`--provider` 切换供应商同样会更新当前模型及该列表。旧版单供应商配置（只有顶层 `api`）无需修改即可加载，会自动合成名为 `openai`（或其他由 URL 推导的名称）的供应商。
 

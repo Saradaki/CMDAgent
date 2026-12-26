@@ -214,6 +214,17 @@ bool cancellable_sleep(int seconds) {
 
 } // namespace
 
+json build_chat_request_payload(const ApiConfig& config, const json& messages, const json& tools) {
+    json payload = {
+        {"model", config.model}, {"messages", messages},
+        {"stream", true}, {"max_tokens", config.max_tokens}, {"tool_choice", "auto"}
+    };
+    if (tools.is_array() && !tools.empty()) payload["tools"] = tools;
+    if (config.temperature.has_value()) payload["temperature"] = *config.temperature;
+    if (!trim(config.reasoning_effort).empty()) payload["reasoning_effort"] = trim(config.reasoning_effort);
+    return payload;
+}
+
 OpenAIClient::OpenAIClient(const ApiConfig& config) : config_(config) {}
 
 json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallbacks& callbacks) {
@@ -227,12 +238,7 @@ json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallb
         hint += "在配置文件对应供应商的 api_key 中填写，或在 REPL 输入 /setup 快速配置。";
         throw OpenAIError(hint);
     }
-    json payload = {
-        {"model", config_.model}, {"messages", messages},
-        {"stream", true}, {"max_tokens", config_.max_tokens}, {"tool_choice", "auto"}
-    };
-    if (tools.is_array() && !tools.empty()) payload["tools"] = tools;
-    if (config_.temperature.has_value()) payload["temperature"] = *config_.temperature;
+    const json payload = build_chat_request_payload(config_, messages, tools);
     return request_chat(payload, callbacks);
 }
 

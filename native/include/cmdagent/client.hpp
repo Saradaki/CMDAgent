@@ -38,4 +38,7 @@ private:
 
 std::vector<ModelInfo> filter_models(const std::vector<ModelInfo>& models, const std::string& query, int limit);
 
+// 构造 /chat/completions 请求体（独立出来便于测试）：仅在 config.reasoning_effort 非空时附带 reasoning_effort。
+json build_chat_request_payload(const ApiConfig& config, const json& messages, const json& tools);
+
 } // namespace cmdagent

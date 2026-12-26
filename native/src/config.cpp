@@ -1,4 +1,5 @@
 #include "cmdagent/config.hpp"
+#include "cmdagent/reasoning.hpp"
 #include <ctime>
 
 namespace cmdagent {
@@ -127,6 +128,21 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
         if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 last_model 必须是字符串。");
         provider.last_model = trim(value->get<std::string>());
     }
+    if (const json* value = pick({"reasoning_defaults", "reasoningDefaults"})) {
+        if (!value->is_object()) throw ConfigError("供应商 " + provider.name + " 的 reasoning_defaults 必须是“模型 -> 思考强度”对象。");
+        for (auto it = value->begin(); it != value->end(); ++it) {
+            const std::string model = trim(it.key());
+            if (model.empty()) continue;
+            if (!it.value().is_string()) throw ConfigError("供应商 " + provider.name + " 的 reasoning_defaults[" + model + "] 必须是字符串。");
+            const std::string raw = it.value().get<std::string>();
+            const std::optional<std::string> effort = parse_reasoning_effort(raw, true);
+            if (!effort.has_value()) {
+                throw ConfigError("供应商 " + provider.name + " 的 reasoning_defaults[" + model + "] 思考强度无效：" + raw +
+                                  "（可用 auto/minimal/low/medium/high/xhigh/max）");
+            }
+            if (*effort != "auto") provider.reasoning_defaults[model] = *effort;
+        }
+    }
     return provider;
 }
 
@@ -134,7 +150,8 @@ json provider_to_json(const ProviderConfig& provider) {
     json object = {
         {"name", provider.name}, {"base_url", provider.base_url}, {"api_key", provider.api_key}, {"api_key_env", provider.api_key_env},
         {"timeout", provider.timeout}, {"max_tokens", provider.max_tokens}, {"max_retries", provider.max_retries},
-        {"extra_headers", provider.extra_headers}, {"models", provider.models}, {"last_model", provider.last_model}
+        {"extra_headers", provider.extra_headers}, {"models", provider.models}, {"last_model", provider.last_model},
+        {"reasoning_defaults", provider.reasoning_defaults}
     };
     if (provider.temperature.has_value()) object["temperature"] = *provider.temperature;
     else object["temperature"] = nullptr;
@@ -305,6 +322,27 @@ std::string ProviderConfig::resolved_api_key() const {
     return "";
 }
 
+std::string ProviderConfig::reasoning_default_for(const std::string& model) const {
+    const std::string key = trim(model);
+    if (key.empty()) return "";
+    auto it = reasoning_defaults.find(key);
+    if (it != reasoning_defaults.end()) return it->second;
+    for (const auto& [name, effort] : reasoning_defaults) {
+        if (iequals(name, key)) return effort;
+    }
+    return "";
+}
+
+void ProviderConfig::set_reasoning_default(const std::string& model, const std::string& effort_or_auto) {
+    const std::string key = trim(model);
+    if (key.empty()) return;
+    for (auto it = reasoning_defaults.begin(); it != reasoning_defaults.end();) {
+        if (iequals(it->first, key)) it = reasoning_defaults.erase(it);
+        else ++it;
+    }
+    if (!effort_or_auto.empty() && !iequals(effort_or_auto, "auto")) reasoning_defaults[key] = lower_ascii(effort_or_auto);
+}
+
 fs::path AppConfig::resolve_path(const std::string& value) const {
     fs::path item = fs::path(wide_from_utf8(value));
     return normalized_path(item, base_dir());
@@ -347,6 +385,7 @@ ApiConfig AppConfig::api_config_for(const ProviderConfig& provider, const std::s
         else if (iequals(provider.name, api.provider)) chosen = trim(api.model);
     }
     result.model = chosen;
+    result.reasoning_effort = provider.reasoning_default_for(chosen);
     result.recent_models.clear();
     return result;
 }
@@ -419,6 +458,7 @@ void AppConfig::activate_provider(const std::string& provider_name, const std::s
     api.temperature = provider->temperature;
     api.max_retries = provider->max_retries;
     api.extra_headers = provider->extra_headers;
+    api.reasoning_effort = provider->reasoning_default_for(selected);
     if (!selected.empty()) {
         provider->last_model = selected;
         const std::string label = format_model_label(provider->name, selected);
@@ -742,6 +782,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         result.api.temperature = active->temperature;
         result.api.max_retries = active->max_retries;
         result.api.extra_headers = active->extra_headers;
+        result.api.reasoning_effort = active->reasoning_default_for(active_model);
         active->last_model = active_model;
         result.api.recent_models = normalize_recent_models(result.api, result.providers, raw_recent);
     } else {
@@ -767,6 +808,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         provider.last_model = trim(result.api.model);
         result.providers.push_back(provider);
         result.api.provider = provider.name;
+        result.api.reasoning_effort = provider.reasoning_default_for(result.api.model);
         result.api.recent_models = normalize_recent_models(result.api, result.providers, raw_recent);
     }
 

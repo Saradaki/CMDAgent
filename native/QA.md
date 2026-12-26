@@ -1,6 +1,6 @@
-# CMDAgent Native 0.3.3 完整 QA 测试文档
+# CMDAgent Native 0.3.4 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.3.3`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.3.4`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-26
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -105,12 +105,13 @@ QA mock server 已启动：
 - 发送包含 **“cmd原生”** 的任务：模型调用 `run_command(shell="cmd")` 自动执行 `echo CMD-NATIVE-OK`，用于验证原生 CMD 自动编写并执行（预期输出 `CMD-NATIVE-OK`、退出码 0）。
 - 发送包含 **“ps原生”** 的任务：模型调用 `run_command(shell="powershell")` 自动执行 `Write-Output 'PS-NATIVE-OK'`，用于验证原生 Windows PowerShell 自动编写并执行（预期输出 `PS-NATIVE-OK`、退出码 0）。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
+- 所有 `/v1/chat/completions` 请求都会在 mock 窗口打印一行日志：`[模型] chat stream=True reasoning_effort='high' 用户消息='...'`；未发送该字段时显示 `reasoning_effort='(未发送)'`，用于核对 0.3.4 的思考强度请求负载。
 
 ### 2.4 测试记录模板
 
 | 用例编号 | 测试项 | 测试环境/数据 | 步骤摘要 | 实际结果 | 结论（通过/失败/阻塞） | 缺陷编号/备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.3 | 通过 |  |
+| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.4 | 通过 |  |
 
 ---
 
@@ -120,7 +121,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.3`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.4`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
 | SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
 | SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradiki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
@@ -209,7 +210,7 @@ QA mock server 已启动：
 | PERM-18 | 默认配置下让模型 `write_file` 覆盖/追加工作区已有文件；再用 shell 执行 `echo x > out.txt`、`Set-Content -Path out.txt -Value y` | 均直接执行无需审批；`/undo` 可恢复被覆盖文件；写入工作区外路径仍触发越界授权 |
 | PERM-19 | ask 模式执行 `Get-ChildItem \| ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name`；再执行 `Get-ChildItem \| ForEach-Object { Remove-Item $_.FullName }` | 前两条直接执行不弹审批；含 `Remove-Item` 的脚本块弹出审批 |
 | PERM-20 | 删除工作区文件（`del /q x.txt` 或 `Remove-Item x.txt`）与执行 `git reset --hard` | 仍弹出高危审批；拒绝后文件/仓库未被修改 |
-| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.3（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
+| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.4（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
 | PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
@@ -326,7 +327,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.3.3` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
+| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.3.4` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
 | LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradiki` |
 | LIC-03 | 在全新隔离目录首次启动，EULA 界面输入非同意内容（如 `no` 或直接回车） | 提示“未接受 EULA，已退出。”，退出码 3；不生成 `Data\eula.json`，不继续创建配置/进入会话 |
 | LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradiki`；随后正常进入欢迎横幅 |
@@ -341,6 +342,25 @@ QA mock server 已启动：
 | NATIVE-05 | 从已有 PowerShell / CMD / Windows Terminal 标签页中运行 `CMDAgent.exe` | 不新开窗口，直接在当前标签页内运行（`GetConsoleProcessList` 数量大于 1）；`--no-bootstrap` 与 `CMDAGENT_NO_BOOTSTRAP=1` 同样内联运行 |
 | NATIVE-06 | 在未安装 Windows Terminal 的 Windows 10 上双击；或临时把 `wt.exe` 改名为不可用后双击；或执行 `/window` | 自动回退到 Windows PowerShell 新控制台窗口（不影响使用，不崩溃）；有 Windows Terminal 时 `/window` 与 `window` 子命令也优先新建 Windows Terminal 窗口 |
 | NATIVE-07 | 把发布目录复制到含空格、单引号、中文或分号的路径（如 `D:\QA 测试\O'Brien;X\CMDAgent 发布\`）后，隔离 `CMDAGENT_HOME` 并直接双击 | Windows Terminal 窗口正常启动并进入 CMDAgent；配置、工作区（当前目录）与 CMDAGENT_HOME 指向正确，不出现 wt 参数错误窗口，路径不被分号截断 |
+
+### 4.12 RES：思考强度（reasoning_effort）
+
+> 使用 `mock_server.py`：每次请求会在 mock 控制台打印 `reasoning_effort=...`；未设置时打印 `'(未发送)'`，可直接核对请求体。
+
+| 编号 | 步骤 | 期望结果 |
+| --- | --- | --- |
+| RES-01 | 全新隔离配置（未设置任何默认强度）启动 CMDAgent | 欢迎横幅“模型”一行显示 `[供应商] 模型 · 思考强度 auto（可用 auto/minimal/low/medium/high/xhigh/max）`；`/status`、`/model` 与模型面板同样在模型名后显示可用思考强度 |
+| RES-02 | 启动 mock 服务并让 `mock-chat` 直接回复“你好”（未设置默认强度） | mock 日志该条请求为 `reasoning_effort='(未发送)'`；请求体不包含 `reasoning_effort` 字段（与旧行为兼容） |
+| RES-03 | 输入 `/dealful mock-chat high`；再输入 `/dealful mock-fast low`；查看配置 JSON；输入 `/dealful`；输入 `/dealful mock-chat auto` | 提示已设置模型默认强度并写入供应商 `[qa]` 的独立 JSON：`providers[qa].reasoning_defaults` 为 `{"mock-chat":"high","mock-fast":"low"}`，不修改其他供应商、不改 `models` / `last_model`；`/dealful` 列出两条默认；`auto` 清除 `mock-chat` 条目并提示当前生效 `auto` |
+| RES-04 | 设置 `/dealful mock-chat high` 后发送“hello”；再 `--model mock-fast`（或 `/model mock-fast`）启动/切换并发送“hello2” | 活跃模型默认立即生效：mock 日志第一条 `reasoning_effort='high'`，切换后第二条 `reasoning_effort='low'`；横幅/`/status` 显示对应模型默认强度 |
+| RES-05 | 在 `/model mock-fast`（默认 `low`）下发“hello3 -max”；再发下一条“again”不加后缀 | 第一条消息显示“本对话思考强度已切换为：max”，mock 日志 `reasoning_effort='max'`；第二条“again”仍发送 `max`（从现在起本对话持续生效） |
+| RES-06 | 上一步后发“last -auto”；再发“normal”；再执行 `/effort high`、`/effort auto`、`/effort bogus` | `-auto` 后恢复模型默认 `low` 且生效提示显示 `low`；`normal` 与之后请求为 `low`；`/effort high` 使后续为 `high`；`/effort auto` 清除覆盖回到 `low`；非法强度提示可用档位且不改变状态 |
+| RES-07 | 只输入 `-high` 回车；再输入“检查” | 只提示强度已切换，不发送空消息（mock 无新增请求）；“检查”请求为 `reasoning_effort='high'`；随后 `/new`（或 `/clear`）后横幅/`/effort` 恢复模型默认 |
+| RES-08 | 分别发送 `foo-bar-high`、`正常内容 -unknown` | 不被误识别为强度，消息正文按原文发送给模型；mock 日志用户消息包含完整原文；不出现意外的 `reasoning_effort` 切换 |
+| RES-09 | 在对话中发送 `ending -xhigh`，`/exit`；检查 `Data\sessions\<id>.json`；再以 `--continue` 启动；再 `run --continue "继续"` | 会话 JSON 的 `reasoning_effort` 为 `xhigh`；`--continue` 先清屏并回放完整历史，横幅显示 `思考强度 xhigh（... · 会话覆盖）`，`/status` 来源为会话覆盖；`run --continue` 的 mock 请求携带 `xhigh`；执行 `/new` 后清空覆盖 |
+| RES-10 | 存在会话覆盖时用 `/model` 切换到另一模型；再 `/provider` 切换供应商；再从 `/models` 面板返回 | 切换后当前对话仍保持会话覆盖（请求体仍带覆盖值）；无会话覆盖时按新供应商自己的 `reasoning_defaults` 解析，未配置为 `auto`；辅助面板关闭返回后不丢失覆盖 |
+| RES-11 | 手工把某供应商 `reasoning_defaults` 改成非法值（如 `"highh"` 或 `"high"` 外的对象类型）后启动；再恢复正确配置 | 配置校验报错并指出 `reasoning_defaults` 非法（不会静默忽略）；修正后正常加载；旧版无 `reasoning_defaults` 的配置自动按空表处理（`auto`） |
+| RES-12 | `/reasoning on` / `/reasoning off`；查看 `/help`；Tab 补全输入 `/eff`、`/deal` | `/reasoning` 只控制 CoT 展示不改变思考强度；`/help` 含 `/effort`、`/dealful`（别名 `/default`）与 `-<思考强度>` 说明；Tab 补全出现 `/effort`、`/dealful`、`/default` |
 
 ---
 

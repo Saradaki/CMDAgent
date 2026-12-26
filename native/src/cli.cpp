@@ -12,6 +12,7 @@
 #include "cmdagent/agent.hpp"
 #include "cmdagent/mcp.hpp"
 #include "cmdagent/prompts.hpp"
+#include "cmdagent/reasoning.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -25,7 +26,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.3.3";
+const char* kVersion = "0.3.4";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -635,7 +636,7 @@ void save_input_history(const std::string& line) {
 const std::vector<std::string>& slash_completions() {
     static const std::vector<std::string> commands = {
         "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode",
-        "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
+        "/effort", "/dealful", "/default", "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
         "/history", "/context", "/compact", "/export", "/copy", "/undo", "/init", "/doctor",
         "/skills", "/skill", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
         "/clear-data", "/exit", "/quit"
@@ -1013,11 +1014,20 @@ bool is_current_model(const AppConfig& config, const ModelEntry& entry) {
     return iequals(entry.provider, config.api.provider) && iequals(entry.id, config.api.model);
 }
 
+// 模型列表行里统一显示该模型的默认思考强度（只在供应商单独配置过时显示，避免每行重复长串档位）。
+std::string model_row_reasoning_suffix(const AppConfig& config, const ModelEntry& entry) {
+    const ProviderConfig* provider = config.find_provider(entry.provider);
+    if (!provider) return "";
+    const std::string effort = provider->reasoning_default_for(entry.id);
+    return effort.empty() ? std::string() : "  · 默认思考强度 " + effort;
+}
+
 bool select_model(AppConfig& config, const std::string& provider, const std::string& model) {
     try {
         config.select_model(provider, model);
         const bool saved = config.persist();
-        out_line(green("✓ ") + "已切换模型：" + bold(config.active_model_label()) + (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
+        out_line(green("✓ ") + "已切换模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()) +
+                 (saved ? "" : yellow("（配置保存失败，本次运行仍生效）")));
         return true;
     } catch (const std::exception& error) {
         out_line(red("切换模型失败：") + error.what());
@@ -1065,12 +1075,15 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
             header += dim(" · 非交互模式仅显示前 " + std::to_string(shown_count) + " 个");
         }
         out_line(header);
+        out_line(dim("可用思考强度：" + reasoning_effort_choices_text() + " · /dealful <模型> <强度> 设置模型默认 · 消息末尾 -强度 或 /effort 切换本对话"));
         for (std::size_t index = 0; index < shown_count; ++index) {
             char number[24];
             std::snprintf(number, sizeof(number), "%4zu.", index + 1);
             const ModelEntry& entry = matched[index];
             std::string row = dim(number) + " " + cyan("[" + entry.provider + "]") + " " + entry.id;
             if (!entry.owned_by.empty()) row += dim("  · " + entry.owned_by);
+            const std::string reasoning_suffix = model_row_reasoning_suffix(config, entry);
+            if (!reasoning_suffix.empty()) row += dim(reasoning_suffix);
             if (is_current_model(config, entry)) row += "  " + green("← 当前");
             out_line(row);
         }
@@ -1097,12 +1110,15 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         if (!filter.empty()) header += dim(" · 筛选 “" + filter + "”");
         header += dim(" · 第 " + std::to_string(page + 1) + "/" + std::to_string(total_pages) + " 页");
         out_line(header);
+        out_line(dim("可用思考强度：" + reasoning_effort_choices_text() + " · /dealful <模型> <强度> 设置模型默认 · 消息末尾 -强度 或 /effort 切换本对话"));
         for (std::size_t index = begin; index < end; ++index) {
             char number[24];
             std::snprintf(number, sizeof(number), "%4zu.", index + 1);
             const ModelEntry& entry = matched[index];
             std::string row = dim(number) + " " + cyan("[" + entry.provider + "]") + " " + entry.id;
             if (!entry.owned_by.empty()) row += dim("  · " + entry.owned_by);
+            const std::string reasoning_suffix = model_row_reasoning_suffix(config, entry);
+            if (!reasoning_suffix.empty()) row += dim(reasoning_suffix);
             if (is_current_model(config, entry)) row += "  " + green("← 当前");
             out_line(row);
         }
@@ -1176,11 +1192,14 @@ void print_models_plain(AppConfig& config, const std::string& query, int limit, 
         return;
     }
     out_line("供应商模型（" + std::to_string(models.size()) + " 条结果，当前模型：" + config.active_model_label() + "）：");
+    out_line("可用思考强度：" + reasoning_effort_choices_text() + " · /dealful <模型> <强度> 设置模型默认");
     for (std::size_t index = 0; index < models.size(); ++index) {
         char number[24];
         std::snprintf(number, sizeof(number), "%4zu.", index + 1);
         std::string row = std::string(number) + " " + format_model_label(models[index].provider, models[index].id);
         if (!models[index].owned_by.empty()) row += "  · " + models[index].owned_by;
+        const std::string reasoning_suffix = model_row_reasoning_suffix(config, models[index]);
+        if (!reasoning_suffix.empty()) row += reasoning_suffix;
         out_line(row);
     }
     if (!select) return;
@@ -1731,7 +1750,7 @@ void print_sessions(const SessionStore& store, const std::string& current_id) {
 
 // 模型面板（独立窗口 / 内联共用）：展示当前与最近使用的模型，支持按序号、[供应商] 模型名、模型 ID 或 ?关键词 切换。
 void print_model_panel(AppConfig& config) {
-    out_line("当前模型：" + bold(config.active_model_label()));
+    out_line("当前模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()));
     out_line(dim("当前供应商：") + config.api.provider + dim("（已配置 " + std::to_string(config.providers.size()) + " 个供应商，/provider 切换）"));
     const std::vector<std::string>& recent = config.api.recent_models;
     if (recent.size() > 1) {
@@ -1759,6 +1778,8 @@ void print_model_panel(AppConfig& config) {
             for (std::size_t index = 0; index < models.size(); ++index) {
                 std::string row = "  " + std::to_string(index + 1) + ". " + format_model_label(models[index].provider, models[index].id);
                 if (!models[index].owned_by.empty()) row += dim("  · " + models[index].owned_by);
+                const std::string reasoning_suffix = model_row_reasoning_suffix(config, models[index]);
+                if (!reasoning_suffix.empty()) row += dim(reasoning_suffix);
                 out_line(row);
             }
             std::string pick;
@@ -2045,7 +2066,9 @@ const char* repl_help() {
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
            "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；add 新增、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
-           "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置\n"
+           "  /effort [强度|auto]          查看或设置本对话思考强度（同消息末尾 -强度；auto 恢复模型默认）\n"
+           "  /dealful <模型> <强度|auto>  调整某模型的默认思考强度（别名 /default；按供应商独立保存，例：/dealful [deepseek] deepseek-reasoner high）\n"
+           "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置（思考强度用 /effort 或 /dealful）\n"
            "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
            "  /add-dir <目录>              把目录加入当前对话的授权工作区（读写，随会话保存）\n"
            "  /sessions                    列出已保存的会话（在新窗口打开）\n"
@@ -2075,17 +2098,18 @@ const char* repl_help() {
            "输入快捷方式：\n"
            "  !<命令>                      直接在工作区执行本地 Shell 命令（不经过模型）\n"
            "  #<文字>                      写入项目记忆（CMDAGENT.md 的“用户记忆”）并重新加载\n"
-           "  @文件 或 @目录               在消息中引用工作区文件/目录，发送时自动附带内容（支持 @\"带 空格 的路径\"）\n\n"
+           "  @文件 或 @目录               在消息中引用工作区文件/目录，发送时自动附带内容（支持 @\"带 空格 的路径\"）\n"
+           "  -<思考强度>                  消息末尾追加（如 帮我检查代码 -high），从这条起本对话持续使用该强度；-auto 恢复模型默认\n    （可用：auto/minimal/low/medium/high/xhigh/max；/effort 等价，/dealful 设置模型默认）\n\n"
            "新窗口面板：/help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
            "关闭窗口后自动回到当前会话并同步模型等配置；可用 /aux-window off 改为在当前窗口执行。\n"
-           "模型显示格式：[供应商名] 模型名（例如 [openai] gpt-4o-mini）。\n"
+           "模型显示格式：[供应商名] 模型名（例如 [openai] gpt-4o-mini），模型名后同时显示当前与可用思考强度。\n"
            "输入行快捷键：↑/↓ 历史记录（保存在 Data\\history.txt） · Tab 补全斜杠命令 · Ctrl+A/E 行首行尾 · Ctrl+U/K/W 删除 · Ctrl+L 清屏。\n"
            "随时打断：任务/工具执行中按 Ctrl+C 取消当前任务（HTTP 请求、命令与 MCP 调用会立即中止）；空输入行按 Ctrl+C 退出。\n"
            "内置运行时：软件目录下 Python\\ 为随软件分发的 Python 3.15（已加入命令 PATH，命令里直接运行 python 即可）。\n";
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.3.3 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+    return "CMDAgent Native 0.3.4 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -2588,7 +2612,8 @@ void print_usage_report(const Agent& agent, const UsageStats& last_turn, double 
     }
 }
 
-bool save_session(const AppConfig& config, const SessionStore& store, const std::string& session_id, const Agent& agent, const WorkspaceManager& workspace) {
+bool save_session(const AppConfig& config, const SessionStore& store, const std::string& session_id, const Agent& agent,
+                  const WorkspaceManager& workspace, const std::string& reasoning_effort = "") {
     if (!config.session.persist || session_id.empty()) return false;
     // 没有任何用户消息的空会话不落盘，避免污染 /sessions 列表和 --continue 的结果。
     bool has_user_message = false;
@@ -2605,7 +2630,7 @@ bool save_session(const AppConfig& config, const SessionStore& store, const std:
     for (const ResolvedRoot& root : workspace.roots()) {
         if (!iequals(path_text(root.path), path_text(primary.path))) append_root(root);
     }
-    return store.save(session_id, agent.messages(), config.active_model_label(), primary.path, workspaces);
+    return store.save(session_id, agent.messages(), config.active_model_label(), primary.path, workspaces, reasoning_effort);
 }
 
 // 子窗口（/model、/models、/setup 等）关闭后，把磁盘上的最新配置同步回内存。
@@ -2672,6 +2697,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
     bool resumed = false;
     UsageStats last_turn_usage;
     double last_turn_seconds = 0.0;
+    // 当前对话的思考强度覆盖（空 = 跟随模型默认）；随会话保存与恢复，切换模型/供应商后仍保持。
+    std::string session_reasoning_effort;
     std::vector<std::string> input_history = load_input_history();
     // 把会话自己保存的工作区恢复回来（/add-dir 追加的目录随对话保留），旧会话没有记录时回到配置默认值。
     auto restore_session_workspaces = [&](const json& record) {
@@ -2698,6 +2725,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         if (missing.size() >= total) workspace.reset_to_config();
     };
+    auto sync_reasoning_effort = [&]() { cmdagent::sync_reasoning_effort(config, session_reasoning_effort); };
     auto load_session = [&](const std::string& id) -> bool {
         const auto record = store.load(id);
         if (!record.has_value()) return false;
@@ -2709,6 +2737,12 @@ int repl(AppConfig& config, const ReplOptions& options) {
         json messages = record->contains("messages") ? record->at("messages") : json::array();
         agent.set_messages(std::move(messages));
         session_id = id;
+        session_reasoning_effort.clear();
+        if (record->contains("reasoning_effort") && record->at("reasoning_effort").is_string()) {
+            const std::optional<std::string> saved = parse_reasoning_effort(record->at("reasoning_effort").get<std::string>(), false);
+            if (saved.has_value()) session_reasoning_effort = *saved;
+        }
+        sync_reasoning_effort();
         return true;
     };
     if (!options.resume_id.empty()) {
@@ -2720,6 +2754,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (info.has_value() && load_session(info->id)) resumed = true;
         else out_line(yellow("没有可继续的历史会话，已开始新会话。"));
     }
+    sync_reasoning_effort();
 
     // 辅助面板新窗口：/model、/models、/sessions、/skills、/help、/setup、/doctor 在独立控制台窗口打开，
     // 关闭后回到当前会话并同步模型等配置；非控制台（管道/重定向）或关闭开关时自动回退为内联输出。
@@ -2742,6 +2777,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             return false;
         }
         reload_config_values(config, reasoning_overridden);
+        sync_reasoning_effort();
         if (!reasoning_overridden) renderer.show_reasoning = config.ui.show_reasoning;
         agent.reload_skills();
         if (!iequals(previous_provider, config.api.provider)) out_line(green("✓ ") + "当前供应商已切换为：" + bold("[" + config.api.provider + "]"));
@@ -2754,11 +2790,15 @@ int repl(AppConfig& config, const ReplOptions& options) {
     auto print_banner = [&]() {
         const std::string provider_badge = config.api.provider.empty() ? std::string() : cyan("[" + config.api.provider + "] ");
         const std::string model_name = trim(config.api.model).empty() ? std::string("(未指定模型)") : trim(config.api.model);
+        const std::string effective_effort = reasoning_effort_display(resolve_reasoning_effort(config, session_reasoning_effort));
+        const bool session_effort_active = !trim(session_reasoning_effort).empty();
         const bool full_mode = permissions.mode() == PermissionMode::Full;
         const std::string mode_badge = full_mode ? paint("1;31", "full") : (permissions.mode() == PermissionMode::Smart ? yellow("smart") : green("ask"));
         out("\n" + paint("1;36", "CMDAgent") + dim(" " + std::string(kVersion)) + dim("  ·  原生 Win32 命令行 AI Agent") + "\n");
         out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
-        out("  " + dim("模型  ") + provider_badge + bold(model_name) + "\n");
+        out("  " + dim("模型  ") + provider_badge + bold(model_name) + dim("  ·  思考强度 ") +
+            (session_effort_active ? yellow(effective_effort) : cyan(effective_effort)) +
+            dim("（可用 " + reasoning_effort_choices_text() + (session_effort_active ? " · 会话覆盖" : "") + "）") + "\n");
         out("  " + dim("内核  ") + dim("原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速") + "\n");
         out("  " + dim("权限  ") + mode_badge + dim("  ·  ") + dim("工作区  ") + path_text(workspace.primary_root().path) + "\n");
         out("  " + dim("会话  ") + cyan(session_id) + (resumed ? green("  （已恢复）") : "") + dim("  ·  Skill " + std::to_string(skills.skills().size()) +
@@ -2790,6 +2830,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             argument = trim(input.substr(space + 1));
         }
         command = lower_ascii(command);
+        // 每次命令执行前先用当前会话覆盖刷新运行时思考强度，避免 /model、/provider 等切换后沿用旧默认值。
+        sync_reasoning_effort();
         if (command == "/exit" || command == "/quit") return false;
         if (command == "/clear-data" || command == "/clear_data" || command == "/wipe" || command == "/wipe-data" || command == "/reset-data") {
             out_line(bold("清空所有用户数据"));
@@ -2832,7 +2874,9 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         if (command == "/status") {
             out_line(bold("会话 ") + session_id + dim(" · " + std::to_string(agent.messages().size()) + " 条消息") + (resumed ? dim("（已恢复）") : ""));
-            out_line("模型：" + bold(config.active_model_label()) + "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）");
+            out_line("模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()) + "（最近使用 " + std::to_string(config.api.recent_models.size()) + " 个）");
+            out_line("思考强度：" + bold(reasoning_status_text(config, session_reasoning_effort)) +
+                     dim(" · /effort 或消息末尾 -强度 切换本对话；/dealful <模型> <强度> 设置模型默认"));
             out_line("供应商：" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "] " + dim(config.api.base_url));
             out_line(std::string("权限模式：") + bold(permission_mode_name(permissions.mode())) + "（" + permission_mode_label(permissions.mode()) + "）" +
                      dim(" · 会话规则 " + std::to_string(permissions.session_rules().size()) + " 条 · 永久规则 " + std::to_string(permissions.always_rules().size()) + " 条"));
@@ -2867,6 +2911,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             agent.reset_usage();
             session_id = unique_session_id(store);
             resumed = false;
+            session_reasoning_effort.clear();
+            sync_reasoning_effort();
             renderer.begin_turn();
             clear_screen();
             print_banner();
@@ -2992,17 +3038,121 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             return true;
         }
+        if (command == "/effort" || command == "/thinking-effort" || command == "/reasoning-effort") {
+            if (argument.empty()) {
+                out_line("本对话思考强度：" + bold(reasoning_status_text(config, session_reasoning_effort)));
+                out_line(dim("  用法：/effort <强度|auto>；等价于在消息末尾加 -强度（例如 帮我检查代码 -high）。"));
+                out_line(dim("  可用：" + reasoning_effort_choices_text() + "；auto 清除会话覆盖并跟随模型默认（/dealful 设置模型默认）。"));
+                return true;
+            }
+            const std::optional<std::string> parsed = parse_reasoning_effort(argument, true);
+            if (!parsed.has_value()) {
+                out_line(red("无效思考强度：" + argument) + dim("；可用：" + reasoning_effort_choices_text()));
+                return true;
+            }
+            if (*parsed == "auto") {
+                session_reasoning_effort.clear();
+                sync_reasoning_effort();
+                out_line(green("✓ ") + "已清除本对话思考强度覆盖，恢复模型默认：" +
+                         bold(reasoning_effort_display(resolve_reasoning_effort(config, session_reasoning_effort))));
+            } else {
+                session_reasoning_effort = *parsed;
+                sync_reasoning_effort();
+                out_line(green("✓ ") + "本对话思考强度已设为：" + bold(session_reasoning_effort) +
+                         dim("（后续请求持续生效；-auto 或 /effort auto 恢复模型默认）"));
+            }
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
+            return true;
+        }
+        if (command == "/dealful" || command == "/default" || command == "/default-effort") {
+            const std::string usage_line = "用法：/dealful <模型> <强度|auto>（省略模型则作用当前模型）；可用：" + reasoning_effort_choices_text();
+            if (argument.empty()) {
+                out_line(bold("模型默认思考强度") + dim("（按供应商独立保存于 native-config.json 的 reasoning_defaults）"));
+                bool any = false;
+                for (const ProviderConfig& provider : config.providers) {
+                    if (provider.reasoning_defaults.empty()) continue;
+                    any = true;
+                    out_line("  [" + provider.name + "]");
+                    for (const auto& [model, effort] : provider.reasoning_defaults) out_line("    " + model + " -> " + effort);
+                }
+                if (!any) out_line(dim("  （尚未设置任何模型默认；未设置时为 auto，不发送 reasoning_effort）"));
+                out_line("当前模型：" + bold(config.active_model_label()) + " · 本对话思考强度：" + bold(reasoning_status_text(config, session_reasoning_effort)));
+                out_line(dim(usage_line));
+                return true;
+            }
+            const std::string trimmed = trim(argument);
+            const std::size_t space = trimmed.find_last_of(" \t");
+            std::string effort_token;
+            std::string model_spec;
+            if (space == std::string::npos) {
+                effort_token = trimmed;
+            } else {
+                effort_token = trim(trimmed.substr(space + 1));
+                model_spec = trim(trimmed.substr(0, space));
+            }
+            const std::optional<std::string> parsed = parse_reasoning_effort(effort_token, true);
+            if (!parsed.has_value()) {
+                out_line(red("无效参数：") + effort_token);
+                out_line(dim(usage_line));
+                return true;
+            }
+            ModelSelection selection;
+            try {
+                if (model_spec.empty()) {
+                    if (trim(config.api.model).empty()) {
+                        out_line(red("当前尚未指定模型；请写全：/dealful <模型> <强度>"));
+                        return true;
+                    }
+                    selection = {config.api.provider, config.api.model};
+                } else {
+                    selection = config.parse_model_selection(model_spec);
+                }
+            } catch (const std::exception& error) {
+                out_line(red("解析模型失败：") + error.what());
+                return true;
+            }
+            ProviderConfig* provider = config.find_provider(selection.provider);
+            if (!provider) { out_line(red("未知供应商：") + selection.provider); return true; }
+            std::string model_key = trim(selection.model);
+            if (model_key.empty()) { out_line(red("模型名称不能为空。")); return true; }
+            for (const std::string& known : provider->models) {
+                if (iequals(known, model_key)) { model_key = known; break; }
+            }
+            provider->set_reasoning_default(model_key, *parsed);
+            const bool saved = config.persist();
+            const bool active = iequals(provider->name, config.api.provider) && iequals(model_key, config.api.model);
+            if (active) sync_reasoning_effort();
+            const std::string label = format_model_label(provider->name, model_key);
+            if (*parsed == "auto") {
+                out_line(green("✓ ") + "已清除模型默认思考强度：" + bold(label) + dim(" → auto（不发送 reasoning_effort）"));
+            } else {
+                out_line(green("✓ ") + "已设置模型默认思考强度：" + bold(label) + dim(" → ") + cyan(*parsed));
+            }
+            if (active) {
+                if (!trim(session_reasoning_effort).empty()) {
+                    out_line(dim("当前对话存在会话覆盖 ") + yellow(session_reasoning_effort) +
+                             dim("，仍优先使用；输入 -auto 或 /effort auto 可恢复模型默认。"));
+                } else {
+                    out_line(dim("当前生效：") + bold(reasoning_effort_display(config.api.reasoning_effort)));
+                }
+            } else {
+                out_line(dim("已写入供应商 [" + provider->name + "] 的独立配置；切换到该模型后生效。"));
+            }
+            if (!saved) out_line(yellow("提示：写入配置文件失败，本次运行内仍生效。"));
+            return true;
+        }
         if (command == "/reasoning" || command == "/thinking" || command == "/cot") {
             if (argument.empty()) {
                 out_line("思考过程（CoT）显示：" + bold(renderer.show_reasoning ? "on（展示）" : "off（不展示）"));
                 out_line(dim("  使用 /reasoning on|off 切换；设置会写入配置 ui.show_reasoning，下次启动继续生效。"));
+                out_line(dim("  调整思考强度（reasoning_effort）请用 /effort <强度|auto>、消息末尾 -强度，或 /dealful 设置模型默认。"));
                 return true;
             }
             const std::string value = lower_ascii(argument);
             bool enabled = true;
             if (value == "on" || value == "show" || value == "yes" || value == "true" || value == "1") enabled = true;
             else if (value == "off" || value == "hide" || value == "no" || value == "false" || value == "0") enabled = false;
-            else { out_line(red("用法：/reasoning on|off")); return true; }
+            else { out_line(red("用法：/reasoning on|off") + dim("；调整思考强度请用 /effort <强度> 或 /dealful <模型> <强度>")); return true; }
             config.ui.show_reasoning = enabled;
             renderer.show_reasoning = enabled;
             const bool saved = config.persist();
@@ -3013,7 +3163,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (command == "/model") {
             if (argument.empty()) {
                 if (launch_aux_panel({"model"})) return true;
-                out_line("当前模型：" + bold(config.active_model_label()));
+                out_line("当前模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()));
+                out_line("本对话思考强度：" + bold(reasoning_status_text(config, session_reasoning_effort)));
                 if (config.api.recent_models.size() > 1) {
                     out_line(dim("最近使用："));
                     for (std::size_t index = 0; index < config.api.recent_models.size(); ++index) {
@@ -3026,11 +3177,14 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             if (is_digits(argument)) {
                 const std::size_t index = static_cast<std::size_t>(std::stoul(argument));
-                if (index >= 1 && index <= config.api.recent_models.size()) { select_model(config, config.api.recent_models[index - 1]); return true; }
+                if (index >= 1 && index <= config.api.recent_models.size()) {
+                    if (select_model(config, config.api.recent_models[index - 1])) sync_reasoning_effort();
+                    return true;
+                }
                 out_line(red("无效序号，") + "/model 查看最近使用列表。");
                 return true;
             }
-            select_model(config, argument);
+            if (select_model(config, argument)) sync_reasoning_effort();
             return true;
         }
         if (command == "/provider" || command == "/providers") {
@@ -3195,7 +3349,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (!fs::is_directory(path)) { out_line(red("目录不存在：") + path_text(path)); return true; }
             workspace.add_root(path, true, true);
             agent.reload_skills(); // 刷新系统提示中的工作区说明
-            save_session(config, store, session_id, agent, workspace);
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
             out_line(green("✓ ") + "已添加工作区：" + path_text(path) + dim("（读写，本对话始终有效，随会话保存）"));
             return true;
         }
@@ -3223,7 +3377,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 last_turn_seconds = seconds;
                 print_turn_usage(compact_before, agent.usage(), seconds, agent);
             }
-            save_session(config, store, session_id, agent, workspace);
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
             return true;
         }
         if (command == "/init") {
@@ -3714,6 +3868,24 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 if (pending_task.empty()) continue;
                 user_input = pending_task;
             }
+            // 消息末尾 -强度：只剥离合法档位，作为本对话后续持续生效的思考强度覆盖。
+            const TrailingReasoningEffort trailing_effort = extract_trailing_reasoning_effort(user_input);
+            if (trailing_effort.effort.has_value()) {
+                if (*trailing_effort.effort == "auto") {
+                    session_reasoning_effort.clear();
+                    sync_reasoning_effort();
+                    out_line(green("✓ ") + "本对话思考强度已恢复模型默认：" +
+                             bold(reasoning_effort_display(resolve_reasoning_effort(config, session_reasoning_effort))));
+                } else {
+                    session_reasoning_effort = *trailing_effort.effort;
+                    sync_reasoning_effort();
+                    out_line(green("✓ ") + "本对话思考强度已切换为：" + bold(session_reasoning_effort) +
+                             dim("（从现在起本对话持续生效；-auto 恢复模型默认）"));
+                }
+                save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
+                user_input = trailing_effort.prompt;
+                if (trim(user_input).empty()) continue;
+            }
             const MentionExpansion mention = expand_file_mentions(workspace, user_input, static_cast<std::size_t>(std::max(1, config.context.max_file_chars)));
             if (!mention.attached.empty()) {
                 std::string joined;
@@ -3732,6 +3904,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             set_cancel_requested(false);
             g_cancel_presses.store(0);
+            sync_reasoning_effort();
             renderer.begin_turn();
             const std::string result = agent.run(user_input);
             renderer.finish_turn();
@@ -3742,25 +3915,25 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 last_turn_seconds = seconds;
                 print_turn_usage(turn_usage_before, agent.usage(), seconds, agent);
             }
-            save_session(config, store, session_id, agent, workspace);
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
         } catch (const CancelledByUser& error) {
             renderer.finish_turn();
             append_cancel_notice();
             out("\n" + yellow("■ 已取消") + dim(std::string("：") + error.what()) + "\n");
             print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
-            save_session(config, store, session_id, agent, workspace);
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
         } catch (const AgentError& error) {
             renderer.finish_turn();
             err_line(red("错误：") + error.what());
             print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
-            save_session(config, store, session_id, agent, workspace);
+            save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
         } catch (const std::exception& error) {
             renderer.finish_turn();
             err_line(red("错误：") + error.what());
             print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
         }
     }
-    save_session(config, store, session_id, agent, workspace);
+    save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
     return 0;
 }
 
@@ -3795,6 +3968,7 @@ int run_task_command(AppConfig& config, const Options& options) {
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
     std::string session_id = unique_session_id(store);
+    std::string session_reasoning_effort;
     if (!options.resume_id.empty()) {
         const auto info = store.find(options.resume_id);
         if (info.has_value()) {
@@ -3803,6 +3977,10 @@ int run_task_command(AppConfig& config, const Options& options) {
                 json messages = record->contains("messages") ? record->at("messages") : json::array();
                 agent.set_messages(std::move(messages));
                 session_id = info->id;
+                if (record->contains("reasoning_effort") && record->at("reasoning_effort").is_string()) {
+                    const std::optional<std::string> saved = parse_reasoning_effort(record->at("reasoning_effort").get<std::string>(), false);
+                    if (saved.has_value()) session_reasoning_effort = *saved;
+                }
             }
         } else out_line(yellow("未找到会话：") + options.resume_id + "，已开始新会话。");
     } else if (options.continue_latest) {
@@ -3813,9 +3991,14 @@ int run_task_command(AppConfig& config, const Options& options) {
                 json messages = record->contains("messages") ? record->at("messages") : json::array();
                 agent.set_messages(std::move(messages));
                 session_id = info->id;
+                if (record->contains("reasoning_effort") && record->at("reasoning_effort").is_string()) {
+                    const std::optional<std::string> saved = parse_reasoning_effort(record->at("reasoning_effort").get<std::string>(), false);
+                    if (saved.has_value()) session_reasoning_effort = *saved;
+                }
             }
         }
     }
+    sync_reasoning_effort(config, session_reasoning_effort);
     if (trim(config.api.model).empty()) {
         throw ConfigError("当前供应商 [" + config.api.provider + "] 尚未指定模型，请先指定模型（例如 --model <模型> 或在交互会话中用 /models、/model 选择）。");
     }
@@ -3835,13 +4018,13 @@ int run_task_command(AppConfig& config, const Options& options) {
         renderer.finish_turn();
         if (!renderer.anything) out("\n" + result + "\n");
         print_turn_usage(task_usage_before, agent.usage(), elapsed_seconds(task_started), agent);
-        save_session(config, store, session_id, agent, workspace);
+        save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
         return 0;
     } catch (const CancelledByUser& error) {
         renderer.finish_turn();
         err_line(yellow("已取消：") + error.what());
         print_turn_usage(task_usage_before, agent.usage(), elapsed_seconds(task_started), agent);
-        save_session(config, store, session_id, agent, workspace);
+        save_session(config, store, session_id, agent, workspace, session_reasoning_effort);
         return 130;
     }
 }

@@ -16,6 +16,7 @@
 #include "cmdagent/mcp.hpp"
 #include "cmdagent/permissions.hpp"
 #include "cmdagent/prompts.hpp"
+#include "cmdagent/reasoning.hpp"
 #include "cmdagent/safety.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
@@ -1380,6 +1381,113 @@ private:
     std::thread thread_;
 };
 
+void test_reasoning_effort(const fs::path& base, const fs::path& workspace) {
+    auto throws_config = [](const std::function<void()>& action) {
+        try { action(); return false; } catch (const ConfigError&) { return true; } catch (...) { return false; }
+    };
+
+    check(parse_reasoning_effort("HIGH") == std::optional<std::string>("high") &&
+          parse_reasoning_effort("med") == std::optional<std::string>("medium") &&
+          parse_reasoning_effort("xhigh") == std::optional<std::string>("xhigh") &&
+          parse_reasoning_effort("最高") == std::optional<std::string>("max") &&
+          parse_reasoning_effort("自动", true) == std::optional<std::string>("auto") &&
+          !parse_reasoning_effort("自动", false).has_value() &&
+          !parse_reasoning_effort("bogus", true).has_value(),
+          "思考强度解析支持规范名、别名、中文与 auto 开关");
+    check(reasoning_effort_choices_text() == "auto/minimal/low/medium/high/xhigh/max" &&
+          reasoning_choices_suffix().find("minimal/low/medium/high/xhigh/max") != std::string::npos,
+          "思考强度展示串包含全部档位");
+
+    const TrailingReasoningEffort suffix = extract_trailing_reasoning_effort("帮我检查代码 -high");
+    check(suffix.effort.has_value() && *suffix.effort == "high" && suffix.prompt == "帮我检查代码", "消息末尾 -强度 被正确剥离");
+    const TrailingReasoningEffort upper = extract_trailing_reasoning_effort("修复 bug -MAX");
+    check(upper.effort.has_value() && *upper.effort == "max" && upper.prompt == "修复 bug", "消息末尾 -强度 大小写不敏感");
+    const TrailingReasoningEffort only_auto = extract_trailing_reasoning_effort("-auto");
+    check(only_auto.effort.has_value() && *only_auto.effort == "auto" && only_auto.prompt.empty(), "单独的 -auto 只切换强度不发送空消息");
+    const TrailingReasoningEffort plain = extract_trailing_reasoning_effort("只是普通文本 -unknown");
+    check(!plain.effort.has_value() && plain.prompt == "只是普通文本 -unknown", "非法的尾部 -词 原样保留");
+    const TrailingReasoningEffort hyphen = extract_trailing_reasoning_effort("foo-bar-high");
+    check(!hyphen.effort.has_value() && hyphen.prompt == "foo-bar-high", "非独立 token 的连字符内容不被误判为强度");
+
+    json data = default_config_data(workspace, workspace / L"skills");
+    data["api"]["provider"] = "openai";
+    data["api"]["model"] = "gpt-5";
+    data["api"]["recent_models"] = json::array({"[openai] gpt-5"});
+    data["providers"] = json::array({
+        {{"name", "openai"}, {"base_url", "https://api.openai.com/v1"}, {"api_key", "sk-openai"},
+         {"models", {"gpt-5", "gpt-4o"}}, {"reasoning_defaults", {{"gpt-5", "high"}, {"gpt-4o", "auto"}}}},
+        {{"name", "deepseek"}, {"base_url", "https://api.deepseek.com/v1"}, {"api_key", "sk-deepseek"},
+         {"models", {"deepseek-chat", "deepseek-reasoner"}}, {"reasoning_defaults", {{"deepseek-reasoner", "low"}}}}
+    });
+    AppConfig config = AppConfig::from_json(base / L"reasoning.json", data);
+    check(config.api.provider == "openai" && config.api.model == "gpt-5" && config.api.reasoning_effort == "high",
+          "加载配置时按当前供应商与模型得到默认思考强度");
+    check(config.find_provider("openai")->reasoning_default_for("GPT-5") == "high" &&
+          config.find_provider("openai")->reasoning_default_for("gpt-4o").empty() &&
+          config.find_provider("deepseek")->reasoning_default_for("deepseek-reasoner") == "low",
+          "各供应商的 reasoning_defaults 相互独立，auto 不写入默认表");
+    check(resolve_reasoning_effort(config, "") == "high" && resolve_reasoning_effort(config, "max") == "max" &&
+          resolve_reasoning_effort(config, "bogus") == "high",
+          "会话覆盖优先于模型默认，非法覆盖被忽略");
+
+    config.select_model("deepseek", "deepseek-reasoner");
+    check(config.api.reasoning_effort == "low", "切换供应商/模型后读取该供应商自己的模型默认强度");
+    config.select_model("openai", "gpt-4o");
+    check(config.api.reasoning_effort.empty(), "未配置默认强度的模型保持 auto（不发送 reasoning_effort）");
+    config.select_model("openai", "gpt-5");
+    check(config.api.reasoning_effort == "high", "切回配置过默认强度的模型恢复其强度");
+
+    ProviderConfig* openai = config.find_provider("openai");
+    openai->set_reasoning_default("gpt-5", "xhigh");
+    check(openai->reasoning_default_for("gpt-5") == "xhigh", "set_reasoning_default 更新模型默认强度");
+    openai->set_reasoning_default("gpt-5", "auto");
+    check(openai->reasoning_default_for("gpt-5").empty(), "set_reasoning_default auto 清除模型默认强度");
+    openai->set_reasoning_default("gpt-5", "medium");
+    sync_reasoning_effort(config, "");
+    check(config.api.reasoning_effort == "medium", "sync_reasoning_effort 将模型默认写入运行时 ApiConfig");
+    sync_reasoning_effort(config, "max");
+    check(config.api.reasoning_effort == "max", "sync_reasoning_effort 会话覆盖写入运行时 ApiConfig");
+    check(reasoning_status_text(config, "max").find("会话覆盖") != std::string::npos &&
+          reasoning_status_text(config, "").find("模型默认") != std::string::npos,
+          "思考强度状态文本区分会话覆盖与模型默认");
+    sync_reasoning_effort(config, "");
+
+    check(config.persist(), "含思考强度默认值的配置持久化");
+    AppConfig reloaded = load_config(config.path);
+    check(reloaded.find_provider("openai")->reasoning_default_for("gpt-5") == "medium" &&
+          reloaded.find_provider("deepseek")->reasoning_default_for("deepseek-reasoner") == "low" &&
+          reloaded.api.reasoning_effort == "medium",
+          "思考强度默认值随各供应商独立 JSON 持久化并重新加载");
+    json bad_defaults = data;
+    bad_defaults["providers"][0]["reasoning_defaults"] = {{"gpt-5", "bogus"}};
+    check(throws_config([&]() { AppConfig::from_json(base / L"reasoning-bad.json", bad_defaults); }),
+          "非法 reasoning_defaults 强度值抛出 ConfigError");
+    json scalar_defaults = data;
+    scalar_defaults["providers"][0]["reasoning_defaults"] = "high";
+    check(throws_config([&]() { AppConfig::from_json(base / L"reasoning-bad-type.json", scalar_defaults); }),
+          "非对象 reasoning_defaults 抛出 ConfigError");
+
+    ApiConfig payload_config;
+    payload_config.model = "gpt-5";
+    payload_config.max_tokens = 4096;
+    payload_config.temperature = 0.2;
+    const json messages = json::array({json{{"role", "user"}, {"content", "hi"}}});
+    json payload = build_chat_request_payload(payload_config, messages, json::array());
+    check(!payload.contains("reasoning_effort") && payload.value("stream", false) && payload.value("model", "") == "gpt-5",
+          "auto 时不向请求体发送 reasoning_effort");
+    payload_config.reasoning_effort = "high";
+    payload = build_chat_request_payload(payload_config, messages, json::array());
+    check(payload.contains("reasoning_effort") && payload.at("reasoning_effort") == "high", "非 auto 时请求体携带 reasoning_effort");
+
+    SessionStore store(base / L"reasoning-sessions");
+    const json session_messages = json::array({json{{"role", "user"}, {"content", "hello"}}});
+    check(store.save("r1", session_messages, "[openai] gpt-5", workspace, json::array(), "high"), "保存带会话思考强度的会话");
+    auto loaded = store.load("r1");
+    check(loaded.has_value() && loaded->value("reasoning_effort", "") == "high", "会话记录保存 reasoning_effort");
+    check(store.save("r1", session_messages, "[openai] gpt-5", workspace, json::array(), "") && !store.load("r1")->contains("reasoning_effort"),
+          "清除会话强度覆盖后从会话记录移除 reasoning_effort");
+}
+
 void test_http_client() {
     check(http_url_encode("a b&c/中") == "a%20b%26c%2F%E4%B8%AD", "http_url_encode 编码查询参数");
 
@@ -1809,6 +1917,10 @@ int main() {
     cmdagent::run_test("multi provider", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_multi_provider(env.base, env.workspace);
+    });
+    cmdagent::run_test("reasoning effort", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_reasoning_effort(env.base, env.workspace);
     });
     cmdagent::run_test("http client and cancellation", [&] {
         cmdagent::test_http_client();

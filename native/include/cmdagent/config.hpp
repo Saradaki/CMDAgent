@@ -22,6 +22,8 @@ struct ApiConfig {
     int max_retries = 2;
     std::map<std::string, std::string> extra_headers;
     std::vector<std::string> recent_models;
+    // 运行时有效思考强度（reasoning_effort）；空字符串表示不发送该字段（auto）。
+    std::string reasoning_effort;
     std::string resolved_api_key() const;
 };
 
@@ -43,7 +45,12 @@ struct ProviderConfig {
     std::vector<std::string> models;
     // 该供应商上次使用的模型（切换供应商时自动恢复）。
     std::string last_model;
+    // 按模型配置的默认思考强度（模型 ID -> 规范强度名）；未列出的模型为 auto。
+    std::map<std::string, std::string> reasoning_defaults;
     std::string resolved_api_key() const;
+    std::string reasoning_default_for(const std::string& model) const;
+    // 设置或清除（effort="auto"）某模型的默认思考强度（写入供应商独立配置）。
+    void set_reasoning_default(const std::string& model, const std::string& effort_or_auto);
 };
 
 struct ModelSelection {

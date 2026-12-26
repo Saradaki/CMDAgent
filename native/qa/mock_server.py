@@ -115,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
         tool_results = [m for m in messages[last_user_index + 1:] if m.get("role") == "tool"]
         stream = bool(payload.get("stream")) if isinstance(payload, dict) else False
         usage = {"prompt_tokens": 128, "completion_tokens": 32, "total_tokens": 160}
-        log(f"[模型] chat stream={stream} 用户消息={last_user[:40]!r} 已有工具结果={len(tool_results)}")
+        log(f"[模型] chat stream={stream} reasoning_effort={payload.get('reasoning_effort', '(未发送)')!r} 用户消息={last_user[:40]!r} 已有工具结果={len(tool_results)}")
 
         if "慢" in last_user:
             self.send_response(200)
