@@ -17,6 +17,9 @@
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
 #endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
 
 namespace cmdagent {
 namespace {
@@ -505,7 +508,7 @@ struct ScopedRawConsoleInput {
         handle = GetStdHandle(STD_INPUT_HANDLE);
         if (handle == nullptr || handle == INVALID_HANDLE_VALUE || !GetConsoleMode(handle, &old_mode)) return;
         DWORD mode = old_mode;
-        if (raw) mode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        if (raw) mode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT);
         else mode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
         if (SetConsoleMode(handle, mode)) changed = true;
     }
@@ -669,6 +672,13 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
     }
     ScopedRawConsoleInput raw(true);
     const bool vt = g_vt_enabled;
+    // 提示词前的空行只在进入输入行时输出一次；每次按键重绘只能使用单行提示词，
+    // 否则重绘里带 '\n' 会导致每输入一个字符就换到下一行。
+    std::size_t prompt_leading_size = 0;
+    while (prompt_leading_size < prompt.size() && (prompt[prompt_leading_size] == '\n' || prompt[prompt_leading_size] == '\r')) ++prompt_leading_size;
+    const std::string leading_newlines = prompt.substr(0, prompt_leading_size);
+    const std::string active_prompt = prompt.substr(prompt_leading_size);
+    if (!leading_newlines.empty()) out(leading_newlines);
     std::wstring buffer;
     std::size_t cursor = 0;
     std::size_t history_index = history.size();
@@ -678,15 +688,15 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
     auto render = [&]() {
         const std::string text = utf8_from_wide(buffer);
         if (vt) {
-            std::string line = "\r\x1b[2K" + prompt + text;
+            std::string line = "\r\x1b[2K" + active_prompt + text;
             const std::size_t tail = tail_display_cells(buffer, cursor);
             if (tail > 0) line += "\x1b[" + std::to_string(tail) + "D";
             out(line);
         } else {
             std::size_t cells = 0;
-            for (wchar_t c : wide_from_utf8(prompt)) cells += static_cast<std::size_t>(wchar_display_cells(c));
+            for (wchar_t c : wide_from_utf8(active_prompt)) cells += static_cast<std::size_t>(wchar_display_cells(c));
             for (wchar_t c : buffer) cells += static_cast<std::size_t>(wchar_display_cells(c));
-            std::string line = "\r" + prompt + text;
+            std::string line = "\r" + active_prompt + text;
             if (last_cells > static_cast<int>(cells)) line += std::string(static_cast<std::size_t>(last_cells) - cells, ' ');
             last_cells = static_cast<int>(cells);
             out(line);
