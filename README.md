@@ -197,6 +197,9 @@ python -m unittest discover -s tests
 - 没有把编译产物（exe、dll、obj、pdb、`native/bin/`、`native/build/`）、用户数据（`Data/`）或任何 API Key / `.env` 提交进仓库
 - 提交信息尽量遵循 `feat:` / `fix:` / `docs:` / `refactor:` / `chore:` 前缀
 
+## AI生成声明
+本仓库包含AI生成的内容，除本项目构想和开发规划工程规范由作者设计以外，代码都是AI写的。
+
 ## 许可证
 
 本项目采用 **MIT License** 开源，Copyright (c) 2026 Saradiki，完整条款见 [`LICENSE`](LICENSE)。使用本软件即表示你已阅读并同意首次启动展示的 EULA；如不同意，请停止使用并删除本软件。
