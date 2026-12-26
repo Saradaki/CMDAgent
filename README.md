@@ -7,6 +7,10 @@
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](native/CMakeLists.txt)
 [![Release](https://img.shields.io/badge/release-v0.3.4-orange.svg)](https://github.com/Saradaki/CMDAgent/releases)
 
+
+## 一些必要的特殊说明
+作者只是一个学生党，只有放假有时间更新，欢迎大家积极提出issues和改进意见
+
 ## 简介
 
 CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参考 Claude Code / Codex CLI。它通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具，直接读写文件、搜索代码、执行 CMD / PowerShell 命令，并把每一次高风险操作交给你确认；文件改动可撤销，会话可恢复，上下文可压缩。
