@@ -82,13 +82,24 @@ std::string utf16le_base64(const std::wstring& value) {
     return base64_encode(bytes);
 }
 
+std::wstring powershell_executable() {
+    wchar_t windows_dir[MAX_PATH] = {};
+    const UINT length = GetWindowsDirectoryW(windows_dir, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const fs::path candidate = fs::path(windows_dir) / L"System32" / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        std::error_code error;
+        if (fs::is_regular_file(candidate, error)) return candidate.wstring();
+    }
+    return L"powershell.exe";
+}
+
 std::wstring command_line_for(const std::string& shell, const std::string& command) {
     const wchar_t* comspec = _wgetenv(L"COMSPEC");
-    const std::wstring cmd_path = comspec && *comspec ? comspec : L"cmd.exe";
+    std::wstring cmd_path = comspec && *comspec ? comspec : L"cmd.exe";
     if (shell == "cmd") {
         return quote_windows_argument(cmd_path) + L" /d /s /c \"" + wide_from_utf8(command) + L"\"";
     }
-    return quote_windows_argument(L"powershell.exe") + L" -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+    return quote_windows_argument(powershell_executable()) + L" -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
         wide_from_utf8(utf16le_base64(wide_from_utf8(command)));
 }
 
@@ -113,6 +124,40 @@ std::wstring build_environment(const CommandPolicy& policy, const fs::path& work
         std::wstring lower = wide_from_utf8(key);
         std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
         variables[lower] = wide_from_utf8(value);
+    }
+    // 软件自带 Python：把 <软件目录>\Python 与 Scripts 放到 PATH 最前面，模型执行 `python` 时优先使用内置版本；
+    // 同时提供 CMDAGENT_PYTHON 绝对路径，避免 PATH 被用户环境改乱或系统 PATH 损坏导致找不到解释器。
+    if (bundled_python_available()) {
+        const fs::path python_dir = bundled_python_directory();
+        const fs::path scripts_dir = python_dir / L"Scripts";
+        std::wstring prefix = L"\"" + python_dir.wstring() + L"\";\"" + scripts_dir.wstring() + L"\"";
+        auto lowercase_wide = [](std::wstring value) {
+            std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+            return value;
+        };
+        std::wstring python_dir_lower = lowercase_wide(python_dir.wstring());
+        auto existing = variables.find(L"path");
+        if (existing != variables.end() && !existing->second.empty()) {
+            // 只有内置 Python 目录已经位于 PATH 最前面时才不重复添加；位于 PATH 其他位置时仍前置，确保优先使用内置解释器。
+            const std::wstring existing_lower = lowercase_wide(existing->second);
+            const bool already_first = existing_lower.starts_with(python_dir_lower + L";") || existing_lower.starts_with(python_dir_lower + L"\\") ||
+                existing_lower.starts_with(L"\"" + python_dir_lower + L"\";");
+            if (!already_first) existing->second = prefix + L";" + existing->second;
+        } else {
+            variables[L"path"] = prefix;
+        }
+        variables[L"cmdagent_python"] = bundled_python_executable().wstring();
+        variables.emplace(L"pythonutf8", L"1");
+        variables.emplace(L"pythonioencoding", L"utf-8");
+    }
+    // 兼容 PowerShell 7 的 PSModulePath 可能被旧环境破坏；保留原值即可，仅补齐缺失的 SystemRoot/ComSpec。
+    if (!variables.contains(L"systemroot")) {
+        wchar_t buffer[MAX_PATH] = {};
+        const UINT length = GetWindowsDirectoryW(buffer, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) variables[L"systemroot"] = std::wstring(buffer, length);
+    }
+    if (!variables.contains(L"comspec") && variables.contains(L"systemroot")) {
+        variables[L"comspec"] = variables[L"systemroot"] + L"\\System32\\cmd.exe";
     }
     variables[L"cmdagent_workspace"] = workspace.wstring();
     std::wstring result;

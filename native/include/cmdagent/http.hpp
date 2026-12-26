@@ -1,0 +1,41 @@
+#pragma once
+#include "cmdagent/common.hpp"
+
+namespace cmdagent {
+
+// 可取消的 HTTP 请求参数与结果。底层使用异步 WinHTTP：
+// 等待期间以 100ms 轮询 cancel_requested()，Ctrl+C 时立即关闭请求句柄，
+// 不会像同步 WinHTTP 那样阻塞到超时。
+struct HttpRequestOptions {
+    std::string method = "GET";
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    int timeout_seconds = 30;
+    std::size_t max_body_bytes = 64 * 1024 * 1024;
+    // 在主线程按到达顺序回调响应正文分片（可用于 SSE 流式解析）。
+    std::function<void(const std::string&)> on_chunk;
+};
+
+struct HttpResult {
+    bool ok = false;
+    bool cancelled = false;
+    int status = 0;
+    std::string body;
+    std::map<std::string, std::string> headers; // 键为小写
+    std::string error;
+
+    std::string header(const std::string& name) const {
+        const auto found = headers.find(lower_ascii(name));
+        return found == headers.end() ? std::string() : found->second;
+    }
+};
+
+// 执行一次 HTTP/HTTPS 请求。网络/协议错误不抛异常，返回 ok=false 与 error；
+// 用户取消时返回 cancelled=true（error 中也带说明）。
+HttpResult http_request(const HttpRequestOptions& options);
+
+// URL 查询参数编码工具（供 API 客户端复用）。
+std::string http_url_encode(const std::string& value);
+
+} // namespace cmdagent

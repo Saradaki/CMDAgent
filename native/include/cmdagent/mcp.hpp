@@ -16,13 +16,15 @@ struct McpServerStatus {
     bool enabled = true;
     bool running = false;
     std::string error;
-    std::string command;
+    std::string command;   // stdio 命令或 HTTP 端点说明
+    std::string transport; // "stdio" 或 "http"
+    std::string endpoint;
     int tool_count = 0;
 };
 
-// 基于 stdio（换行分隔 JSON-RPC 2.0）的 MCP 客户端管理器。
-// 每个配置的 MCP 服务作为独立子进程运行；连接后执行 initialize / tools/list，并把工具暴露为
-// mcp__<server>__<tool>，由 Agent 在权限审批后调用 tools/call。
+// MCP 客户端管理器：支持 stdio（子进程换行分隔 JSON-RPC 2.0）与
+// Streamable HTTP（POST + JSON/SSE、HTTPS、Mcp-Session-Id、MCP-Protocol-Version、自定义请求头）。
+// 连接后执行 initialize / tools/list，并把工具暴露为 mcp__<server>__<tool>，由 Agent 在权限审批后调用。
 class McpManager {
 public:
     McpManager(AppConfig& config, const fs::path& default_cwd = {});

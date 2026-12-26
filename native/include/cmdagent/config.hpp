@@ -117,15 +117,22 @@ struct SkillsConfig {
     int max_total_chars = 40000;
 };
 
-// 一个通过 stdio 启动的 MCP（Model Context Protocol）服务。
+// 一个 MCP（Model Context Protocol）服务：
+// - stdio：通过子进程标准输入/输出交换换行分隔的 JSON-RPC 2.0；
+// - http：通过 Streamable HTTP（POST + JSON/SSE 流，支持 HTTPS、Mcp-Session-Id、MCP-Protocol-Version、自定义请求头）。
 struct McpServerConfig {
     std::string name;
-    std::string command;
-    std::vector<std::string> args;
-    std::map<std::string, std::string> env;
-    std::string cwd;
+    std::string transport;            // 空 = 自动（有 url 用 http，否则 stdio）；"stdio" / "http"
+    std::string command;              // stdio 启动命令
+    std::vector<std::string> args;    // stdio 参数
+    std::map<std::string, std::string> env; // stdio 环境变量
+    std::string cwd;                  // stdio 工作目录
+    std::string url;                  // http 端点 URL（https:// 或 http://）
+    std::map<std::string, std::string> headers; // http 额外请求头（如 Authorization）
     bool enabled = true;
     int timeout = 30;
+
+    bool is_http() const { return iequals(transport, "http") || iequals(transport, "https") || iequals(transport, "streamable-http") || (trim(transport).empty() && !trim(url).empty()); }
 };
 
 struct McpConfig {
@@ -185,6 +192,10 @@ fs::path app_data_directory();
 fs::path app_temp_directory();
 // 用户 Skill 目录（<Data>/skills）：可直接放入 <名称>/SKILL.md，也可用 /skill add 安装。
 fs::path user_skills_directory();
+// 随软件分发的内置 Python 3.x 目录（<软件目录>/Python）与解释器路径。
+fs::path bundled_python_directory();
+fs::path bundled_python_executable();
+bool bundled_python_available();
 // 清空所有用户数据：删除 Data 与 Temp 目录下的全部内容并重建空的 Data/Temp 目录。失败时抛出 AgentError。
 void clear_user_data();
 // 在 Temp 目录中创建一个唯一的空临时文件并返回路径（目录不存在时自动创建）。

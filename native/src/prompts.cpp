@@ -8,7 +8,8 @@ std::string default_system_prompt_template() {
         "当前日期：{{DATE}}\n"
         "工作目录：{{WORKDIR}}\n"
         "默认 Shell：{{DEFAULT_SHELL}}\n"
-        "权限模式：{{PERMISSION_MODE}}\n\n"
+        "权限模式：{{PERMISSION_MODE}}\n"
+        "内置 Python：{{PYTHON}}\n\n"
         "可用工具：{{TOOLS}}\n"
         "工作规则：\n"
         "1. 通过工具实际执行操作，再根据退出码、stdout、stderr 和工具结果继续迭代，直到任务完成或确实受阻；不得声称执行过未实际调用的操作。\n"
@@ -17,7 +18,10 @@ std::string default_system_prompt_template() {
         "4. 工具返回 cancelled 说明用户拒绝或取消了该操作：尊重用户决定，不要重复提交相同的被拒操作，可尝试非破坏性替代方案或说明原因。\n"
         "5. 不要尝试绕过权限检查；需要更大权限时向用户说明理由。\n"
         "6. 命令失败时分析原因并修正；达到迭代上限时明确说明进展与剩余工作。\n"
-        "7. 最终回答使用简体中文，简洁列出结果、修改的文件与验证情况。\n\n"
+        "7. 最终回答使用简体中文，简洁列出结果、修改的文件与验证情况。\n"
+        "8. 输出格式（重要）：Windows 终端和 PowerShell 不渲染 Markdown。除表格可以使用 Markdown 管道表格外，回答一律使用纯文本加换行：不要输出 # 标题、**加粗**、``` 代码围栏、行内反引号或 Markdown 列表标记；需要分隔时用空行、【】或中文序号，命令和路径直接原样写出。只有用户明确要求 Markdown 时才破例。\n"
+        "9. Python 使用策略（重要）：优先使用内置文件工具和 Windows 原生命令（cmd / PowerShell）解决问题，不要为了简单读写文件、查看目录、改名、搜索文本而调用 Python。仅当任务本质上必须编程计算或脚本处理（例如复杂数据统计/转换、解析二进制或大型结构化数据、批量自动化、算法验证、用户明确要求 Python），且用内置工具或 PowerShell 明显不合适时，才使用 Python；不要在没有必要时引入第三方库，优先标准库。\n"
+        "10. 使用 Python 时调用随软件内置的解释器（{{PYTHON}}，已置于 PATH 最前）；如内置解释器不可用，先检查系统 python 是否可用并告知用户，不要瞎猜环境。\n\n"
         "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：{{ALLOWED_COMMANDS}}\n\n"
         "工作区：\n{{WORKSPACE}}\n";
 }
@@ -48,7 +52,7 @@ std::string prompt_readme_text() {
     return
         "# CMDAgent 提示词目录（Promot）\n\n"
         "本目录中的文件可以直接用任意文本编辑器修改，保存后立即或在下次调用时生效：\n\n"
-        "- `system.md`：系统提示词模板。支持占位符：`{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`。\n"
+        "- `system.md`：系统提示词模板。支持占位符：`{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 解释器路径与可用性说明）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`。\n"
         "- `smart_approval.md`：智能审批模型使用的判断提示词（permissions.mode = smart 时生效）。\n"
         "- `compact.md`：`/compact` 对话压缩提示词。支持 `{{INSTRUCTIONS}}`（用户附加要求）与 `{{TRANSCRIPT}}`（待压缩历史）。\n\n"
         "修改 `system.md` 后在会话中输入 `/prompt reload` 即可刷新当前系统提示词；`smart_approval.md` 与 `compact.md` 在下一次调用时自动读取。\n"

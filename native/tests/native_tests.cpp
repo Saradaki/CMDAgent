@@ -1,12 +1,25 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "cmdagent/agent.hpp"
 #include "cmdagent/client.hpp"
 #include "cmdagent/config.hpp"
 #include "cmdagent/executor.hpp"
+#include "cmdagent/http.hpp"
+#include "cmdagent/mcp.hpp"
 #include "cmdagent/permissions.hpp"
+#include "cmdagent/prompts.hpp"
 #include "cmdagent/safety.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
+#include <atomic>
 #include <iostream>
 #include <random>
 
@@ -433,6 +446,7 @@ void test_agent_loop(const fs::path& base, const fs::path& workspace) {
     check(agent.project_context_source() == "CMDAGENT.md" && system_content.find("XYZ") != std::string::npos, "项目上下文文件注入系统提示");
     check(system_content.find("edit_file") != std::string::npos && system_content.find("glob") != std::string::npos &&
           system_content.find("grep") != std::string::npos, "系统提示列出新增工具");
+    check(system_content.find("内置 Python：") != std::string::npos, "系统提示包含内置 Python 变量渲染结果");
 
     // 流式回调：内容只应输出一次
     auto streaming_client = std::make_shared<FakeClient>();
@@ -447,6 +461,62 @@ void test_agent_loop(const fs::path& base, const fs::path& workspace) {
         }
     });
     check(streaming_agent.run("你好", 2) == "流式回答" && delta_count == 1 && streamed == "流式回答", "流式回调只输出一次且内容一致");
+}
+
+void test_cancellation_flow(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    config.permissions.mode = PermissionMode::Full;
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    permissions.set_mode(PermissionMode::Full);
+    auto client = std::make_shared<FakeClient>();
+    FakeClient* raw = client.get();
+    raw->responses = {
+        json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({json{
+            {"id", "call-slow"}, {"type", "function"}, {"function", {{"name", "run_command"}, {"arguments", "{\"command\":\"ping -n 8 127.0.0.1\",\"shell\":\"cmd\",\"timeout\":20}"}}}
+        }})}},
+        json{{"role", "assistant"}, {"content", "恢复后的回答"}}
+    };
+    Agent agent(config, client, manager, skills, permissions);
+    set_cancel_requested(false);
+    std::thread canceller([] {
+        Sleep(350);
+        set_cancel_requested(true);
+    });
+    bool cancelled = false;
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        agent.run("运行一个耗时的本地命令，然后我会取消它", 3);
+    } catch (const CancelledByUser&) {
+        cancelled = true;
+    }
+    const long long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    canceller.join();
+    set_cancel_requested(false);
+    check(cancelled && elapsed_ms < 4000, "取消标志在命令执行期间触发 CancelledByUser（实际 " + std::to_string(elapsed_ms) + "ms）");
+    const json history = agent.messages();
+    bool has_assistant_tool_call = false;
+    bool tool_follows = false;
+    for (std::size_t index = 0; index < history.size(); ++index) {
+        const json& message = history.at(index);
+        if (message.value("role", "") == "assistant" && message.contains("tool_calls")) {
+            has_assistant_tool_call = true;
+            tool_follows = index + 1 < history.size() && history.at(index + 1).value("role", "") == "tool" &&
+                           history.at(index + 1).value("tool_call_id", "") == "call-slow";
+        }
+    }
+    check(has_assistant_tool_call && tool_follows, "命令被取消后仍为每个 tool_call 补齐 tool 响应消息（历史保持合法）");
+    check(history.back().value("role", "") == "tool" && history.back().value("content", "").find("cancelled") != std::string::npos,
+          "被取消的工具结果标记为 cancelled");
+    std::string next_answer;
+    try {
+        next_answer = agent.run("继续", 2);
+    } catch (const std::exception& error) {
+        next_answer = std::string("异常：") + error.what();
+    }
+    check(next_answer == "恢复后的回答" && raw->calls == 2, "取消后同一会话可以继续正常对话");
 }
 
 void test_file_tools(const fs::path& base, const fs::path& workspace) {
@@ -600,6 +670,15 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
         CommandExecutor direct_executor(config, manager, permissions);
         const ExecutionResult direct = direct_executor.execute("whoami", "cmd", {}, 0, true);
         check(direct.exit_code == 0 && !direct.stdout_text.empty() && script.requests.empty(), "skip_approval 直接执行命令且不触发审批");
+        if (bundled_python_available()) {
+            const ExecutionResult py = direct_executor.execute(
+                "python -c \"import sys, os; print(sys.version.split()[0]); print(os.environ.get('CMDAGENT_PYTHON',''))\"", "cmd", {}, 30, true);
+            check(py.exit_code == 0 && py.stdout_text.find("3.15") != std::string::npos && py.stdout_text.find("Python") != std::string::npos &&
+                  py.stdout_text.find("CMDAGENT_PYTHON") == std::string::npos,
+                  "内置 Python 已加入命令 PATH 并设置 CMDAGENT_PYTHON（输出：" + trim(py.stdout_text).substr(0, 80) + "）");
+            check(py.stdout_text.find(path_text(bundled_python_executable())) != std::string::npos ||
+                  py.stdout_text.find("python.exe") != std::string::npos, "命令环境中的 python 解析到内置解释器");
+        }
     }
 
     script.answers.push_back({ApprovalDecision::Deny, "不要写文件"});
@@ -1092,6 +1171,423 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
           "providers 为空时回退为顶层 api 的单一供应商");
 }
 
+// ---------------------------------------------------------------------------
+// 本地回环 HTTP 测试服务器（Winsock2），用于验证异步 WinHTTP、取消与 MCP Streamable HTTP。
+
+class LocalHttpServer {
+public:
+    struct Request {
+        std::string method;
+        std::string target;
+        std::map<std::string, std::string> headers;
+        std::string body;
+    };
+    using Handler = std::function<void(const Request&, SOCKET)>;
+
+    explicit LocalHttpServer(Handler handler) : handler_(std::move(handler)) {}
+    ~LocalHttpServer() { stop(); }
+    LocalHttpServer(const LocalHttpServer&) = delete;
+    LocalHttpServer& operator=(const LocalHttpServer&) = delete;
+
+    bool start() {
+        static std::once_flag wsa_once;
+        static int wsa_error = 0;
+        std::call_once(wsa_once, [] {
+            WSADATA data{};
+            wsa_error = WSAStartup(MAKEWORD(2, 2), &data);
+        });
+        if (wsa_error != 0) return false;
+        SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) return false;
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = 0;
+        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(listener, 8) != 0) {
+            closesocket(listener);
+            return false;
+        }
+        int length = sizeof(address);
+        if (getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+            closesocket(listener);
+            return false;
+        }
+        port_ = ntohs(address.sin_port);
+        listen_socket_.store(listener);
+        thread_ = std::thread([this] { accept_loop(); });
+        return true;
+    }
+
+    void stop() {
+        SOCKET listener = listen_socket_.exchange(INVALID_SOCKET);
+        if (listener != INVALID_SOCKET) closesocket(listener);
+        if (thread_.joinable()) thread_.join();
+    }
+
+    int port() const { return port_; }
+    std::string origin() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+    static bool send_all(SOCKET socket, const std::string& data) {
+        std::size_t sent = 0;
+        while (sent < data.size()) {
+            const int written = send(socket, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+            if (written <= 0) return false;
+            sent += static_cast<std::size_t>(written);
+        }
+        return true;
+    }
+
+    static void send_response(SOCKET socket, int status, const std::string& content_type, const std::string& body,
+                              const std::map<std::string, std::string>& extra_headers = {}) {
+        const char* reason = status == 200 ? "OK" : status == 202 ? "Accepted" : status == 204 ? "No Content" : status == 404 ? "Not Found" : status == 401 ? "Unauthorized" : "Status";
+        std::ostringstream head;
+        head << "HTTP/1.1 " << status << " " << reason << "\r\n";
+        if (!content_type.empty()) head << "Content-Type: " << content_type << "\r\n";
+        head << "Content-Length: " << body.size() << "\r\nConnection: close\r\n";
+        for (const auto& [name, value] : extra_headers) head << name << ": " << value << "\r\n";
+        head << "\r\n";
+        send_all(socket, head.str() + body);
+    }
+
+private:
+    void accept_loop() {
+        while (true) {
+            SOCKET listener = listen_socket_.load();
+            if (listener == INVALID_SOCKET) break;
+            SOCKET client = accept(listener, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            handle_client(client);
+            closesocket(client);
+        }
+    }
+
+    void handle_client(SOCKET client) {
+        std::string buffer;
+        char chunk[4096];
+        while (buffer.find("\r\n\r\n") == std::string::npos) {
+            const int received = recv(client, chunk, sizeof(chunk), 0);
+            if (received <= 0) return;
+            buffer.append(chunk, static_cast<std::size_t>(received));
+        }
+        const std::size_t header_end = buffer.find("\r\n\r\n");
+        const std::string header_text = buffer.substr(0, header_end);
+        std::string body = buffer.substr(header_end + 4);
+        Request request;
+        std::istringstream lines(header_text);
+        std::string line;
+        std::getline(lines, line);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::istringstream first(line);
+        std::string version;
+        first >> request.method >> request.target >> version;
+        while (std::getline(lines, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const std::size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            request.headers[lower_ascii(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+        }
+        std::size_t content_length = 0;
+        const auto found_length = request.headers.find("content-length");
+        if (found_length != request.headers.end()) content_length = static_cast<std::size_t>(std::strtoull(found_length->second.c_str(), nullptr, 10));
+        while (body.size() < content_length) {
+            const int received = recv(client, chunk, sizeof(chunk), 0);
+            if (received <= 0) break;
+            body.append(chunk, static_cast<std::size_t>(received));
+        }
+        request.body = body.substr(0, content_length);
+        if (handler_) handler_(request, client);
+    }
+
+    Handler handler_;
+    std::atomic<SOCKET> listen_socket_{INVALID_SOCKET};
+    int port_ = 0;
+    std::thread thread_;
+};
+
+void test_http_client() {
+    check(http_url_encode("a b&c/中") == "a%20b%26c%2F%E4%B8%AD", "http_url_encode 编码查询参数");
+
+    std::mutex capture_mutex;
+    std::vector<LocalHttpServer::Request> captured;
+    std::atomic<bool> release_slow{false};
+    LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET client) {
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured.push_back(request);
+        }
+        if (request.target == "/json") {
+            LocalHttpServer::send_response(client, 200, "application/json", "{\"ok\":true}", {{"X-Custom", "Value 42"}});
+            return;
+        }
+        if (request.target == "/stream") {
+            LocalHttpServer::send_all(client,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            const std::vector<std::string> chunks = {"data: {\"n\":1}\n\n", "data: {\"n\":2}\n\n", "data: [DONE]\n\n"};
+            for (const std::string& part : chunks) {
+                char header[32];
+                std::snprintf(header, sizeof(header), "%zx\r\n", part.size());
+                if (!LocalHttpServer::send_all(client, std::string(header) + part + "\r\n")) return;
+                Sleep(10);
+            }
+            LocalHttpServer::send_all(client, "0\r\n\r\n");
+            return;
+        }
+        if (request.target == "/big") {
+            LocalHttpServer::send_response(client, 200, "text/plain", std::string(2000, 'x'));
+            return;
+        }
+        if (request.target == "/slow") {
+            if (!LocalHttpServer::send_all(client,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")) return;
+            const std::string first = "data: {\"n\":0}\n\n";
+            char header[32];
+            std::snprintf(header, sizeof(header), "%zx\r\n", first.size());
+            if (!LocalHttpServer::send_all(client, std::string(header) + first + "\r\n")) return;
+            for (int index = 1; index <= 60; ++index) {
+                Sleep(100);
+                if (release_slow.load()) break;
+                const std::string part = "data: {\"n\":" + std::to_string(index) + "}\n\n";
+                std::snprintf(header, sizeof(header), "%zx\r\n", part.size());
+                if (!LocalHttpServer::send_all(client, std::string(header) + part + "\r\n")) break;
+            }
+            return;
+        }
+        LocalHttpServer::send_response(client, 404, "text/plain", "not found");
+    });
+    check(server.start(), "本地 HTTP 测试服务器启动");
+
+    HttpRequestOptions options;
+    options.url = server.origin() + "/json";
+    options.headers = {{"X-Test", "abc"}};
+    options.timeout_seconds = 10;
+    HttpResult result = http_request(options);
+    check(result.ok && result.status == 200 && result.body == "{\"ok\":true}", "异步 WinHTTP GET 返回状态码与正文");
+    check(result.header("x-custom") == "Value 42", "响应头解析大小写不敏感");
+    {
+        std::lock_guard<std::mutex> lock(capture_mutex);
+        const auto& request = captured.back();
+        check(request.method == "GET" && request.target == "/json", "请求行正确");
+        check(request.headers.count("x-test") && request.headers.at("x-test") == "abc" && request.headers.count("accept-encoding") &&
+              request.headers.at("accept-encoding") == "identity", "自定义请求头与 Accept-Encoding 正确发送");
+    }
+
+    HttpRequestOptions post;
+    post.method = "POST";
+    post.url = server.origin() + "/json";
+    post.headers = {{"Content-Type", "application/json"}};
+    post.body = "{\"hello\":\"world\"}";
+    result = http_request(post);
+    check(result.ok && result.status == 200, "HTTP POST 成功");
+    {
+        std::lock_guard<std::mutex> lock(capture_mutex);
+        check(captured.back().method == "POST" && captured.back().body == "{\"hello\":\"world\"}", "POST 请求体正确发送");
+    }
+
+    std::string streamed;
+    int chunk_calls = 0;
+    HttpRequestOptions stream;
+    stream.url = server.origin() + "/stream";
+    stream.on_chunk = [&](const std::string& chunk) { ++chunk_calls; streamed += chunk; };
+    result = http_request(stream);
+    check(result.ok && result.status == 200, "HTTP chunked 流式响应成功");
+    check(result.body == "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: [DONE]\n\n", "chunked 响应正文被完整解码");
+    check(chunk_calls >= 1 && streamed == result.body, "on_chunk 收到完整响应分片");
+
+    HttpRequestOptions big;
+    big.url = server.origin() + "/big";
+    big.max_body_bytes = 100;
+    result = http_request(big);
+    check(!result.ok && result.error.find("大小上限") != std::string::npos, "超过 max_body_bytes 时中止并报错");
+
+    HttpRequestOptions invalid;
+    invalid.url = "ftp://example.com/file";
+    result = http_request(invalid);
+    check(!result.ok && result.error.find("http") != std::string::npos, "拒绝非 http(s) URL");
+
+    set_cancel_requested(false);
+    std::thread canceller([] {
+        Sleep(250);
+        set_cancel_requested(true);
+    });
+    HttpRequestOptions slow;
+    slow.url = server.origin() + "/slow";
+    slow.timeout_seconds = 10;
+    const auto cancel_started = std::chrono::steady_clock::now();
+    result = http_request(slow);
+    const long long cancel_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_started).count();
+    canceller.join();
+    release_slow.store(true);
+    set_cancel_requested(false);
+    check(result.cancelled && !result.ok, "取消标志置位时 http_request 返回 cancelled");
+    check(cancel_elapsed_ms < 1500, "等待慢速流式响应时取消能在 1.5 秒内返回（实际 " + std::to_string(cancel_elapsed_ms) + "ms）");
+
+    options.url = server.origin() + "/json";
+    result = http_request(options);
+    check(result.ok && !result.cancelled, "取消后新的 HTTP 请求仍能正常工作");
+    server.stop();
+}
+
+void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
+    struct MockState {
+        int init_count = 0;
+        bool expired_once = false;
+        std::string current_session;
+        std::vector<json> log;
+    } state;
+    LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET client) {
+        std::map<std::string, std::string> echo_headers;
+        if (request.method == "DELETE") {
+            state.log.push_back({{"method", "DELETE"}, {"headers", request.headers}});
+            LocalHttpServer::send_response(client, 204, "", "");
+            return;
+        }
+        json body = json::object();
+        try { body = json::parse(request.body); } catch (...) { body = json::object(); }
+        const std::string method = body.value("method", "");
+        state.log.push_back({{"method", request.method}, {"rpc", method}, {"headers", request.headers}, {"body", request.body}});
+        if (request.headers.count("x-token") == 0 || request.headers.at("x-token") != "secret") {
+            LocalHttpServer::send_response(client, 401, "application/json", "{\"error\":\"bad token\"}");
+            return;
+        }
+        if (method == "initialize") {
+            ++state.init_count;
+            state.current_session = "sess-" + std::to_string(state.init_count);
+            const json response = {{"jsonrpc", "2.0"}, {"id", body.value("id", json(0))},
+                {"result", {{"protocolVersion", "2025-06-18"}, {"capabilities", {{"tools", json::object()}}},
+                            {"serverInfo", {{"name", "native-mock"}, {"version", "1.0"}}}}}};
+            LocalHttpServer::send_response(client, 200, "application/json", response.dump(-1, ' ', false, json::error_handler_t::replace),
+                                           {{"Mcp-Session-Id", state.current_session}});
+            return;
+        }
+        const std::string session = request.headers.count("mcp-session-id") ? request.headers.at("mcp-session-id") : "";
+        if (method == "notifications/initialized") {
+            LocalHttpServer::send_response(client, session == state.current_session ? 202 : 404, session == state.current_session ? "" : "text/plain",
+                                           session == state.current_session ? "" : "unknown session");
+            return;
+        }
+        if (session != state.current_session || state.current_session.empty()) {
+            LocalHttpServer::send_response(client, 404, "application/json", "{\"error\":\"session expired\"}");
+            return;
+        }
+        if (method == "tools/list") {
+            const json tool = {{"name", "echo"}, {"description", "echo over http"}, {"inputSchema", {{"type", "object"}, {"properties", {{"text", {{"type", "string"}}}}}}}};
+            const json expire_tool = {{"name", "expire"}, {"description", "expire session"}, {"inputSchema", {{"type", "object"}}}};
+            const json response = {{"jsonrpc", "2.0"}, {"id", body.value("id", json(0))}, {"result", {{"tools", json::array({tool, expire_tool})}}}};
+            const std::string sse = ": keepalive\n\ndata: " + json({{"jsonrpc", "2.0"}, {"method", "notifications/progress"}, {"params", {{"progress", 1}}}}).dump() +
+                                    "\n\ndata: " + response.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+            LocalHttpServer::send_response(client, 200, "text/event-stream", sse);
+            return;
+        }
+        if (method == "tools/call") {
+            const std::string tool_name = body.contains("params") && body.at("params").is_object() ? body.at("params").value("name", "") : "";
+            if (tool_name == "expire" && !state.expired_once) {
+                state.expired_once = true;
+                LocalHttpServer::send_response(client, 404, "application/json", "{\"error\":\"expired\"}");
+                return;
+            }
+            std::string text = "recovered";
+            if (tool_name != "expire") {
+                std::string argument;
+                if (body.contains("params") && body.at("params").is_object() && body.at("params").contains("arguments") && body.at("params").at("arguments").is_object()) {
+                    argument = body.at("params").at("arguments").value("text", "");
+                }
+                text = "native-echo:" + argument;
+            }
+            const json response = {{"jsonrpc", "2.0"}, {"id", body.value("id", json(0))},
+                                   {"result", {{"content", json::array({{{"type", "text"}, {"text", text}}})}}}};
+            const std::string sse = "data: " + json({{"jsonrpc", "2.0"}, {"method", "notifications/message"}, {"params", {{"data", "working"}}}}).dump() +
+                                    "\n\ndata: " + response.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+            LocalHttpServer::send_response(client, 200, "text/event-stream; charset=utf-8", sse);
+            return;
+        }
+        LocalHttpServer::send_response(client, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}");
+    });
+    check(server.start(), "MCP HTTP mock 服务器启动");
+
+    json data = default_config_data(workspace, workspace / L"skills");
+    data["mcp"]["servers"] = json::array({
+        {{"name", "hub"}, {"transport", "http"}, {"url", server.origin() + "/mcp"}, {"headers", {{"X-Token", "secret"}}}, {"timeout", 10}}
+    });
+    AppConfig config = AppConfig::from_json(base / L"mcp-config.json", data);
+    check(config.mcp.servers.size() == 1 && config.mcp.servers[0].is_http() && config.mcp.servers[0].transport == "http" &&
+          config.mcp.servers[0].url == server.origin() + "/mcp" && config.mcp.servers[0].headers["X-Token"] == "secret",
+          "MCP HTTP 配置解析（transport/url/headers）");
+    check(config.persist() && load_config(config.path).mcp.servers[0].url == server.origin() + "/mcp", "MCP HTTP 配置持久化并重新加载");
+
+    auto throws_config = [](const std::function<void()>& action) {
+        try { action(); return false; } catch (const ConfigError&) { return true; }
+    };
+    json bad_url = data;
+    bad_url["mcp"]["servers"][0]["url"] = "ftp://example.com/mcp";
+    check(throws_config([&]() { AppConfig::from_json(base / L"mcp-bad-url.json", bad_url); }), "MCP HTTP 拒绝非 http(s) url");
+    json deprecated_sse = data;
+    deprecated_sse["mcp"]["servers"][0]["transport"] = "sse";
+    check(throws_config([&]() { AppConfig::from_json(base / L"mcp-sse.json", deprecated_sse); }), "MCP 配置拒绝已废弃的 sse 传输");
+    json bad_header = data;
+    bad_header["mcp"]["servers"][0]["headers"] = {{"X-Token", "bad\r\nInjected: 1"}};
+    check(throws_config([&]() { AppConfig::from_json(base / L"mcp-bad-header.json", bad_header); }), "MCP HTTP header 拒绝换行注入");
+
+    McpManager manager(config, workspace);
+    manager.start_all();
+    const auto statuses = manager.statuses();
+    check(statuses.size() == 1 && statuses[0].running && statuses[0].transport == "http" && statuses[0].tool_count == 2,
+          "McpManager 连接 Streamable HTTP 服务并列出工具（" + (statuses.empty() ? std::string("无状态") : statuses[0].error) + "）");
+    const json schemas = manager.tool_schemas();
+    bool has_echo = false;
+    for (const json& schema : schemas) {
+        if (schema.value("function", json::object()).value("name", "") == "mcp__hub__echo") has_echo = true;
+    }
+    check(schemas.is_array() && schemas.size() == 2 && has_echo, "MCP HTTP 工具暴露为 mcp__hub__echo");
+
+    std::string result_text = manager.call_tool("mcp__hub__echo", {{"text", "hi"}});
+    json result_json = json::parse(result_text);
+    check(result_json.value("ok", false) && result_json.dump().find("native-echo:hi") != std::string::npos, "MCP HTTP 工具调用解析 SSE 响应");
+
+    result_text = manager.call_tool("mcp__hub__expire", json::object());
+    result_json = json::parse(result_text);
+    check(result_json.value("ok", false) && result_json.dump().find("recovered") != std::string::npos && state.init_count == 2,
+          "MCP HTTP 会话 404 时自动重新 initialize 并重试调用");
+
+    bool saw_protocol = false, saw_token = false, saw_session = false;
+    for (const json& entry : state.log) {
+        if (!entry.contains("headers") || !entry.at("headers").is_object()) continue;
+        const json& headers = entry.at("headers");
+        if (entry.value("rpc", "") == "tools/list") {
+            if (headers.value("mcp-protocol-version", "") == "2025-06-18") saw_protocol = true;
+            if (headers.value("x-token", "") == "secret") saw_token = true;
+            if (headers.value("mcp-session-id", "") == "sess-1") saw_session = true;
+        }
+    }
+    check(saw_protocol && saw_token && saw_session, "MCP HTTP 请求携带 Mcp-Session-Id、MCP-Protocol-Version 与自定义 header");
+
+    manager.stop_all();
+    bool saw_delete = false, delete_session = false;
+    for (const json& entry : state.log) {
+        if (entry.value("method", "") == "DELETE") {
+            saw_delete = true;
+            if (entry.contains("headers") && entry.at("headers").is_object() && entry.at("headers").value("mcp-session-id", "") == "sess-2") delete_session = true;
+        }
+    }
+    check(saw_delete && delete_session, "MCP HTTP 停止时发送 DELETE 结束当前会话");
+    server.stop();
+}
+
+void test_prompts_and_runtime() {
+    const std::string prompt = default_system_prompt_template();
+    check(prompt.find("{{PYTHON}}") != std::string::npos, "默认系统提示词含 {{PYTHON}} 占位符");
+    check(prompt.find("Windows 终端和 PowerShell 不渲染 Markdown") != std::string::npos && prompt.find("除表格可以使用 Markdown 管道表格外") != std::string::npos,
+          "默认系统提示词要求除表格外用纯文本加换行，不使用 Markdown");
+    check(prompt.find("Python 使用策略") != std::string::npos && prompt.find("不要为了简单读写文件") != std::string::npos,
+          "默认系统提示词限制过度依赖 Python");
+    const std::string rendered = render_prompt_variables(prompt, {{"PYTHON", "C:\\App\\Python\\python.exe"}, {"DATE", "2026-12-26"}});
+    check(rendered.find("{{PYTHON}}") == std::string::npos && rendered.find("C:\\App\\Python\\python.exe") != std::string::npos,
+          "提示词变量渲染替换 {{PYTHON}}");
+    check(bundled_python_directory().filename() == L"Python" && bundled_python_executable().filename() == L"python.exe",
+          "内置 Python 路径固定指向软件目录下的 Python\\python.exe");
+    check(default_smart_approval_prompt().find("{{") == std::string::npos && default_compact_prompt_template().find("{{TRANSCRIPT}}") != std::string::npos,
+          "智能审批与压缩提示词模板内容完整");
+}
+
 TestEnv make_env() {
     TestEnv env;
     env.base = temporary_directory();
@@ -1127,6 +1623,10 @@ int main() {
         const auto env = cmdagent::make_env();
         cmdagent::test_agent_loop(env.base, env.workspace);
     });
+    cmdagent::run_test("cancellation flow", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_cancellation_flow(env.base, env.workspace);
+    });
     cmdagent::run_test("file tools", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_file_tools(env.base, env.workspace);
@@ -1154,6 +1654,16 @@ int main() {
     cmdagent::run_test("multi provider", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_multi_provider(env.base, env.workspace);
+    });
+    cmdagent::run_test("http client and cancellation", [&] {
+        cmdagent::test_http_client();
+    });
+    cmdagent::run_test("mcp streamable http", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_mcp_http_client(env.base, env.workspace);
+    });
+    cmdagent::run_test("prompts and runtime", [&] {
+        cmdagent::test_prompts_and_runtime();
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

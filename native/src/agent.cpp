@@ -304,8 +304,23 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
             return content;
         }
         if (!content.empty() && !streamed_text) emit("assistant_delta", {{"text", content}});
-        for (const json& tool_call : tool_calls) {
-            if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
+        auto append_cancelled_tool_results = [&](std::size_t start) {
+            const std::string cancelled_result = dump_json(json_error("已取消当前任务。", "cancelled"));
+            for (std::size_t rest = start; rest < tool_calls.size(); ++rest) {
+                const json& call = tool_calls.at(rest);
+                const std::string call_id = call.is_object() ? call.value("id", "") : "";
+                const json fn = call.is_object() && call.contains("function") && call.at("function").is_object() ? call.at("function") : json::object();
+                const std::string call_name = fn.value("name", "");
+                messages_.push_back({{"role", "tool"}, {"tool_call_id", call_id}, {"name", call_name}, {"content", cancelled_result}});
+            }
+        };
+        for (std::size_t tool_index = 0; tool_index < tool_calls.size(); ++tool_index) {
+            const json& tool_call = tool_calls.at(tool_index);
+            if (cancel_requested()) {
+                // 补齐未完成的 tool 消息，避免历史里留下没有响应的 tool_calls（下一次请求会被供应商拒绝）。
+                append_cancelled_tool_results(tool_index);
+                throw CancelledByUser("已取消当前任务。");
+            }
             const std::string id = tool_call.value("id", "");
             const json function = tool_call.contains("function") && tool_call.at("function").is_object() ? tool_call.at("function") : json::object();
             const std::string name = function.value("name", "");
@@ -315,6 +330,7 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
             try {
                 result = call_tool(name, as_arguments(raw_arguments));
             } catch (const CancelledByUser&) {
+                append_cancelled_tool_results(tool_index);
                 throw;
             } catch (const json::exception& error) {
                 result = dump_json(json_error(std::string("工具参数 JSON 无效：") + error.what(), "tool_error"));
@@ -793,15 +809,19 @@ std::string Agent::system_prompt() const {
         }
         mcp_context = "\nMCP 服务：\n" + mcp_->summarize() + "\n调用 MCP 工具前会按当前权限模式授权（可记住规则 mcp:<服务>/<工具>；/mcp 管理服务）。\n";
     }
-    std::string prompt = load_prompt_template(
-        "system.md", default_system_prompt_template(),
-        {{"DATE", local_time_string("%Y-%m-%d")},
-         {"WORKDIR", path_text(workspace_.primary_root().path)},
-         {"DEFAULT_SHELL", config_.commands.default_shell},
-         {"PERMISSION_MODE", mode_rule},
-         {"TOOLS", tools_text},
-         {"ALLOWED_COMMANDS", allowed_text},
-         {"WORKSPACE", workspace_.describe()}});
+    std::string python_text = bundled_python_available()
+            ? path_text(bundled_python_executable()) + "（随软件内置，已加入命令 PATH）"
+            : std::string("未检测到内置 Python（请勿假设系统已安装 python；如必须使用，先用 run_command 检查 python --version）");
+        std::string prompt = load_prompt_template(
+            "system.md", default_system_prompt_template(),
+            {{"DATE", local_time_string("%Y-%m-%d")},
+             {"WORKDIR", path_text(workspace_.primary_root().path)},
+             {"DEFAULT_SHELL", config_.commands.default_shell},
+             {"PERMISSION_MODE", mode_rule},
+             {"PYTHON", python_text},
+             {"TOOLS", tools_text},
+             {"ALLOWED_COMMANDS", allowed_text},
+             {"WORKSPACE", workspace_.describe()}});
     const std::string& context = project_context();
     if (!context.empty()) prompt += "\n项目说明（" + project_context_source_ + "）：\n" + context + "\n";
     prompt += mcp_context;

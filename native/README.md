@@ -3,6 +3,17 @@
 Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时依赖，仅使用系统 WinHTTP）。
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 
+## 0.3.0 新增与改进
+
+- **随时打断 Agent**：新增基于异步 WinHTTP 的可取消 HTTP 请求层（`src/http.cpp`），等待模型流式输出、拉取模型列表、智能审批、MCP（stdio 与 Streamable HTTP）以及本地命令执行期间按 `Ctrl+C` 都能立即取消当前任务并回到输入行；取消时会自动补齐未完成的 tool 消息，保证会话历史仍符合供应商格式，可以继续对话；不会退出程序（在空输入行按 `Ctrl+C` 才退出；任务中连按两次强制退出）。
+- **MCP Streamable HTTP（含 HTTPS）**：MCP 客户端新增 Streamable HTTP 传输（MCP 2025-03-26 / 2025-06-18 / 2025-11-25 会话模式）：`POST` + `Accept: application/json, text/event-stream`，支持 JSON 与 SSE 响应、`Mcp-Session-Id` 会话、`MCP-Protocol-Version` 请求头、初始化握手、服务端通知跳过、收到 HTTP 404 自动重新 `initialize` 并重试一次、停止时 `DELETE` 结束会话；`headers` 可配置 `Authorization: Bearer ...` 等鉴权头；HTTPS 走 WinHTTP 系统 TLS 校验（不会跳过证书校验）。配置或 `/mcp add --url <URL>` 即可使用，stdio 方式完全兼容。
+- **内置 Python 3.15**：软件目录下 `Python\` 随包分发官方 Python 3.15.3（32 位，含 pip、ssl、sqlite3 等标准库）。启动命令时自动把 `<软件目录>\Python` 与 `Scripts` 放到 `PATH` 最前，并设置 `CMDAGENT_PYTHON`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`；模型和用户都能直接运行 `python`。`doctor` 会探测并显示内置解释器版本与位数。
+- **约束模型不过度依赖 Python**：系统提示词（`Promot\system.md`）明确要求优先使用内置文件工具与 cmd / PowerShell，仅复杂数据计算、脚本处理或用户明确要求时才用 Python，并优先使用内置解释器与标准库。
+- **输出更适合 Windows 终端**：系统提示词要求除 Markdown 管道表格外全部使用纯文本加换行（不输出 `#` 标题、`**加粗**`、代码围栏、反引号、Markdown 列表），因为 PowerShell / cmd 不渲染 Markdown。
+- **更有质感的终端 UI**：欢迎横幅、带边框的授权面板、橙/青/绿/红分区强调、思考/工具/用量配色、等待动画附带“Ctrl+C 取消”提示；Windows 10 1511+ 启用虚拟终端彩色输出，旧版控制台或精简环境自动回退到纯文本 + 传统控制台 API（不会显示乱码转义序列），仍尊重 `NO_COLOR` 与 `--no-color`。
+- **易用性升级**：控制台输入行支持历史记录（`Data\history.txt`，↑/↓ 或 Ctrl+P/N）、Tab 补全斜杠命令、左右/Home/End/Delete、Ctrl+A/E/U/K/W、Ctrl+L 清屏；授权界面在原始输入模式下响应单键与 `Ctrl+C`；`doctor` 增加“运行环境”检查（系统版本、VT/纯文本模式、代码页、程序位数、内置 Python 探测）。
+- **最低运行环境**：Windows 10（x86/x64；Win11 ARM64 通过系统仿真运行），自带 Python 32 位可同时运行在 32/64 位 Windows 上；当前机器已在 Windows 11（Build 26200）实测。Windows 7/8 不属于支持范围（系统 WinHTTP 异步关闭与部分控制台 API 无法保证行为一致），遇到不支持的环境会回退纯文本且 `doctor` 会给出明确提示。
+
 ## 相比 0.1.0 的改进
 
 - **多模型供应商共存**：配置 `providers` 可同时接入多个 OpenAI 兼容服务（OpenAI、DeepSeek、OpenRouter、本地模型等），**每个供应商都是独立的 JSON 配置对象**，拥有自己的 `base_url`、`api_key` / `api_key_env`、超时与预置模型列表，不从顶层 `api` 或其他供应商继承；所有模型统一显示为 `[供应商名] 模型名`（例如 `[openai] gpt-4o-mini`）。填了 `api_key` 就直接使用它（同名环境变量不会覆盖），环境变量只在 Key 留空时兜底；未填写模型时保持“未指定模型”，不会借用其他供应商的模型名。旧版顶层 `api` 配置与 `providers` 混写时会自动保留为独立供应商，不会丢掉原有配置；会话内可用 `/provider add|remove|rename` 新增、删除、重命名供应商，切换后同一会话的下一次请求立即使用对应供应商的 URL / Key / 模型。`/models` 聚合展示并并发拉取所有供应商的模型，`/model`、`--model` 支持 `[供应商] 模型名`、`供应商:模型名` 或自动匹配的裸模型名。
@@ -20,7 +31,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **每轮用量明细**：每次任务结束（交互会话、`run` 子命令、`/compact`）都会显示本轮请求次数、输入 / 输出 token、合计、缓存命中、思考 token、耗时与上下文消息数；`/usage`（别名 `/cost`）查看本次运行累计与最近一轮明细，`/status` 同步显示。
 - **Skill 开箱可加**：`<Data>\skills\` 始终被扫描；`/skill add <SKILL.md 或目录> [--force]` 安装到 `Data\skills\<名称>\`，`/skill new [名称]` 生成模板，`/skill remove <名称>` 删除用户 Skill，`/skill path` 查看目录；安装后立即重载并注入系统提示。
 - **MCP 支持（stdio）**：通过 `mcp.servers` 或会话内 `/mcp add|remove|enable|disable|restart|tools` 管理 MCP 服务；启动时自动建立 JSON-RPC 2.0 连接（initialize → tools/list 支持分页），把工具暴露为 `mcp__<服务>__<工具>` 交给模型调用；调用前走权限审批（`full` 直接放行，`ask` 询问，`smart` 智能审批），支持规则 `mcp:<服务>/<工具>` 或 `mcp:<服务>` 记住授权；`tools/call` 聚合文本内容并标记 `is_error`。
-- **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。
+- **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 路径与可用性）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。
 
 ## 构建
 
@@ -37,7 +48,7 @@ ctest --test-dir native/build --output-on-failure
 ```powershell
 $zig = ".tools\zig-package\ziglang\zig.exe"
 $root = "native"
-$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","mcp")
+$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","mcp","http")
 foreach ($name in $src) {
   & $zig c++ -std=c++20 -O2 -c "-I$root\include" "-I$root\third_party" "$root\src\$name.cpp" -o "$root\build\obj2\$name.obj"
 }
@@ -46,12 +57,15 @@ Push-Location "$root\build\obj2"
 Pop-Location
 ```
 
-测试程序：`native/tests/native_tests.cpp` 使用与库源码相同的源码列表（不含 `main.cpp` 与 `-municode`）链接，例如：
+如需生成与内置 32 位 Python 一致的 x86 可执行文件，在所有 `zig c++` 命令前加 `-target x86-windows-gnu` 即可（测试程序还需额外链接 `-lws2_32`）。
+
+测试程序：`native/tests/native_tests.cpp` 使用与库源码相同的源码列表（不含 `main.cpp` 与 `-municode`）并额外链接 `-lws2_32`，例如：
 
 ```powershell
 & $zig c++ -std=c++20 -O2 -c "-Inative\include" "-Inative\third_party" native\tests\native_tests.cpp -o native\build\obj2\native_tests.obj
 Push-Location native\build\obj2
-& $zig c++ -o ..\..\bin\cmdagent_native_tests.exe @($lib | ForEach-Object { "$_.obj" }) native_tests.obj -lwinhttp -luser32
+$lib = $src | Where-Object { $_ -ne "main" }
+& $zig c++ -o ..\..\bin\cmdagent_native_tests.exe @($lib | ForEach-Object { "$_.obj" }) native_tests.obj -lwinhttp -luser32 -lws2_32
 Pop-Location
 ```
 
@@ -63,7 +77,7 @@ CMDAgent run <任务...> [选项]      执行单个任务后退出
 CMDAgent models [关键词] [选项]    聚合浏览/切换全部供应商模型（交互终端下支持翻页）
 CMDAgent sessions                  列出已保存的会话
 CMDAgent init [选项]               创建配置文件
-CMDAgent doctor                    环境自检（配置、目录、Skill、API 连通性）
+CMDAgent doctor                    环境自检（系统/控制台/内置 Python/配置/目录/API 连通性）
 CMDAgent skills | check | window   其它子命令
 ```
 
@@ -116,10 +130,12 @@ CMDAgent skills | check | window   其它子命令
 /skill path                查看用户 Skill 目录（Data\skills）
 /skill reload              重新扫描 Skill
 /prompt [reload]           查看/重新加载可编辑提示词目录 Promot（system.md 等）
-/mcp [list]                查看 MCP 服务状态
+/mcp [list]                查看 MCP 服务状态（显示 [HTTP] / [stdio] 徽标）
 /mcp tools [服务名]        列出已连接 MCP 工具
 /mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]
-                           添加并保存 MCP 服务，尝试启动连接
+                           添加并保存 stdio MCP 服务，尝试启动连接
+/mcp add <名称> --url <URL> [--header "名: 值"] [--transport http|stdio] [--timeout 秒] [--disabled]
+                           添加并保存 Streamable HTTP / HTTPS MCP 服务（可配 Authorization 等请求头）
 /mcp remove <名称>         删除 MCP 服务
 /mcp enable|disable <名称> 启用/禁用 MCP 服务
 /mcp restart [名称]        重启指定或全部已启用 MCP 服务
@@ -139,7 +155,11 @@ CMDAgent skills | check | window   其它子命令
 @文件 或 @目录             在消息中引用工作区文件/目录，发送时自动附带内容（支持 @"带 空格 的路径"）
 ```
 
-快捷键：任务执行中按 `Ctrl+C` 取消当前任务（再按一次强制退出）；在输入提示符处按 `Ctrl+C` 退出。
+输入行快捷键：`↑` / `↓`（或 `Ctrl+P` / `Ctrl+N`）翻历史（保存在 `Data\history.txt`，最多 500 条）；`Tab` 补全斜杠命令；`←` / `→` / `Home` / `End` / `Delete` 移动与删除；`Ctrl+A` / `Ctrl+E` 行首行尾；`Ctrl+U` / `Ctrl+K` / `Ctrl+W` 行编辑；`Ctrl+L` 清屏。
+
+随时打断：任务、工具执行、等待模型响应、MCP 调用或审批时按 `Ctrl+C` 取消当前任务（第一次请求取消，再按一次强制退出）；取消后回到输入行，可以继续对话或执行斜杠命令。空输入行按 `Ctrl+C` 或 `Ctrl+Z` / `Ctrl+D` 退出。
+
+在新窗口面板或管道环境不可用时自动回退为内联输出；`doctor` 会在“运行环境”段显示终端是否支持虚拟终端序列、程序位数与内置 Python 探测结果。
 
 新窗口面板会以 `CMDAgent --no-bootstrap --config <配置> panel <名称>` 在独立控制台窗口中运行，面板结束后按任意键关闭窗口；父窗口等待其退出后重新读取配置并同步到当前会话（供应商、模型与 API 地址变化会给出提示）。在管道、重定向或 `--non-interactive` 环境下无法弹出窗口，会自动回退为原来的内联输出/交互。
 
@@ -234,13 +254,26 @@ CMDAgent skills | check | window   其它子命令
         "cwd": "",
         "enabled": true,
         "timeout": 30
+      },
+      {
+        "name": "remote-hub",
+        "transport": "http",
+        "url": "https://mcp.example.com/mcp",
+        "headers": { "Authorization": "Bearer YOUR_TOKEN" },
+        "enabled": true,
+        "timeout": 30
       }
     ]
   }
 }
 ```
 
-`mcp.servers` 也支持 `{ "服务名": { "command": "...", ... } }` 的映射写法；`env` 可写对象或 `["K=V"]` 数组。每个服务作为独立子进程运行，启动失败不会影响 CMDAgent 其他功能，错误可在 `/mcp list` 查看；服务进程退出后对应工具自动失效，`/mcp restart <名称>` 可重启。
+`mcp.servers` 也支持 `{ "服务名": { "command": "...", ... } }` 的映射写法；`env` 可写对象或 `["K=V"]` 数组。每个服务独立运行，启动失败不会影响 CMDAgent 其他功能，错误可在 `/mcp list` 查看；服务进程退出后对应工具自动失效，`/mcp restart <名称>` 可重启。
+
+MCP 服务支持两种传输：
+
+- **stdio**（默认，配置 `command` / `args` / `env` / `cwd`，或 `transport: "stdio"`）：以子进程方式运行，换行分隔 JSON-RPC 2.0，协议版本 `2024-11-05`。
+- **Streamable HTTP**（配置 `url`，可加 `transport: "http"` 与 `headers`）：向 `url` 发送 `POST`，`Accept: application/json, text/event-stream`；`initialize` 响应中的 `Mcp-Session-Id` 会用于后续请求的 `Mcp-Session-Id` 头，同时发送 `MCP-Protocol-Version`（默认 `2025-06-18`，若服务端返回其他版本则采用协商结果）；响应既可以是普通 `application/json`，也可以是 `text/event-stream`（支持多 `data:` 行拼接、忽略注释/服务端通知、匹配对应请求 id）；HTTP 404 视为会话失效，自动重新 `initialize` 后重试一次；`/mcp remove` 或退出时发送 `DELETE` 结束会话（服务端不支持时忽略）。`headers` 中的 `Content-Type` / `Accept` / `Mcp-Session-Id` / `MCP-Protocol-Version` 由客户端统一管理，不允许覆盖，含换行的头会被配置校验拒绝。旧版已废弃的 HTTP+SSE（`transport: "sse"`）不再支持，请改用 Streamable HTTP。
 
 缺失的新配置段会自动使用默认值，旧配置文件无需手动迁移。`permissions.mode` 可取 `ask` / `smart` / `full`（或别名 `default` / `auto` / `yolo`）。`ui.show_reasoning` 控制是否在终端展示思考过程（`true` 展示 / `false` 不展示）；也可以用 `--reasoning on|off` 临时覆盖，或在会话里用 `/reasoning on|off` 切换并写回配置。`ui.command_window` 控制 `/model`、`/models`、`/provider` 等辅助面板是否在新窗口打开（缺省 `true`），可在会话内用 `/aux-window on|off` 切换。
 
@@ -257,6 +290,9 @@ CMDAgent skills | check | window   其它子命令
 | `Data\` | 用户数据：配置文件 `native-config.json`、会话目录 `sessions\`（`session.dir` 相对于配置文件所在目录解析）、用户 Skill 目录 `skills\` |
 | `Temp\` | 临时文件：保存配置、保存会话、写入/编辑工作区文件时用于原子替换的暂存文件（`GetTempFileNameW` 生成），替换完成后立即清理，启动时自动确保目录存在 |
 | `Promot\` | 可自由编辑的提示词模板：`system.md`、`smart_approval.md`、`compact.md`、`README.md`（位于软件目录下，与 `Data`、`Temp` 同级；缺失时自动生成默认模板，不覆盖已有修改；`/clear-data` 不会删除它） |
+| `Python\` | 随软件分发的内置 Python 3.15.3 运行时（32 位，含 pip 与标准库）；固定按可执行文件所在目录查找，不受 `CMDAGENT_HOME` 影响，`/clear-data` 不会删除它 |
+
+配置目录、提示词目录与临时目录都位于 `CMDAGENT_HOME`（默认即软件目录）；内置 Python 是软件运行时而非用户数据，始终位于 `CMDAgent.exe` 同级的 `Python\`。
 
 旧版布局（主目录下直接放 `native-config.json`、`sessions\` 和 `native-config.json.bak*`）会在首次启动时自动迁入 `Data\`，已有同名文件不覆盖；也可以直接用 `--config <文件>` 把配置放到任意位置。
 
@@ -268,6 +304,23 @@ CMDAgent skills | check | window   其它子命令
 
 任何一层取消或短语不完全匹配都不会删除任何数据；三层全部通过后会删除并重建空的 `Data\`、`Temp\` 目录，然后立即退出程序（下次启动重新生成默认配置）。
 
-## 测试
+## 内置 Python 与运行环境
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移与 `clear_user_data` 全量清空。
+- 发行目录结构（便携）：
+
+```text
+CMDAgent.exe
+Python\python.exe      Python 3.15.3（32 位，pip 可用）
+Data\                  配置、会话、Skill、输入历史（用户数据）
+Temp\                  运行期临时文件
+Promot\                可编辑提示词模板
+```
+
+- 命令执行环境：启动子进程时，`PATH` 最前面自动加入 `<软件目录>\Python` 与 `<软件目录>\Python\Scripts`，并设置 `CMDAGENT_PYTHON=<软件目录>\Python\python.exe`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`；缺少 `SystemRoot` / `ComSpec` 的精简环境也会补齐。命令优先使用系统 `powershell.exe` 绝对路径（`%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe`）。
+- 内置 Python 缺失时（例如只拷贝了 exe 未拷贝 `Python\` 目录）程序仍可运行：系统提示词会明确告知模型“未检测到内置 Python，不要假设系统已安装”，`doctor` 会标出问题；用户可自行安装 Python 3.x 或补回 `Python\` 目录。
+- 最低运行环境：**Windows 10（x86 / x64）**，建议 Windows 10 1809 或更高；Windows 11 全部版本与 Windows 11 ARM64（系统自带 x86/x64 仿真）可用。终端不支持虚拟终端序列时自动切换纯文本输出；非交互/重定向输出自动使用纯文本和行缓冲输入，不会尝试弹出新窗口。Windows 7/8、无控制台服务环境不作为正式支持对象。
+- 发布架构：`native\bin\CMDAgent.exe` 当前发布为 **32 位 x86 构建**，与其同级的 `Python\` 为 32 位 Python 3.15.3；x86 版本可在 32/64 位 Windows 10/11 以及 Windows 11 ARM64 的 x86 仿真上运行，也可用 CMake/zig 另行构建 x64 版本（x64 exe 仅能运行在 64 位 Windows 上，但仍可调用同目录的 32 位内置 Python）。可执行文件只依赖 Windows 自带的 `KERNEL32`、`USER32`、`WINHTTP` 与系统 UCRT，不需要额外安装 Visual C++ 运行库。
+- 自检：`CMDAgent doctor` 会输出系统版本（`RtlGetVersion` 实测，不依赖 manifest；Build ≥ 22000 显示为 Windows 11，其余 Windows 10 显示为 Windows 10，低于 Windows 10 会明确告警）、终端 VT/纯文本状态、控制台代码页、程序位数、内置 Python 版本/位数、配置路径、工作区、Skill、会话/临时/提示词目录、MCP 与逐供应商 API 连通性。为适应离线或受限网络环境，未配置 API Key 的远程供应商会跳过连通性测试，实际测试每个供应商最多等待 10 秒且不重试。
+- 测试：`cmdagent_native_tests.exe` 覆盖配置/多供应商、权限/智能审批、工具循环与取消后的历史完整性、命令执行（含内置 Python PATH/PowerShell 探测）、会话/数据布局、`http_url_encode`、异步 WinHTTP GET/POST/chunked SSE/大小上限/取消（本地回环服务器实测取消在 ~0.3 秒返回）、MCP Streamable HTTP（初始化、会话头、自定义头、SSE、404 重连、DELETE 清理、配置校验）以及提示词与内置运行时路径检查。
+
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移与 `clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。

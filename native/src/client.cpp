@@ -1,27 +1,9 @@
 #include "cmdagent/client.hpp"
 
-#include <winhttp.h>
+#include "cmdagent/http.hpp"
 
 namespace cmdagent {
 namespace {
-
-struct HandleDeleter {
-    void operator()(void* handle) const { if (handle) CloseHandle(handle); }
-};
-using UniqueHandle = std::unique_ptr<void, HandleDeleter>;
-
-std::string read_response_body(HANDLE request_handle) {
-    std::string result;
-    DWORD available = 0;
-    while (WinHttpQueryDataAvailable(request_handle, &available) && available > 0) {
-        std::string chunk(available, '\0');
-        DWORD read = 0;
-        if (!WinHttpReadData(request_handle, chunk.data(), available, &read) || read == 0) break;
-        chunk.resize(read);
-        result += chunk;
-    }
-    return result;
-}
 
 std::string compact_json(const json& value) { return dump_json(value).substr(0, 2000); }
 
@@ -49,48 +31,10 @@ std::string build_url(const std::string& base_url, const std::string& endpoint, 
         for (const auto& [key, value] : *query) {
             if (!first) url.push_back('&');
             first = false;
-            char escaped[4];
-            for (unsigned char c : key) {
-                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
-                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
-            }
-            url.push_back('=');
-            for (unsigned char c : value) {
-                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') url.push_back(static_cast<char>(c));
-                else { std::snprintf(escaped, sizeof(escaped), "%%%02X", c); url += escaped; }
-            }
+            url += http_url_encode(key) + "=" + http_url_encode(value);
         }
     }
     return url;
-}
-
-struct URLParts {
-    std::wstring host;
-    std::wstring path;
-    INTERNET_PORT port = 0;
-    bool secure = false;
-};
-
-URLParts parse_url(const std::string& url) {
-    const std::wstring wide = wide_from_utf8(url);
-    URL_COMPONENTSW components{};
-    components.dwStructSize = sizeof(components);
-    components.dwSchemeLength = 1;
-    components.dwHostNameLength = 1;
-    components.dwUrlPathLength = 1;
-    components.dwExtraInfoLength = 1;
-    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &components)) {
-        throw OpenAIError("无效 API URL：" + url);
-    }
-    URLParts parts;
-    std::wstring scheme;
-    if (components.lpszScheme && components.dwSchemeLength) scheme.assign(components.lpszScheme, components.dwSchemeLength);
-    if (components.lpszHostName && components.dwHostNameLength) parts.host.assign(components.lpszHostName, components.dwHostNameLength);
-    if (components.lpszUrlPath && components.dwUrlPathLength) parts.path.assign(components.lpszUrlPath, components.dwUrlPathLength);
-    if (components.lpszExtraInfo && components.dwExtraInfoLength) parts.path.append(components.lpszExtraInfo, components.dwExtraInfoLength);
-    parts.secure = lower_ascii(utf8_from_wide(scheme)) == "https";
-    parts.port = components.nPort;
-    return parts;
 }
 
 struct StreamAccumulator {
@@ -186,44 +130,43 @@ json message_from_response(const json& response) {
     return message;
 }
 
-// 读取一个已收到响应头的 chat 响应。返回 nullopt 表示读取失败且没有任何可用输出（可重试）。
-std::optional<json> read_chat_response(HANDLE request_handle, bool sse_hint, const ChatCallbacks& callbacks, std::string& last_error) {
-    bool sse = sse_hint;
-    bool first_chunk = true;
+// 逐块解析一次 chat 响应（在 http_request 的主线程 on_chunk 回调中喂入）。
+struct ChatStreamReader {
+    bool decided = false;
+    bool sse = false;
     std::string raw;
     std::string line_buffer;
     StreamAccumulator acc;
-    while (true) {
-        if (cancel_requested()) throw CancelledByUser("已取消等待模型响应。");
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request_handle, &available)) {
-            last_error = windows_last_error("读取 API 响应失败");
-            if (acc.content.empty() && acc.tool_calls.empty() && !acc.has_usage) return std::nullopt;
-            break;
-        }
-        if (available == 0) break;
-        std::string chunk(available, '\0');
-        DWORD read = 0;
-        if (!WinHttpReadData(request_handle, chunk.data(), available, &read) || read == 0) {
-            last_error = windows_last_error("读取 API 响应失败");
-            if (acc.content.empty() && acc.tool_calls.empty() && !acc.has_usage) return std::nullopt;
-            break;
-        }
-        chunk.resize(read);
-        if (first_chunk) {
-            first_chunk = false;
+    const ChatCallbacks& callbacks;
+
+    explicit ChatStreamReader(const ChatCallbacks& callbacks_value) : callbacks(callbacks_value) {}
+
+    void feed(const std::string& chunk) {
+        if (chunk.empty()) return;
+        if (!decided) {
             const auto position = chunk.find_first_not_of(" \t\r\n");
-            if (position != std::string::npos) {
-                const char lead = chunk[position];
-                if (lead == '{' || lead == '[') sse = false;
-                else if (lead == 'd' || lead == 'e' || lead == ':') sse = true;
+            if (position == std::string::npos) {
+                raw += chunk;
+                return;
             }
-        }
-        if (!sse) {
+            decided = true;
+            const char lead = chunk[position];
+            if (lead == '{' || lead == '[') {
+                sse = false;
+                raw += chunk;
+                return;
+            }
+            if (lead == 'd' || lead == 'e' || lead == ':') sse = true;
+            else sse = true;
+            // 跳过首个数据前的空白（有些代理会在事件流前插入换行/空格）。
+            line_buffer += chunk.substr(position);
+        } else if (!sse) {
             raw += chunk;
-            continue;
+            return;
+        } else {
+            line_buffer += chunk;
         }
-        line_buffer += chunk;
+        // 首个非空白块在进入 SSE 分支前已拼入 line_buffer，这里只处理后续分片。
         std::size_t newline = std::string::npos;
         while ((newline = line_buffer.find('\n')) != std::string::npos) {
             std::string line = line_buffer.substr(0, newline);
@@ -240,19 +183,33 @@ std::optional<json> read_chat_response(HANDLE request_handle, bool sse_hint, con
             }
         }
     }
-    if (!sse) {
-        const std::string cleaned = trim(raw);
-        if (cleaned.empty()) {
-            if (last_error.empty()) last_error = "供应商返回了空响应。";
-            return std::nullopt;
+
+    bool empty() const { return acc.content.empty() && acc.reasoning.empty() && acc.tool_calls.empty() && !acc.has_usage; }
+
+    json finish() {
+        if (sse || !decided) {
+            // 若首块全是空白导致尚未判定，按普通 JSON 处理。
+            if (!decided) sse = false;
         }
-        try {
-            return message_from_response(json::parse(cleaned));
-        } catch (const json::exception& error) {
-            throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
+        if (!sse) {
+            const std::string cleaned = trim(raw);
+            if (cleaned.empty()) throw OpenAIError("供应商返回了空响应。");
+            try {
+                return message_from_response(json::parse(cleaned));
+            } catch (const json::exception& error) {
+                throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
+            }
         }
+        return finish_stream_message(acc);
     }
-    return finish_stream_message(acc);
+};
+
+bool cancellable_sleep(int seconds) {
+    for (int i = 0; i < seconds * 10; ++i) {
+        if (cancel_requested()) return false;
+        Sleep(100);
+    }
+    return !cancel_requested();
 }
 
 } // namespace
@@ -281,83 +238,72 @@ json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallb
 
 json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks& callbacks) {
     const std::string url = config_.base_url + "/chat/completions";
-    const URLParts parts = parse_url(url);
     json payload = initial_payload;
     bool stream_requested = payload.contains("stream") && payload.at("stream").is_boolean() && payload.at("stream").get<bool>();
     std::string body = dump_json(payload);
-
-    UniqueHandle session(WinHttpOpen(L"CMDAgent/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) throw OpenAIError(windows_last_error("无法初始化 WinHTTP"));
-    WinHttpSetTimeouts(session.get(), config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000);
-    UniqueHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
-    if (!connection) throw OpenAIError(redact(windows_last_error("无法连接 API 供应商")));
-
-    const DWORD request_flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
-    auto open_request = [&]() {
-        return UniqueHandle(WinHttpOpenRequest(connection.get(), L"POST", parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
-    };
-    UniqueHandle request(open_request());
-    if (!request) throw OpenAIError(redact(windows_last_error("无法创建 API 请求")));
-
     std::string headers = "Accept: text/event-stream, application/json\r\nContent-Type: application/json\r\n";
     const std::string api_key = config_.resolved_api_key();
     if (!api_key.empty()) headers += "Authorization: Bearer " + api_key + "\r\n";
     for (const auto& [key, value] : config_.extra_headers) headers += key + ": " + value + "\r\n";
-    const std::wstring request_headers = wide_from_utf8(headers);
 
     std::string last_error;
     int attempt = 0;
     bool fallback_used = false;
     while (true) {
         if (cancel_requested()) throw CancelledByUser("已取消请求。");
+        ChatStreamReader reader(callbacks);
+        HttpRequestOptions request;
+        request.method = "POST";
+        request.url = url;
+        request.body = body;
+        request.timeout_seconds = config_.timeout;
+        request.max_body_bytes = 96 * 1024 * 1024;
+        std::istringstream header_lines(headers);
+        std::string line;
+        while (std::getline(header_lines, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const std::size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            request.headers.emplace_back(trim(line.substr(0, colon)), trim(line.substr(colon + 1)));
+        }
+        request.on_chunk = [&](const std::string& chunk) { reader.feed(chunk); };
+        const HttpResult result = http_request(request);
+        if (result.cancelled) throw CancelledByUser("已取消等待模型响应。");
         bool retryable = false;
-        if (!WinHttpSendRequest(request.get(), request_headers.c_str(), -1, static_cast<LPVOID>(body.data()), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0)) {
-            last_error = windows_last_error("发送 API 请求失败");
+        if (!result.ok) {
+            last_error = result.error;
             retryable = true;
-        } else if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-            last_error = windows_last_error("接收 API 响应失败");
-            retryable = true;
-        } else {
-            DWORD status = 0;
-            DWORD status_size = sizeof(status);
-            WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
-            if (status >= 200 && status < 300) {
-                std::string content_type;
-                wchar_t type_buffer[256] = {};
-                DWORD type_size = sizeof(type_buffer);
-                if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, type_buffer, &type_size, WINHTTP_NO_HEADER_INDEX)) {
-                    const std::size_t length = std::min<std::size_t>(type_size / sizeof(wchar_t), 255);
-                    content_type = lower_ascii(utf8_from_wide(std::wstring(type_buffer, length)));
+        } else if (result.status >= 200 && result.status < 300) {
+            try {
+                if ((reader.decided && reader.sse) && reader.empty()) throw OpenAIError("供应商返回了空响应。");
+                return reader.finish();
+            } catch (const OpenAIError& error) {
+                const std::string message = error.what();
+                if (message.find("空响应") != std::string::npos) {
+                    last_error = message;
+                    retryable = true;
+                } else {
+                    throw;
                 }
-                const bool sse_hint = content_type.empty() || content_type.find("text/event-stream") != std::string::npos;
-                const std::optional<json> result = read_chat_response(request.get(), sse_hint, callbacks, last_error);
-                if (result.has_value()) return *result;
-                retryable = true;
-            } else {
-                const std::string response_body = read_response_body(request.get());
-                last_error = "HTTP " + std::to_string(status) + "：" + extract_error(response_body);
-                const bool stream_related = lower_ascii(response_body).find("stream") != std::string::npos;
-                if (stream_requested && !fallback_used && stream_related &&
-                    (status == 400 || status == 404 || status == 415 || status == 422 || status == 501)) {
-                    // 少数供应商不支持流式输出：退回普通 JSON 响应重试一次。
-                    fallback_used = true;
-                    stream_requested = false;
-                    payload.erase("stream");
-                    body = dump_json(payload);
-                    request.reset();
-                    request = UniqueHandle(open_request());
-                    if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
-                    continue;
-                }
-                retryable = status == 408 || status == 429 || (status >= 500 && status < 600);
             }
+        } else {
+            last_error = "HTTP " + std::to_string(result.status) + "：" + extract_error(result.body);
+            const bool stream_related = lower_ascii(result.body).find("stream") != std::string::npos;
+            if (stream_requested && !fallback_used && stream_related &&
+                (result.status == 400 || result.status == 404 || result.status == 415 || result.status == 422 || result.status == 501)) {
+                // 少数供应商不支持流式输出：退回普通 JSON 响应重试一次。
+                fallback_used = true;
+                stream_requested = false;
+                payload.erase("stream");
+                body = dump_json(payload);
+                continue;
+            }
+            retryable = result.status == 408 || result.status == 429 || (result.status >= 500 && result.status < 600);
         }
         if (!retryable || attempt >= config_.max_retries) break;
         ++attempt;
-        Sleep(std::min(1 << (attempt - 1), 4) * 1000);
-        request.reset();
-        request = UniqueHandle(open_request());
-        if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
+        if (!cancellable_sleep(std::min(1 << (attempt - 1), 4))) throw CancelledByUser("已取消请求。");
     }
     throw OpenAIError(redact("请求 " + url + " 失败：" + last_error));
 }
@@ -405,56 +351,44 @@ std::vector<ModelInfo> OpenAIClient::search_models(const std::string& query, int
 
 json OpenAIClient::request_json(const std::string& method, const std::string& endpoint, const json* payload, const std::map<std::string, std::string>* query) {
     const std::string url = build_url(config_.base_url, endpoint, query);
-    const URLParts parts = parse_url(url);
-    UniqueHandle session(WinHttpOpen(L"CMDAgent/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) throw OpenAIError(windows_last_error("无法初始化 WinHTTP"));
-    WinHttpSetTimeouts(session.get(), config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000, config_.timeout * 1000);
-    UniqueHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
-    if (!connection) throw OpenAIError(redact(windows_last_error("无法连接 API 供应商")));
-    const wchar_t* verb = method == "POST" ? L"POST" : method == "GET" ? L"GET" : nullptr;
-    if (!verb) throw OpenAIError("不支持的 HTTP 方法：" + method);
-    const DWORD request_flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
-    UniqueHandle request(WinHttpOpenRequest(connection.get(), verb, parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
-    if (!request) throw OpenAIError(redact(windows_last_error("无法创建 API 请求")));
-
     std::string body;
-    std::string headers = "Accept: application/json\r\nContent-Type: application/json\r\n";
-    const std::string api_key = config_.resolved_api_key();
-    if (!api_key.empty()) headers += "Authorization: Bearer " + api_key + "\r\n";
-    for (const auto& [key, value] : config_.extra_headers) headers += key + ": " + value + "\r\n";
     if (payload) body = dump_json(*payload);
-    const std::wstring request_headers = wide_from_utf8(headers);
+    std::vector<std::pair<std::string, std::string>> headers = {
+        {"Accept", "application/json"},
+        {"Content-Type", "application/json"}
+    };
+    const std::string api_key = config_.resolved_api_key();
+    if (!api_key.empty()) headers.emplace_back("Authorization", "Bearer " + api_key);
+    for (const auto& [key, value] : config_.extra_headers) headers.emplace_back(key, value);
     std::string last_error;
     for (int attempt = 0; attempt <= config_.max_retries; ++attempt) {
-        const BOOL sent = WinHttpSendRequest(
-            request.get(), request_headers.c_str(), -1,
-            payload ? static_cast<LPVOID>(body.data()) : WINHTTP_NO_REQUEST_DATA,
-            static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0);
-        if (!sent) {
-            last_error = windows_last_error("发送 API 请求失败");
-        } else if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-            last_error = windows_last_error("接收 API 响应失败");
-        } else {
-            DWORD status = 0;
-            DWORD status_size = sizeof(status);
-            WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
-            const std::string response_body = read_response_body(request.get());
-            const bool retryable = status == 408 || status == 429 || (status >= 500 && status < 600);
-            if (status >= 200 && status < 300) {
-                try {
-                    const json parsed = json::parse(response_body);
-                    if (!parsed.is_object()) throw OpenAIError("供应商响应顶层不是 JSON 对象。");
-                    return parsed;
-                } catch (const json::exception& error) {
-                    throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
-                }
+        if (cancel_requested()) throw CancelledByUser("已取消请求。");
+        HttpRequestOptions options;
+        options.method = method;
+        options.url = url;
+        options.headers = headers;
+        options.body = body;
+        options.timeout_seconds = config_.timeout;
+        const HttpResult result = http_request(options);
+        if (result.cancelled) throw CancelledByUser("已取消请求。");
+        if (!result.ok) {
+            last_error = result.error;
+        } else if (result.status >= 200 && result.status < 300) {
+            try {
+                const json parsed = json::parse(result.body);
+                if (!parsed.is_object()) throw OpenAIError("供应商响应顶层不是 JSON 对象。");
+                return parsed;
+            } catch (const json::exception& error) {
+                throw OpenAIError("供应商返回的不是有效 JSON：" + std::string(error.what()));
             }
-            last_error = "HTTP " + std::to_string(status) + "：" + extract_error(response_body);
+        } else {
+            last_error = "HTTP " + std::to_string(result.status) + "：" + extract_error(result.body);
+            const bool retryable = result.status == 408 || result.status == 429 || (result.status >= 500 && result.status < 600);
             if (!retryable) break;
         }
-        if (attempt < config_.max_retries) Sleep(std::min(1 << attempt, 4) * 1000);
-        request.reset(WinHttpOpenRequest(connection.get(), verb, parts.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
-        if (!request) throw OpenAIError(redact(windows_last_error("无法重建 API 请求")));
+        if (attempt < config_.max_retries) {
+            if (!cancellable_sleep(std::min(1 << attempt, 4))) throw CancelledByUser("已取消请求。");
+        }
     }
     throw OpenAIError(redact("请求 " + url + " 失败：" + last_error));
 }

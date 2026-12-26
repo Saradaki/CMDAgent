@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwctype>
 #include <future>
 
 #include "cmdagent/agent.hpp"
@@ -20,13 +21,14 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.2.0";
+const char* kVersion = "0.3.0";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
 // ---------------------------------------------------------------------------
 
 bool g_color = false;
+bool g_vt_enabled = false;
 std::mutex g_output_mutex;
 
 std::atomic<bool> g_prompt_active{true};
@@ -58,11 +60,25 @@ void err_line(const std::string& text) {
 }
 
 void enable_virtual_terminal(bool no_color) {
+    g_vt_enabled = false;
+    g_color = false;
     HANDLE handle = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (handle != nullptr && handle != INVALID_HANDLE_VALUE && GetConsoleMode(handle, &mode)) {
-        SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT);
-        g_color = true;
+        // Windows 10 1511+ 支持虚拟终端序列；旧版控制台（Win7/Win8 或部分精简环境）SetConsoleMode 会失败，
+        // 此时绝不能输出 ANSI 转义码（否则终端显示乱码），全部回退为纯文本 + 老式控制台 API。
+        const DWORD desired = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT;
+        BOOL ok = TRUE;
+        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) ok = SetConsoleMode(handle, desired);
+        if (ok) {
+            DWORD verify = 0;
+            if (GetConsoleMode(handle, &verify) && (verify & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) {
+                g_vt_enabled = true;
+                g_color = true;
+            } else if (verify != mode) {
+                SetConsoleMode(handle, mode);
+            }
+        }
     }
     if (no_color) g_color = false;
     if (const auto value = environment_value("NO_COLOR")) {
@@ -154,18 +170,22 @@ class Spinner {
 public:
     ~Spinner() { stop(); }
     void start(const std::string& label) {
-        if (!stdout_is_console()) return;
+        if (!stdout_is_console() || !g_vt_enabled) return;
         stop();
         label_ = label;
         started_ = std::chrono::steady_clock::now();
         running_.store(true);
+        active_ = true;
         thread_ = std::thread([this] { run(); });
     }
     void stop() {
         if (!running_.exchange(false)) return;
         if (thread_.joinable()) thread_.join();
-        std::lock_guard<std::mutex> lock(g_output_mutex);
-        std::cout << "\r\x1b[2K" << std::flush;
+        if (active_) {
+            std::lock_guard<std::mutex> lock(g_output_mutex);
+            std::cout << "\r\x1b[2K" << std::flush;
+            active_ = false;
+        }
     }
     void set_label(const std::string& label) { label_ = label; }
 
@@ -179,16 +199,23 @@ private:
             std::snprintf(buffer, sizeof(buffer), " %.1fs", elapsed);
             std::lock_guard<std::mutex> lock(g_output_mutex);
             if (!running_.load()) break;
-            std::cout << "\r\x1b[2K" << cyan(frames[frame % 10]) << " " << dim(label_ + "…") << dim(buffer) << std::flush;
+            std::cout << "\r\x1b[2K" << cyan(frames[frame % 10]) << " " << dim(label_ + "…") << yellow("  Ctrl+C 取消") << dim(buffer) << std::flush;
             ++frame;
             std::this_thread::sleep_for(std::chrono::milliseconds(90));
         }
     }
     std::atomic<bool> running_{false};
+    bool active_ = false;
     std::thread thread_;
     std::string label_;
     std::chrono::steady_clock::time_point started_{};
 };
+
+void clear_current_line() {
+    if (!stdout_is_console()) { out("\n"); return; }
+    if (g_vt_enabled) out("\r\x1b[2K");
+    else out("\r        \r");
+}
 
 // ---------------------------------------------------------------------------
 // 工具调用 / 结果的可视化
@@ -236,7 +263,7 @@ void render_tool_call(const std::string& name, const std::string& raw_arguments)
     } else {
         detail = collapse(raw_arguments, 120);
     }
-    out("\n" + green("⏺ ") + bold(name) + "(" + cyan(detail) + ")\n");
+    out("\n" + green("● ") + bold(name) + "(" + cyan(detail) + ")\n");
     if (name == "edit_file") {
         const std::string old_text = arg("old_string");
         const std::string new_text = arg("new_string");
@@ -245,7 +272,7 @@ void render_tool_call(const std::string& name, const std::string& raw_arguments)
     }
 }
 
-void result_line(const std::string& summary) { out("  " + gray("⎿ ") + summary + "\n"); }
+void result_line(const std::string& summary) { out("  " + gray("↳ ") + summary + "\n"); }
 
 void render_tool_result(const std::string& name, const std::string& raw_result) {
     json payload;
@@ -468,8 +495,31 @@ struct ConsoleRenderer {
 // 交互式审批提示
 // ---------------------------------------------------------------------------
 
+struct ScopedRawConsoleInput {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    DWORD old_mode = 0;
+    bool changed = false;
+
+    explicit ScopedRawConsoleInput(bool raw) {
+        if (!stdin_is_console()) return;
+        handle = GetStdHandle(STD_INPUT_HANDLE);
+        if (handle == nullptr || handle == INVALID_HANDLE_VALUE || !GetConsoleMode(handle, &old_mode)) return;
+        DWORD mode = old_mode;
+        if (raw) mode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        else mode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+        if (SetConsoleMode(handle, mode)) changed = true;
+    }
+    ~ScopedRawConsoleInput() {
+        if (changed) SetConsoleMode(handle, old_mode);
+    }
+    ScopedRawConsoleInput(const ScopedRawConsoleInput&) = delete;
+    ScopedRawConsoleInput& operator=(const ScopedRawConsoleInput&) = delete;
+};
+
 int read_choice_key() {
     if (stdin_is_console()) {
+        // 暂时关闭“系统处理 Ctrl+C”，让按键直接返回 3，避免审批界面被 Ctrl+C 卡住。
+        ScopedRawConsoleInput raw(true);
         const wint_t ch = _getwch();
         if (ch == 3) return 3;
         if (ch > 0x7f) return 0;
@@ -482,28 +532,30 @@ int read_choice_key() {
 Approver console_approver(AppConfig& config, bool non_interactive) {
     (void)config;
     return [non_interactive](const PermissionRequest& request, const std::string& smart_comment) -> ApprovalResult {
-        out("\n" + yellow("────────────────────────────────────────────────────────────") + "\n");
-        out("  " + yellow("需要授权") + " · " + bold(request.title) + "\n");
+        out("\n" + yellow("╭────────────────────────────────────────────────────────────") + "\n");
+        out("  " + yellow("│ ") + bold("需要授权") + dim("  ·  ") + bold(request.title) + "\n");
         std::istringstream lines(request.detail);
         std::string line;
         while (std::getline(lines, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            out("  " + bold(line) + "\n");
+            out("  " + yellow("│ ") + bold(line) + "\n");
         }
-        for (const std::string& reason : request.reasons) out("  " + dim("• ") + reason + "\n");
-        for (const Risk& risk : request.risks) out("  " + red("⚠ [" + risk.category + "] " + risk.title) + dim("：" + risk.detail) + "\n");
-        if (!smart_comment.empty()) out("  " + yellow("智能审批意见：") + smart_comment + "\n");
-        if (!request.remember_label.empty()) out("  " + dim("选择 s / a 将记住：" + request.remember_label) + "\n");
+        for (const std::string& reason : request.reasons) out("  " + yellow("│ ") + dim("• ") + reason + "\n");
+        for (const Risk& risk : request.risks) out("  " + yellow("│ ") + red("⚠ [" + risk.category + "] " + risk.title) + dim("：" + risk.detail) + "\n");
+        if (!smart_comment.empty()) out("  " + yellow("│ ") + yellow("智能审批意见：") + smart_comment + "\n");
+        if (!request.remember_label.empty()) out("  " + yellow("│ ") + dim("选择 s / a 将记住：" + request.remember_label) + "\n");
+        out("  " + yellow("╰────────────────────────────────────────────────────────────") + "\n");
         if (non_interactive) {
             out("  " + dim("非交互模式：已自动拒绝。") + "\n");
             return {ApprovalDecision::Deny, "非交互模式自动拒绝"};
         }
-        out("  " + green("[y]") + " 仅本次   " + cyan("[s]") + " 本会话始终允许   " + magenta("[a]") + " 永久允许（写入配置）   " + red("[n]") + " 拒绝\n");
+        out("  " + green("[y]") + " 仅本次   " + cyan("[s]") + " 本会话始终允许   " + magenta("[a]") + " 永久允许（写入配置）   " + red("[n]") + " 拒绝   " + dim("(Ctrl+C 取消任务)") + "\n");
         while (true) {
             out("  " + bold("选择") + " [y/s/a/n]: ");
             const int key = read_choice_key();
             if (key == 3) {
                 out("\n");
+                set_cancel_requested(true);
                 return {ApprovalDecision::Deny, "用户按 Ctrl+C 中断"};
             }
             if (key == 0 || key == 224) {
@@ -539,6 +591,264 @@ bool prompt_line(const std::string& prompt, std::string& line) {
     out(prompt);
     if (!std::getline(std::cin, line)) return false;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// 商业 CLI 风格输入行编辑：持久化历史（Data\history.txt）、方向键、Tab 补全、Ctrl+C 退出
+// ---------------------------------------------------------------------------
+
+fs::path history_file_path() { return app_data_directory() / L"history.txt"; }
+
+std::vector<std::string> load_input_history() {
+    std::vector<std::string> history;
+    std::ifstream stream(history_file_path(), std::ios::binary);
+    if (!stream) return history;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (trim(line).empty()) continue;
+        history.push_back(line);
+    }
+    if (history.size() > 500) history.erase(history.begin(), history.end() - 500);
+    return history;
+}
+
+void save_input_history(const std::string& line) {
+    const std::string cleaned = trim(line);
+    if (cleaned.empty() || cleaned.find('\n') != std::string::npos) return;
+    std::error_code error;
+    fs::create_directories(app_data_directory(), error);
+    std::ofstream stream(history_file_path(), std::ios::binary | std::ios::app);
+    if (!stream) return;
+    stream << cleaned << "\n";
+}
+
+const std::vector<std::string>& slash_completions() {
+    static const std::vector<std::string> commands = {
+        "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode",
+        "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
+        "/history", "/context", "/compact", "/export", "/copy", "/undo", "/init", "/doctor",
+        "/skills", "/skill", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
+        "/clear-data", "/exit", "/quit"
+    };
+    return commands;
+}
+
+int wchar_display_cells(wchar_t ch) {
+    if (ch < 0x20 || ch == 0x7f) return 0;
+    if (ch >= 0x1100 && ch <= 0x115f) return 2;
+    if (ch >= 0x2e80 && ch <= 0xa4cf) return 2;
+    if (ch >= 0xac00 && ch <= 0xd7a3) return 2;
+    if (ch >= 0xf900 && ch <= 0xfaff) return 2;
+    if (ch >= 0xfe30 && ch <= 0xfe6f) return 2;
+    if (ch >= 0xff00 && ch <= 0xff60) return 2;
+    if (ch >= 0xffe0 && ch <= 0xffe6) return 2;
+    return 1;
+}
+
+std::size_t tail_display_cells(const std::wstring& text, std::size_t cursor) {
+    std::size_t cells = 0;
+    for (std::size_t index = cursor; index < text.size(); ++index) cells += static_cast<std::size_t>(wchar_display_cells(text[index]));
+    return cells;
+}
+
+void clear_screen();
+
+bool read_repl_input(const std::string& prompt, std::vector<std::string>& history, std::string& line_out) {
+    line_out.clear();
+    if (!stdin_is_console() || !stdout_is_console()) {
+        out(prompt);
+        std::string line;
+        if (!std::getline(std::cin, line)) return false;
+        if (!trim(line).empty()) {
+            if (history.empty() || history.back() != line) history.push_back(line);
+            save_input_history(line);
+        }
+        line_out = line;
+        return true;
+    }
+    ScopedRawConsoleInput raw(true);
+    const bool vt = g_vt_enabled;
+    std::wstring buffer;
+    std::size_t cursor = 0;
+    std::size_t history_index = history.size();
+    std::wstring saved_current;
+    int last_cells = 0;
+
+    auto render = [&]() {
+        const std::string text = utf8_from_wide(buffer);
+        if (vt) {
+            std::string line = "\r\x1b[2K" + prompt + text;
+            const std::size_t tail = tail_display_cells(buffer, cursor);
+            if (tail > 0) line += "\x1b[" + std::to_string(tail) + "D";
+            out(line);
+        } else {
+            std::size_t cells = 0;
+            for (wchar_t c : wide_from_utf8(prompt)) cells += static_cast<std::size_t>(wchar_display_cells(c));
+            for (wchar_t c : buffer) cells += static_cast<std::size_t>(wchar_display_cells(c));
+            std::string line = "\r" + prompt + text;
+            if (last_cells > static_cast<int>(cells)) line += std::string(static_cast<std::size_t>(last_cells) - cells, ' ');
+            last_cells = static_cast<int>(cells);
+            out(line);
+        }
+    };
+    auto set_buffer = [&](const std::wstring& value) {
+        buffer = value;
+        cursor = buffer.size();
+    };
+
+    render();
+    while (true) {
+        const wint_t ch = _getwch();
+        if (ch == 0 || ch == 0xE0) {
+            const wint_t code = _getwch();
+            if (code == 72 || code == 141) { // Up / Ctrl+Up
+                if (history.empty()) continue;
+                if (history_index == history.size()) saved_current = buffer;
+                if (history_index > 0) --history_index;
+                set_buffer(wide_from_utf8(history[history_index]));
+                render();
+            } else if (code == 80 || code == 145) { // Down / Ctrl+Down
+                if (history_index >= history.size()) continue;
+                ++history_index;
+                set_buffer(history_index == history.size() ? saved_current : wide_from_utf8(history[history_index]));
+                render();
+            } else if (code == 75 && vt) { // Left
+                if (cursor > 0) { --cursor; if (cursor > 0 && buffer[cursor] >= 0xDC00 && buffer[cursor] <= 0xDFFF) --cursor; render(); }
+            } else if (code == 77 && vt) { // Right
+                if (cursor < buffer.size()) { ++cursor; if (cursor < buffer.size() && buffer[cursor] >= 0xDC00 && buffer[cursor] <= 0xDFFF) ++cursor; render(); }
+            } else if (code == 71 && vt) { // Home
+                cursor = 0; render();
+            } else if (code == 79 && vt) { // End
+                cursor = buffer.size(); render();
+            } else if (code == 83 && vt) { // Delete
+                if (cursor < buffer.size()) {
+                    std::size_t count = 1;
+                    if (buffer[cursor] >= 0xD800 && buffer[cursor] <= 0xDBFF && cursor + 1 < buffer.size()) count = 2;
+                    buffer.erase(cursor, count);
+                    render();
+                }
+            }
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            out("\n");
+            const std::string line = utf8_from_wide(buffer);
+            if (!trim(line).empty()) {
+                if (history.empty() || history.back() != line) {
+                    history.push_back(line);
+                    if (history.size() > 500) history.erase(history.begin(), history.end() - 500);
+                    save_input_history(line);
+                }
+            }
+            line_out = line;
+            return true;
+        }
+        if (ch == 3) { // Ctrl+C
+            out("^C\n");
+            g_exit_requested.store(true);
+            return false;
+        }
+        if (ch == 26) { // Ctrl+Z（EOF）
+            if (buffer.empty()) { out("\n"); return false; }
+            continue;
+        }
+        if (ch == 4) { // Ctrl+D
+            if (buffer.empty()) { out("\n"); return false; }
+            if (vt && cursor < buffer.size()) { buffer.erase(cursor, 1); render(); }
+            continue;
+        }
+        if (ch == 8 || ch == 127) {
+            if (cursor > 0) {
+                std::size_t count = 1;
+                if (cursor >= 2 && buffer[cursor - 1] >= 0xDC00 && buffer[cursor - 1] <= 0xDFFF && buffer[cursor - 2] >= 0xD800 && buffer[cursor - 2] <= 0xDBFF) count = 2;
+                buffer.erase(cursor - count, count);
+                cursor -= count;
+                render();
+            }
+            continue;
+        }
+        if (ch == 9) { // Tab 补全斜杠命令
+            const std::string current = utf8_from_wide(buffer);
+            if (!current.empty() && current.front() == '/' && current.find_first_of(" \t") == std::string::npos && cursor == buffer.size()) {
+                std::vector<std::string> matches;
+                for (const std::string& command : slash_completions()) {
+                    if (command.starts_with(current)) matches.push_back(command);
+                }
+                if (matches.size() == 1) {
+                    set_buffer(wide_from_utf8(matches.front() + " "));
+                    render();
+                } else if (matches.size() > 1) {
+                    std::string common = matches.front();
+                    for (const std::string& item : matches) {
+                        std::size_t index = 0;
+                        while (index < common.size() && index < item.size() && common[index] == item[index]) ++index;
+                        common.resize(index);
+                    }
+                    if (common.size() > current.size()) {
+                        set_buffer(wide_from_utf8(common));
+                        render();
+                    } else {
+                        out("\n");
+                        for (const std::string& item : matches) out(dim(item) + "  ");
+                        out("\n");
+                        last_cells = 0;
+                        render();
+                    }
+                }
+            }
+            continue;
+        }
+        if (ch == 1 && vt) { cursor = 0; render(); continue; }
+        if (ch == 5 && vt) { cursor = buffer.size(); render(); continue; }
+        if (ch == 12) { // Ctrl+L 清屏重绘
+            clear_screen();
+            last_cells = 0;
+            render();
+            continue;
+        }
+        if (ch == 21) { // Ctrl+U 删除到行首
+            buffer.erase(0, cursor);
+            cursor = 0;
+            render();
+            continue;
+        }
+        if (ch == 11) { // Ctrl+K 删除到行尾
+            buffer.erase(cursor);
+            render();
+            continue;
+        }
+        if (ch == 23) { // Ctrl+W 删除前一个词
+            std::size_t begin = cursor;
+            while (begin > 0 && iswspace(buffer[begin - 1])) --begin;
+            while (begin > 0 && !iswspace(buffer[begin - 1])) --begin;
+            buffer.erase(begin, cursor - begin);
+            cursor = begin;
+            render();
+            continue;
+        }
+        if (ch == 16) { // Ctrl+P 上一条历史
+            if (!history.empty()) {
+                if (history_index == history.size()) saved_current = buffer;
+                if (history_index > 0) --history_index;
+                set_buffer(wide_from_utf8(history[history_index]));
+                render();
+            }
+            continue;
+        }
+        if (ch == 14) { // Ctrl+N 下一条历史
+            if (history_index < history.size()) {
+                ++history_index;
+                set_buffer(history_index == history.size() ? saved_current : wide_from_utf8(history[history_index]));
+                render();
+            }
+            continue;
+        }
+        if (ch < 32) continue;
+        buffer.insert(buffer.begin() + static_cast<std::ptrdiff_t>(cursor), static_cast<wchar_t>(ch));
+        ++cursor;
+        render();
+    }
 }
 
 bool confirm_yes(const std::string& answer) {
@@ -712,10 +1022,7 @@ bool select_model(AppConfig& config, std::string input) {
 
 // 分页浏览模型：n 下一页、p 上一页、/关键词 筛选（可匹配供应商名）、序号 选择、r 刷新、q 取消。
 bool browse_models(AppConfig& config, const std::string& initial_query, int page_size = 15) {
-    auto clear_line = []() {
-        if (stdout_is_console()) out("\r\x1b[2K");
-        else out("\n");
-    };
+    auto clear_line = []() { clear_current_line(); };
     out(dim("正在获取模型列表…"));
     std::vector<std::string> fetch_errors;
     std::vector<std::string> fetch_notices;
@@ -726,7 +1033,35 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         out_line(yellow("没有可用模型（未配置预置模型，且供应商 /models 请求失败或返回为空）。"));
         return false;
     }
-    std::string filter = trim(initial_query);
+    const std::string initial_filter = trim(initial_query);
+    if (!stdin_is_console() || !stdout_is_console()) {
+        // 非交互/管道模式：不进入等待输入的翻页器，直接输出当前筛选结果，避免吞掉后续命令或脚本输入。
+        const std::vector<ModelEntry> matched = filter_model_entries(all, initial_filter, 0);
+        if (matched.empty()) {
+            out_line(yellow("没有匹配模型：" + (initial_filter.empty() ? "(全部)" : initial_filter)));
+            return false;
+        }
+        const std::size_t limit = page_size > 0 ? static_cast<std::size_t>(page_size) : 15;
+        const std::size_t shown_count = std::min(matched.size(), limit);
+        std::string header = bold("模型列表") + dim(" · 共 " + std::to_string(matched.size()) + " 个 · 来自 " + std::to_string(count_model_providers(matched)) + " 个供应商");
+        if (!initial_filter.empty()) header += dim(" · 筛选 “" + initial_filter + "”");
+        if (matched.size() > shown_count) {
+            header += dim(" · 非交互模式仅显示前 " + std::to_string(shown_count) + " 个");
+        }
+        out_line(header);
+        for (std::size_t index = 0; index < shown_count; ++index) {
+            char number[24];
+            std::snprintf(number, sizeof(number), "%4zu.", index + 1);
+            const ModelEntry& entry = matched[index];
+            std::string row = dim(number) + " " + cyan("[" + entry.provider + "]") + " " + entry.id;
+            if (!entry.owned_by.empty()) row += dim("  · " + entry.owned_by);
+            if (is_current_model(config, entry)) row += "  " + green("← 当前");
+            out_line(row);
+        }
+        if (matched.size() > shown_count) out_line(dim("  … 还有 " + std::to_string(matched.size() - shown_count) + " 个；可用 /models <关键词> 筛选，或运行 CMDAgent models 选择。"));
+        return false;
+    }
+    std::string filter = initial_filter;
     std::size_t page = 0;
     bool positioned = false;
     while (true) {
@@ -903,6 +1238,81 @@ AppConfig load_or_create_config(const fs::path& path) {
     return config;
 }
 
+struct WindowsVersionInfo {
+    DWORD major = 0;
+    DWORD minor = 0;
+    DWORD build = 0;
+    bool valid = false;
+};
+
+WindowsVersionInfo query_windows_version() {
+    struct OsVersionInfo {
+        DWORD size;
+        DWORD major;
+        DWORD minor;
+        DWORD build;
+        DWORD platform;
+        WCHAR service_pack[128];
+    } info{};
+    info.size = sizeof(info);
+    using RtlGetVersionFn = LONG(WINAPI*)(OsVersionInfo*);
+    LONG status = -1;
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        if (const auto fn = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")))) {
+            status = fn(&info);
+        }
+    }
+    if (status != 0) return {};
+    return {info.major, info.minor, info.build, true};
+}
+
+std::string windows_version_text(const WindowsVersionInfo& version) {
+    if (!version.valid) return "Windows（版本未知）";
+    std::string name;
+    if (version.major == 10 && version.minor == 0) name = version.build >= 22000 ? "Windows 11" : "Windows 10";
+    else name = "Windows " + std::to_string(version.major) + "." + std::to_string(version.minor);
+    return name + " (Build " + std::to_string(version.build) + ")";
+}
+
+std::string windows_version_text() { return windows_version_text(query_windows_version()); }
+
+std::wstring quote_windows_arg(const std::wstring& value);
+
+std::string bundled_python_probe() {
+    if (!bundled_python_available()) return {};
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &security, 0)) return {};
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE null_input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = null_input != INVALID_HANDLE_VALUE ? null_input : GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = write_pipe;
+    startup.hStdError = write_pipe;
+    std::wstring command = quote_windows_arg(bundled_python_executable().wstring()) +
+        L" -c \"import sys; print(sys.version.split()[0] + ' / ' + str(sys.maxsize > 2**32 and 64 or 32) + '-bit')\"";
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+    CloseHandle(write_pipe);
+    if (null_input != INVALID_HANDLE_VALUE) CloseHandle(null_input);
+    if (!created) { CloseHandle(read_pipe); return {}; }
+    CloseHandle(process.hThread);
+    const DWORD wait = WaitForSingleObject(process.hProcess, 5000);
+    if (wait == WAIT_TIMEOUT) TerminateProcess(process.hProcess, 1);
+    std::string output;
+    char buffer[512];
+    DWORD read = 0;
+    while (ReadFile(read_pipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) output.append(buffer, read);
+    CloseHandle(read_pipe);
+    CloseHandle(process.hProcess);
+    return trim(output);
+}
+
 // 环境自检：配置、各供应商 Key 与连通性、工作区可写性、Skill、会话/临时目录。
 int run_doctor(AppConfig& config) {
     int problems = 0;
@@ -913,6 +1323,26 @@ int run_doctor(AppConfig& config) {
     out_line(bold("CMDAgent 诊断"));
     out_line(dim("配置文件：") + path_text(config.path));
     out_line(dim("当前模型：") + bold(config.active_model_label()) + dim(" · " + std::to_string(config.providers.size()) + " 个供应商"));
+    out_line(bold("运行环境："));
+    {
+        std::string console_state = "输出已重定向（纯文本模式）";
+        if (stdout_is_console()) console_state = g_vt_enabled ? "现代控制台（VT 彩色已启用）" : "旧版控制台（不支持 VT，已自动回退纯文本）";
+        const WindowsVersionInfo version = query_windows_version();
+        out_line(dim("  系统：") + windows_version_text(version) + dim("（最低要求 Windows 10）"));
+        if (version.valid && version.major < 10) {
+            report(false, "系统版本", "低于最低支持版本 Windows 10，任务执行与终端显示可能出现异常，建议升级系统");
+        } else if (!version.valid) {
+            out_line(yellow("  ⚠ 系统版本 — 无法读取（RtlGetVersion 不可用）"));
+        }
+        out_line(dim("  终端：") + console_state + dim(" · 代码页 UTF-8 · " + std::string(sizeof(void*) == 8 ? "64" : "32") + " 位程序"));
+        if (bundled_python_available()) {
+            const std::string probed = bundled_python_probe();
+            report(!probed.empty(), "内置 Python", probed.empty() ? "找到解释器但启动探测失败：" + path_text(bundled_python_executable())
+                                                                 : probed + " · " + path_text(bundled_python_directory()));
+        } else {
+            report(false, "内置 Python", "未找到 " + path_text(bundled_python_executable()) + "（请确认 Python 目录随软件一起分发；仍可尝试使用系统 PATH 中的 python）");
+        }
+    }
     out_line(bold("供应商："));
     for (const ProviderConfig& provider : config.providers) {
         const bool active = iequals(provider.name, config.api.provider);
@@ -929,19 +1359,25 @@ int run_doctor(AppConfig& config) {
                (provider.api_key_env.empty() ? std::string("未配置（可用 /setup 或 /provider add 输入 API Key）") :
                 "未配置（可用 /setup 输入 API Key，或设置环境变量 " + provider.api_key_env + "）") :
                (key_from_env ? "已配置（来源：环境变量 " + provider.api_key_env + "）" : "已配置（来源：配置文件）"));
+        if (key.empty() && !is_loopback_base_url(provider.base_url)) {
+            // 没有 API Key 的远程供应商不需要发请求（否则在离线/受限网络电脑上会白等超时）；本机服务可能无需 Key，仍测试。
+            out_line(yellow("  ⚠ ") + "API 连通性" + dim(" — 跳过：未配置 API Key（配置后可重新运行 doctor 检查连通性）"));
+            continue;
+        }
         out(dim("  正在测试 API 连通性…"));
         const auto started = std::chrono::steady_clock::now();
         try {
             ApiConfig provider_api = config.api_config_for(provider, model_hint);
+            // 自检不长时间阻塞：每个供应商最多等待 10 秒，不重试。
+            provider_api.timeout = std::min(provider_api.timeout > 0 ? provider_api.timeout : 10, 10);
+            provider_api.max_retries = 0;
             OpenAIClient client(provider_api);
             const std::vector<ModelInfo> models = client.list_models();
-            if (stdout_is_console()) out("\r\x1b[2K");
-            else out("\n");
+            clear_current_line();
             const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
             report(true, "API 连通性", "GET /models 成功，返回 " + std::to_string(models.size()) + " 个模型，耗时 " + std::to_string(ms) + " ms");
         } catch (const std::exception& error) {
-            if (stdout_is_console()) out("\r\x1b[2K");
-            else out("\n");
+            clear_current_line();
             report(false, "API 连通性", std::string("失败：") + error.what());
         }
     }
@@ -1027,14 +1463,27 @@ void print_check(AppConfig& config) {
 
 void clear_screen() {
     if (!stdout_is_console()) return;
-    // VT：清屏 + 清空回滚缓冲 + 光标回到左上角。
-    out("\x1b[2J\x1b[3J\x1b[H");
+    if (g_vt_enabled) {
+        // VT：清屏 + 清空回滚缓冲 + 光标回到左上角。
+        out("\x1b[2J\x1b[3J\x1b[H");
+        return;
+    }
+    // 旧版控制台（不支持 VT）使用 Win32 控制台 API 清屏。
+    HANDLE handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(handle, &info)) return;
+    const DWORD cells = static_cast<DWORD>(info.dwSize.X) * static_cast<DWORD>(info.dwSize.Y);
+    const COORD home{0, 0};
+    DWORD written = 0;
+    FillConsoleOutputCharacterW(handle, L' ', cells, home, &written);
+    FillConsoleOutputAttribute(handle, info.wAttributes, cells, home, &written);
+    SetConsoleCursorPosition(handle, home);
 }
 
 // 把一段已保存会话的完整对话记录打印到窗口（用户消息 + 助手正文，跳过 system / tool 消息）。
 void print_conversation_history(const json& messages) {
     std::size_t turns = 0;
-    out("\n" + dim("──────────────────────── 完整会话记录 ────────────────────────") + "\n");
+    out("\n" + dim("──────────────────────── ") + bold("完整会话记录") + dim(" ────────────────────────") + "\n");
     for (const json& message : messages) {
         if (!message.is_object()) continue;
         const std::string role = message.value("role", std::string());
@@ -1600,7 +2049,7 @@ const char* repl_help() {
            "  /skill remove <名称>         删除用户 Skill\n"
            "  /skill path                  查看用户 Skill 目录（Data\\skills）\n"
            "  /prompt [reload]             查看/重新加载可编辑提示词目录 Promot（system.md 等）\n"
-           "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（/mcp help 查看详情）\n"
+           "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（stdio 或 HTTP/HTTPS 流式；/mcp help 查看详情）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
            "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
            "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
@@ -1614,18 +2063,20 @@ const char* repl_help() {
            "新窗口面板：/help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
            "关闭窗口后自动回到当前会话并同步模型等配置；可用 /aux-window off 改为在当前窗口执行。\n"
            "模型显示格式：[供应商名] 模型名（例如 [openai] gpt-4o-mini）。\n"
-           "快捷键：Ctrl+C 取消当前任务（再按一次强制退出）；输入框处 Ctrl+C 退出。\n";
+           "输入行快捷键：↑/↓ 历史记录（保存在 Data\\history.txt） · Tab 补全斜杠命令 · Ctrl+A/E 行首行尾 · Ctrl+U/K/W 删除 · Ctrl+L 清屏。\n"
+           "随时打断：任务/工具执行中按 Ctrl+C 取消当前任务（HTTP 请求、命令与 MCP 调用会立即中止）；空输入行按 Ctrl+C 退出。\n"
+           "内置运行时：软件目录下 Python\\ 为随软件分发的 Python 3.15（已加入命令 PATH，命令里直接运行 python 即可）。\n";
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.2.0 — Windows 命令行 AI 助手\n\n"
+    return "CMDAgent Native 0.3.0 — Windows 命令行 AI 助手\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
            "  CMDAgent models [关键词] [选项]    浏览/切换供应商模型（交互终端下支持翻页）\n"
            "  CMDAgent sessions                  列出已保存的会话\n"
            "  CMDAgent init [选项]               创建配置文件\n"
-           "  CMDAgent doctor                    环境自检（配置、目录、API 连通性）\n"
+           "  CMDAgent doctor                    环境自检（系统/控制台/Python/配置/目录/API 连通性）\n"
            "  CMDAgent skills | check | window   其它子命令\n\n"
            "选项：\n"
            "  --config <文件>        指定配置文件（默认 <软件目录>\\Data\\native-config.json）\n"
@@ -1835,8 +2286,8 @@ void print_turn_usage(const UsageStats& before, const UsageStats& after, double 
     const UsageStats delta = usage_delta(before, after);
     if (delta.requests <= 0 && delta.prompt_tokens == 0 && delta.completion_tokens == 0) return;
     const long long total = delta.prompt_tokens + delta.completion_tokens;
-    std::string line = dim("用量：") + std::to_string(delta.requests) + " 次请求" + dim(" · 输入 ") + format_count(delta.prompt_tokens) +
-                       dim(" tokens · 输出 ") + format_count(delta.completion_tokens) + dim(" tokens · 合计 ") + format_count(total) + dim(" tokens");
+    std::string line = cyan("用量") + dim(" · ") + bold(std::to_string(delta.requests)) + " 次请求" + dim(" · 输入 ") + green(format_count(delta.prompt_tokens)) +
+                       dim(" tokens · 输出 ") + yellow(format_count(delta.completion_tokens)) + dim(" tokens · 合计 ") + bold(format_count(total)) + dim(" tokens");
     if (delta.cached_prompt_tokens > 0) line += dim(" · 缓存命中 ") + format_count(delta.cached_prompt_tokens);
     if (delta.reasoning_tokens > 0) line += dim(" · 思考 ") + format_count(delta.reasoning_tokens);
     line += dim(" · 耗时 ") + format_seconds(seconds) + dim("s · 上下文 ") + std::to_string(agent.messages().size()) + dim(" 条消息");
@@ -1952,6 +2403,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
     bool resumed = false;
     UsageStats last_turn_usage;
     double last_turn_seconds = 0.0;
+    std::vector<std::string> input_history = load_input_history();
     // 把会话自己保存的工作区恢复回来（/add-dir 追加的目录随对话保留），旧会话没有记录时回到配置默认值。
     auto restore_session_workspaces = [&](const json& record) {
         std::vector<WorkspaceRoot> saved;
@@ -2031,19 +2483,27 @@ int repl(AppConfig& config, const ReplOptions& options) {
 
     // 欢迎横幅（载入会话 / 新会话后也会重新打印）
     auto print_banner = [&]() {
-        out("\n" + bold("CMDAgent") + dim(" " + std::string(kVersion)) + "  " + dim("模型 ") + cyan(config.active_model_label()) + "  " +
-            dim("权限 ") + (permissions.mode() == PermissionMode::Full ? red(std::string(permission_mode_name(permissions.mode()))) : yellow(std::string(permission_mode_name(permissions.mode())))) +
-            "  " + dim("工作区 ") + path_text(workspace.primary_root().path) + "\n");
-        out(dim("会话 ") + session_id + (resumed ? green("（已恢复）") : "") + dim(" · Skill " + std::to_string(skills.skills().size()) + " 个 · MCP " +
-            std::to_string(mcp.running_count()) + " 个服务/" + std::to_string(mcp.tool_count()) + " 个工具 · 思考过程 ") +
-            (renderer.show_reasoning ? green("展示") : dim("不展示")) + "\n");
+        const std::string provider_badge = config.api.provider.empty() ? std::string() : cyan("[" + config.api.provider + "] ");
+        const std::string model_name = trim(config.api.model).empty() ? std::string("(未指定模型)") : trim(config.api.model);
+        const bool full_mode = permissions.mode() == PermissionMode::Full;
+        const std::string mode_badge = full_mode ? paint("1;31", "full") : (permissions.mode() == PermissionMode::Smart ? yellow("smart") : green("ask"));
+        out("\n" + paint("1;36", "CMDAgent") + dim(" " + std::string(kVersion)) + dim("  ·  Windows 命令行 AI Agent") + "\n");
+        out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
+        out("  " + dim("模型  ") + provider_badge + bold(model_name) + "\n");
+        out("  " + dim("权限  ") + mode_badge + dim("  ·  ") + dim("工作区  ") + path_text(workspace.primary_root().path) + "\n");
+        out("  " + dim("会话  ") + cyan(session_id) + (resumed ? green("  （已恢复）") : "") + dim("  ·  Skill " + std::to_string(skills.skills().size()) +
+            " 个  ·  MCP " + std::to_string(mcp.running_count()) + "/" + std::to_string(config.mcp.servers.size()) + " 服务、" +
+            std::to_string(mcp.tool_count()) + " 工具") + "\n");
+        out("  " + dim("能力  ") + dim("思考过程 ") + (renderer.show_reasoning ? green("展示") : dim("不展示")) + dim("  ·  Python ") +
+            (bundled_python_available() ? green("内置 " + path_text(bundled_python_directory())) : yellow("未内置")) + "\n");
+        out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
         if (config.api.resolved_api_key().empty()) {
             std::string hint = "提示：尚未配置 API Key，输入 /setup 快速设置";
             if (!config.api.api_key_env.empty()) hint += "（或设置环境变量 " + config.api.api_key_env + "）";
             out_line(yellow(hint + "。"));
         }
-        out_line(dim("直接输入任务开始；/help 查看命令；/mode 切换权限模式；/exit 退出。"));
-        if (permissions.mode() == PermissionMode::Full) out_line(yellow("⚠ 当前为完全权限模式（full）：所有命令与路径访问都会直接执行，不再询问。"));
+        out_line(dim("直接输入任务开始 · /help 查看命令 · /mode 切换权限模式 · 任务中 Ctrl+C 取消 · /exit 退出"));
+        if (full_mode) out_line(yellow("⚠ 当前为完全权限模式（full）：所有命令与路径访问都会直接执行，不再询问。"));
     };
     // 载入已有会话（--resume / --continue / /resume）：先清屏，再带完整聊天记录进入。
     if (resumed) clear_screen();
@@ -2519,12 +2979,15 @@ int repl(AppConfig& config, const ReplOptions& options) {
             const std::vector<std::string> tokens = split_shell_words(argument);
             const std::string action = tokens.empty() ? "list" : lower_ascii(tokens[0]);
             auto mcp_usage = [&]() {
-                out_line(bold("MCP 命令（stdio JSON-RPC 2.0）"));
-                out_line("  /mcp | /mcp list                  查看 MCP 服务状态与工具数量");
+                out_line(bold("MCP 命令") + dim("（stdio 子进程 或 Streamable HTTP / HTTPS 流式服务器）"));
+                out_line("  /mcp | /mcp list                  查看 MCP 服务状态、传输方式与工具数量");
                 out_line("  /mcp tools [服务名]               列出已连接 MCP 工具（暴露为 mcp__<服务>__<工具>）");
                 out_line("  /mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]");
-                out_line("                                     添加并保存 MCP 服务（例如：/mcp add fs npx -y @modelcontextprotocol/server-filesystem C:\\temp）");
-                out_line("  /mcp remove <名称>                删除 MCP 服务并停止进程");
+                out_line("                                     添加 stdio MCP 服务，例如：/mcp add fs npx -y @modelcontextprotocol/server-filesystem C:\\temp");
+                out_line("  /mcp add <名称> --url <URL> [--header \"名称: 值\" ...] [--timeout 秒] [--disabled]");
+                out_line("                                     添加 HTTP/HTTPS Streamable HTTP 服务（POST + JSON/SSE 流，自动处理 Mcp-Session-Id）");
+                out_line("                                     例如：/mcp add remote --url https://example.com/mcp --header \"Authorization: Bearer <token>\"");
+                out_line("  /mcp remove <名称>                删除 MCP 服务并停止连接/进程");
                 out_line("  /mcp enable|disable <名称>        启用/禁用 MCP 服务（保存到配置）");
                 out_line("  /mcp restart [名称]               重启指定或全部已启用的 MCP 服务");
                 out_line(dim("  配置文件：" + path_text(config.path) + "（mcp.servers）"));
@@ -2540,7 +3003,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
                         if (!item.enabled) state_text = dim("已禁用");
                         else if (item.running) state_text = green("运行中") + dim(" · " + std::to_string(item.tool_count) + " 个工具");
                         else state_text = red("未启动") + (trim(item.error).empty() ? "" : dim(" · " + item.error));
-                        out_line("  " + bold(item.name) + "  [" + state_text + "]  " + dim(item.command));
+                        const std::string badge = item.transport == "http" ? cyan("[HTTP]") : magenta("[stdio]");
+                        out_line("  " + badge + " " + bold(item.name) + "  [" + state_text + "]  " + dim(item.command));
                     }
                     out_line(dim("用 /mcp tools 查看工具；/mcp restart <名称> 重启；/mcp remove <名称> 删除。"));
                 }
@@ -2563,16 +3027,22 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 return true;
             }
             if (action == "add") {
-                // tokens[0]=add, tokens[1]=名称, tokens[2]=命令, 其余为参数或选项。
+                // 两种形式：/mcp add <名称> <命令> [参数...] 或 /mcp add <名称> --url <URL> [--header "K: V"]。
                 if (tokens.size() < 3) {
                     out_line(red("用法：/mcp add <名称> <命令> [参数...] [--env K=V ...] [--cwd 目录] [--timeout 秒] [--disabled]"));
+                    out_line(red("      /mcp add <名称> --url <URL> [--header \"名称: 值\" ...] [--timeout 秒] [--disabled]"));
                     return true;
                 }
                 McpServerConfig server;
                 server.name = tokens[1];
-                server.command = strip_outer_quotes(tokens[2]);
                 bool parse_error = false;
-                for (std::size_t index = 3; index < tokens.size() && !parse_error; ++index) {
+                std::size_t option_start = 2;
+                const std::string first_lower = lower_ascii(tokens[2]);
+                if (!first_lower.starts_with("--")) {
+                    server.command = strip_outer_quotes(tokens[2]);
+                    option_start = 3;
+                }
+                for (std::size_t index = option_start; index < tokens.size() && !parse_error; ++index) {
                     const std::string token = tokens[index];
                     const std::string lower = lower_ascii(token);
                     auto option_value = [&](const std::string& option, std::string& value) -> bool {
@@ -2581,16 +3051,53 @@ int repl(AppConfig& config, const ReplOptions& options) {
                             value = token.substr(prefix.size());
                             return true;
                         }
-                        if (index + 1 >= tokens.size()) {
-                            out_line(red("选项缺少值：" + option));
-                            parse_error = true;
-                            return false;
+                        if (lower == option) {
+                            if (index + 1 >= tokens.size()) {
+                                out_line(red("选项缺少值：" + option));
+                                parse_error = true;
+                                return false;
+                            }
+                            value = tokens[++index];
+                            return true;
                         }
-                        value = tokens[++index];
-                        return true;
+                        return false;
                     };
                     if (lower == "--disabled") {
                         server.enabled = false;
+                    } else if (lower == "--url" || lower.starts_with("--url=")) {
+                        std::string value;
+                        if (!option_value("--url", value)) break;
+                        server.url = strip_outer_quotes(value);
+                        server.transport = "http";
+                    } else if (lower == "--transport" || lower.starts_with("--transport=")) {
+                        std::string value;
+                        if (!option_value("--transport", value)) break;
+                        server.transport = lower_ascii(strip_outer_quotes(value));
+                        if (server.transport == "https" || server.transport == "streamable-http") server.transport = "http";
+                        if (server.transport != "http" && server.transport != "stdio") {
+                            out_line(red("--transport 仅支持 stdio 或 http（旧版 sse 已废弃）：" + value));
+                            parse_error = true;
+                            break;
+                        }
+                    } else if (lower == "--header" || lower.starts_with("--header=")) {
+                        std::string value;
+                        if (!option_value("--header", value)) break;
+                        value = strip_outer_quotes(value);
+                        std::size_t separator = value.find(':');
+                        if (separator == std::string::npos) separator = value.find('=');
+                        if (separator == std::string::npos || separator == 0) {
+                            out_line(red("--header 需要 \"名称: 值\" 形式，例如 --header \"Authorization: Bearer xxx\""));
+                            parse_error = true;
+                            break;
+                        }
+                        const std::string header_name = trim(value.substr(0, separator));
+                        const std::string header_value = trim(value.substr(separator + 1));
+                        if (header_name.empty() || header_name.find_first_of("\r\n") != std::string::npos || header_value.find_first_of("\r\n") != std::string::npos) {
+                            out_line(red("--header 名称不能为空且不能包含换行符。"));
+                            parse_error = true;
+                            break;
+                        }
+                        server.headers[header_name] = header_value;
                     } else if (lower == "--env" || lower.starts_with("--env=")) {
                         std::string value;
                         if (!option_value("--env", value)) break;
@@ -2616,8 +3123,16 @@ int repl(AppConfig& config, const ReplOptions& options) {
                             parse_error = true;
                             break;
                         }
-                    } else {
+                    } else if (lower.starts_with("--") && server.command.empty()) {
+                        out_line(red("未知选项：" + token));
+                        parse_error = true;
+                        break;
+                    } else if (!server.command.empty()) {
                         server.args.push_back(strip_outer_quotes(token));
+                    } else {
+                        out_line(red("HTTP 服务只支持 --url/--header/--timeout/--disabled 选项，未知参数：" + token));
+                        parse_error = true;
+                        break;
                     }
                 }
                 if (parse_error) return true;
@@ -2842,16 +3357,29 @@ int repl(AppConfig& config, const ReplOptions& options) {
         return true;
     };
 
+    auto append_cancel_notice = [&]() {
+        if (!agent.messages().is_array() || agent.messages().empty()) return;
+        const json& last = agent.messages().back();
+        if (last.is_object() && last.value("role", std::string()) == "user") {
+            json messages = agent.messages();
+            messages.push_back({{"role", "assistant"}, {"content", "[本轮已被用户取消，未完成回复]"}});
+            agent.set_messages(std::move(messages));
+        }
+    };
+
     while (true) {
+        // 每次回到输入行都清理上一轮任务留下的取消标志，避免影响后续斜杠命令或新任务。
+        set_cancel_requested(false);
+        g_cancel_presses.store(0);
         g_exit_requested.store(false);
         g_prompt_active.store(true);
         const bool full = permissions.mode() == PermissionMode::Full;
-        out("\n" + paint(full ? "31" : "36", "❯") + (full ? red(" [full]") : "") + " ");
+        const std::string prompt = "\n" + paint(full ? "1;31" : "1;36", full ? (g_vt_enabled ? "▶" : ">") : (g_vt_enabled ? "❯" : ">")) + (full ? paint("1;31", " [full]") : "") + " ";
         std::string line;
-        if (!std::getline(std::cin, line)) {
+        if (!read_repl_input(prompt, input_history, line)) {
             g_prompt_active.store(false);
-            out("\n");
             if (g_exit_requested.load()) out_line(dim("已退出。"));
+            else out_line(dim("输入已结束，退出。"));
             break;
         }
         g_prompt_active.store(false);
@@ -2937,6 +3465,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             save_session(config, store, session_id, agent, workspace);
         } catch (const CancelledByUser& error) {
             renderer.finish_turn();
+            append_cancel_notice();
             out("\n" + yellow("■ 已取消") + dim(std::string("：") + error.what()) + "\n");
             print_turn_usage(turn_usage_before, agent.usage(), elapsed_seconds(turn_started), agent);
             save_session(config, store, session_id, agent, workspace);
@@ -3148,6 +3677,14 @@ int run_cli(const std::vector<std::string>& arguments) {
     }
     enable_virtual_terminal(options.no_color);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    if (stdin_is_console()) {
+        // 确保任务运行期间 Ctrl+C 以控制台事件形式送达处理器（而不是被当作普通输入字符缓冲）。
+        HANDLE input_handle = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD input_mode = 0;
+        if (input_handle != nullptr && input_handle != INVALID_HANDLE_VALUE && GetConsoleMode(input_handle, &input_mode)) {
+            if ((input_mode & ENABLE_PROCESSED_INPUT) == 0) SetConsoleMode(input_handle, input_mode | ENABLE_PROCESSED_INPUT);
+        }
+    }
     {
         // 用户数据在 Data、临时文件在 Temp、提示词在 Promot：启动时确保目录与默认模板就绪。
         std::error_code temp_error;

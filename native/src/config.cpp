@@ -552,8 +552,11 @@ bool AppConfig::persist() {
     if (!data.contains("mcp") || !data.at("mcp").is_object()) data["mcp"] = json::object();
     json servers_json = json::array();
     for (const McpServerConfig& server : mcp.servers) {
-        json item = {{"name", server.name}, {"command", server.command}, {"args", server.args},
-                     {"env", server.env}, {"cwd", server.cwd}, {"enabled", server.enabled}, {"timeout", server.timeout}};
+        json item = {{"name", server.name}, {"transport", server.is_http() ? "http" : "stdio"},
+                     {"command", server.command}, {"args", server.args}, {"env", server.env},
+                     {"cwd", server.cwd}, {"enabled", server.enabled}, {"timeout", server.timeout}};
+        if (!trim(server.url).empty()) item["url"] = server.url;
+        if (!server.headers.empty()) item["headers"] = server.headers;
         servers_json.push_back(std::move(item));
     }
     data["mcp"]["servers"] = std::move(servers_json);
@@ -812,9 +815,42 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                 McpServerConfig server;
                 server.name = trim(item.value("name", fallback_name));
                 if (server.name.empty()) server.name = trim(fallback_name);
+                server.transport = lower_ascii(trim(item.value("transport", item.value("type", ""))));
+                server.url = trim(item.value("url", ""));
                 server.command = trim(item.value("command", ""));
                 if (server.name.empty()) throw ConfigError("MCP 服务缺少 name。");
-                if (server.command.empty()) throw ConfigError("MCP 服务 " + server.name + " 缺少 command。");
+                if (!trim(server.transport).empty() && server.transport != "stdio" && server.transport != "http" &&
+                    server.transport != "https" && server.transport != "streamable-http" && server.transport != "sse") {
+                    throw ConfigError("MCP 服务 " + server.name + " 的 transport 必须是 stdio 或 http。");
+                }
+                if (server.transport == "sse") throw ConfigError("MCP 服务 " + server.name + " 使用已废弃的旧版 HTTP+SSE 传输；请改用 Streamable HTTP（transport=http + url）。");
+                const bool http_like = server.is_http() || !server.url.empty();
+                if (http_like) {
+                    if (server.url.empty()) throw ConfigError("MCP 服务 " + server.name + " 使用 HTTP 传输时必须提供 url。");
+                    const std::string lower_url = lower_ascii(server.url);
+                    if (!lower_url.starts_with("http://") && !lower_url.starts_with("https://")) {
+                        throw ConfigError("MCP 服务 " + server.name + " 的 url 必须是 http:// 或 https:// 地址。");
+                    }
+                    server.transport = "http";
+                } else {
+                    if (server.command.empty()) throw ConfigError("MCP 服务 " + server.name + " 缺少 command（或改用 url 配置 HTTP 传输）。");
+                    if (trim(server.transport).empty()) server.transport = "stdio";
+                }
+                if (item.contains("headers") && !item.at("headers").is_null()) {
+                    if (!item.at("headers").is_object()) throw ConfigError("MCP 服务 " + server.name + " 的 headers 必须是对象。");
+                    for (auto it = item.at("headers").begin(); it != item.at("headers").end(); ++it) {
+                        const std::string key = trim(it.key());
+                        if (key.empty() || key.find_first_of("\r\n") != std::string::npos) {
+                            throw ConfigError("MCP 服务 " + server.name + " 的 header 名称不能为空或包含换行。");
+                        }
+                        if (!it.value().is_string()) throw ConfigError("MCP 服务 " + server.name + " 的 headers 值必须是字符串。");
+                        const std::string value = it.value().get<std::string>();
+                        if (value.find_first_of("\r\n") != std::string::npos) {
+                            throw ConfigError("MCP 服务 " + server.name + " 的 header 值不能包含换行：" + key);
+                        }
+                        server.headers[key] = value;
+                    }
+                }
                 if (item.contains("args")) {
                     const json& args = item.at("args");
                     if (args.is_array()) {
@@ -885,6 +921,20 @@ fs::path app_temp_directory() {
 
 fs::path user_skills_directory() {
     return app_data_directory() / L"skills";
+}
+
+fs::path bundled_python_directory() {
+    // 内置 Python 随可执行文件分发，属于软件运行时而非用户数据；CMDAGENT_HOME 只改变 Data/Temp/Promot 的位置。
+    return normalized_path(current_executable_path().parent_path()) / L"Python";
+}
+
+fs::path bundled_python_executable() {
+    return bundled_python_directory() / L"python.exe";
+}
+
+bool bundled_python_available() {
+    std::error_code error;
+    return fs::is_regular_file(bundled_python_executable(), error);
 }
 
 void clear_user_data() {
