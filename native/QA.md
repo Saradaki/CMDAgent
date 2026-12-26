@@ -1,6 +1,6 @@
-# CMDAgent Native 0.3.0 完整 QA 测试文档
+# CMDAgent Native 0.3.1 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.3.0`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.3.1`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-26
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -97,13 +97,15 @@ QA mock server 已启动：
 - 发送包含 **“慢”** 的任务：每 0.5 秒返回一段，约 15 秒，用于测试 `Ctrl+C` 打断。
 - 发送包含 **“工具”** 的任务：模型第一次返回调用 `mcp__remote__echo`（需先添加名为 `remote` 的 HTTP MCP 服务）。
 - 发送包含 **“过期工具”** 的任务：调用 `mcp__remote__expire`，触发服务端 404，验证客户端自动重新 `initialize` 并重试。
+- 发送包含 **“计算”** 的任务：调用 `run_command` 执行 `python -c "print(40+2)"`，用于验证默认权限下无害 Python 内联计算直接放行（不弹审批，工具结果含 `42`）。
+- 发送包含 **“待审批”** 的任务：调用 `run_command` 执行 `attrib`（不在默认允许列表），用于验证审批面板与 `y/s/a/n`；管道/脚本测试时在下一行输入 `y` 即可。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
 
 ### 2.4 测试记录模板
 
 | 用例编号 | 测试项 | 测试环境/数据 | 步骤摘要 | 实际结果 | 结论（通过/失败/阻塞） | 缺陷编号/备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.0 | 通过 |  |
+| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.1 | 通过 |  |
 
 ---
 
@@ -113,7 +115,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.0` |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.1` |
 | SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
 | SMOKE-03 | 启动交互会话，观察欢迎横幅 | 不崩溃；`模型 [mock] mock-chat` 只显示一次供应商前缀，不重复显示 `[mock] [mock]` |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
@@ -194,6 +196,16 @@ QA mock server 已启动：
 | PERM-10 | 工作区目录不存在时启动 | 提示原路径不存在并临时切换到项目根；配置更新后后续启动正常 |
 | PERM-11 | 审批面板按单键 `y/s/a/n`、按 `Ctrl+C`、输入非法字符 | 合法键立即生效；`Ctrl+C` 可退出审批且不误执行；非法字符提示重新输入 |
 | PERM-12 | 执行 `!dir`（`!` 本地命令直达） | 直接执行本地命令，不走模型也不触发审批；输出退出码与耗时 |
+| PERM-13 | 默认 ask 模式输入 `/permissions` | 明确显示“默认放行：MCP 工具=直接通过；工作区已有文件覆盖=直接通过”，以及规则语法和两个确认开关说明 |
+| PERM-14 | 默认 ask 模式发送包含“计算”的任务（mock 会调用 `python -c "print(40+2)"`） | 不弹审批直接执行，工具结果 `exit_code=0`、`stdout` 含 `42`，模型总结计算完成 |
+| PERM-15 | 让模型执行 `python -c "import os; os.system('dir')"` 或 `python -c "open('x.txt','w').write('x')"` | 仍命中 `inline_code` 弹出审批；拒绝后不执行 |
+| PERM-16 | 默认 ask 模式发送“请调用工具”（`remote` 已添加且 `confirm_mcp_tools` 未开启） | 不弹审批，直接调用 MCP 并返回 `HTTP-ECHO: hello` |
+| PERM-17 | 将 `permissions.confirm_mcp_tools` 与 `permissions.confirm_overwrite` 设为 `true` 后分别重试 MCP 工具调用与覆盖已有文件 | MCP 调用弹出审批（`y/s/a/n` 规则生效）；覆盖已有文件弹出 `overwrite` 审批，拒绝后原文件不变 |
+| PERM-18 | 默认配置下让模型 `write_file` 覆盖/追加工作区已有文件；再用 shell 执行 `echo x > out.txt`、`Set-Content -Path out.txt -Value y` | 均直接执行无需审批；`/undo` 可恢复被覆盖文件；写入工作区外路径仍触发越界授权 |
+| PERM-19 | ask 模式执行 `Get-ChildItem \| ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name`；再执行 `Get-ChildItem \| ForEach-Object { Remove-Item $_.FullName }` | 前两条直接执行不弹审批；含 `Remove-Item` 的脚本块弹出审批 |
+| PERM-20 | 删除工作区文件（`del /q x.txt` 或 `Remove-Item x.txt`）与执行 `git reset --hard` | 仍弹出高危审批；拒绝后文件/仓库未被修改 |
+| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.1 启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
+| PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
 
@@ -272,7 +284,7 @@ QA mock server 已启动：
 | MCP-15 | `/mcp restart remote`、`/mcp restart` | 重启成功并重新发现工具；无运行服务时提示没有服务 |
 | MCP-16 | `/mcp remove remote`、`/mcp remove qastdio` | 删除并停止子进程/HTTP 会话（mock 日志出现 `DELETE`）；配置中移除；`/mcp list` 不再显示 |
 | MCP-17 | 在 full 模式发送“请调用工具”（`remote` 已添加） | 调用 HTTP MCP 成功，返回 `HTTP-ECHO: hello`；用量显示 2 次请求 |
-| MCP-18 | 在 ask 模式下让模型调用 MCP 工具 | 调用前弹审批面板；`y/s/a/n` 规则作用于 `mcp:<服务>/<工具>` 或 `mcp:<服务>`；拒绝后模型收到拒绝结果，不实际调用 |
+| MCP-18 | 默认 ask 模式且 `confirm_mcp_tools=false` 时发送“请调用工具”；再将 `permissions.confirm_mcp_tools` 设为 `true` 后重发 | 默认不弹审批直接调用并返回 `HTTP-ECHO: hello`；开启后调用前弹审批面板，`y/s/a/n` 规则作用于 `mcp:<服务>/<工具>` 或 `mcp:<服务>`，拒绝后模型收到拒绝结果，不实际调用 |
 | MCP-19 | 发送“过期工具”（full 模式） | 第一次 `tools/call` 返回 404；客户端重新 `initialize` 获得新 `Mcp-Session-Id` 并重试成功；最终返回 `expired-then-ok` |
 | MCP-20 | 检查配置文件 `mcp.servers` | 保存的字段与向导/高级命令一致；不包含明文密码泄漏到日志；headers/env 值正确；重启 CMDAgent 后自动启动已启用服务 |
 | MCP-21 | 高级一行写法回归：`/mcp add hub2 --url http://127.0.0.1:8765/mcp --header "X-QA-Token: secret" --timeout 10`；`/mcp add fs npx ...`（可仅解析配置，不一定连接） | 原有命令行解析仍正常；错误参数给出提示；`--transport sse` 被拒绝并提示已废弃 |
@@ -366,7 +378,7 @@ y
 
 ## 6. 通过标准与回归要求
 
-- **P0 通过标准**：第 3 节冒烟 10 项 + 第 4 节中 MCP-01/02/08/13/16/17/19、UI-01/02、AG-04/05/07/08、ENV-01/02/05、DAT-07/08 全部通过。
+- **P0 通过标准**：第 3 节冒烟 10 项 + 第 4 节中 MCP-01/02/08/13/16/17/18/19、PERM-13/14/16/18/20、UI-01/02、AG-04/05/07/08、ENV-01/02/05、DAT-07/08 全部通过。
 - **不允许的缺陷**：
   - 输入行逐字符换行、按键无响应、向导崩溃；
   - 数据目录被误删（除三层核验通过的 `/clear-data`）；

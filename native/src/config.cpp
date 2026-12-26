@@ -238,7 +238,9 @@ std::optional<PermissionMode> parse_permission_mode(const std::string& text) {
     return std::nullopt;
 }
 
-const std::vector<std::string>& default_allowed_executables() {
+// 0.3.0 及更早版本写入配置文件的默认允许列表；加载时若与旧默认完全一致，自动升级为新默认，
+// 不覆盖用户自定义过的 allowed_executables。
+const std::vector<std::string>& legacy_default_allowed_executables() {
     static const std::vector<std::string> values = {
         "cd", "chdir", "dir", "pwd", "echo", "type", "tree", "where", "find", "findstr",
         "mkdir", "md", "copy", "move", "ren", "rename", "del", "erase", "rd", "rmdir", "xcopy", "robocopy",
@@ -248,6 +250,32 @@ const std::vector<std::string>& default_allowed_executables() {
         "Copy-Item", "Move-Item", "Rename-Item", "Get-Acl", "Set-Acl", "Select-Object", "Sort-Object", "Where-Object",
         "Measure-Object", "Compare-Object"
     };
+    return values;
+}
+
+const std::vector<std::string>& default_allowed_executables() {
+    static const std::vector<std::string> values = [] {
+        std::vector<std::string> list = legacy_default_allowed_executables();
+        // 常见只读系统信息 / 开发工具：默认直接放行，避免基础操作反复弹授权。
+        const std::vector<std::string> extra = {
+            "whoami", "hostname", "ver", "vol", "cls", "chcp", "title", "ipconfig", "tasklist", "systeminfo",
+            "more", "sort", "fc", "comp", "curl", "tar", "rg", "make", "ninja", "gcc", "g++", "clang", "clang++",
+            "zig", "msbuild", "mvn", "gradle", "gradlew", "pnpm", "yarn", "bun", "deno", "uv", "pipx",
+            "mypy", "ruff", "black", "flake8", "pre-commit", "python3", "python3.exe", "py.exe", "pythonw", "pythonw.exe",
+            "Get-Item", "Get-Command", "Get-Help", "Get-Member", "Get-Variable", "Get-Process", "Get-Service",
+            "Get-ItemProperty", "Get-FileHash", "Get-Host", "Get-ExecutionPolicy", "Get-CimInstance", "Get-ComputerInfo",
+            "Get-Culture", "Get-TimeZone", "Get-PSDrive", "Get-Error", "Get-History", "Clear-Host",
+            "Join-Path", "Split-Path", "ConvertTo-Json", "ConvertFrom-Json", "ConvertTo-Csv", "ConvertFrom-Csv", "Import-Csv",
+            "ForEach-Object", "Group-Object", "Format-Table", "Format-List", "Format-Wide", "Out-String", "Out-Host",
+            "Write-Host", "Start-Sleep", "Get-Unique", "Set-Location", "Push-Location", "Pop-Location",
+            "Expand-Archive", "Compress-Archive", "Test-Json", "Test-NetConnection", "Resolve-DnsName", "Select-Xml",
+            "ConvertFrom-StringData", "Get-PSVersion"
+        };
+        for (const std::string& item : extra) {
+            if (std::find(list.begin(), list.end(), item) == list.end()) list.push_back(item);
+        }
+        return list;
+    }();
     return values;
 }
 const std::vector<std::string>& default_blocked_executables() {
@@ -545,7 +573,10 @@ bool AppConfig::persist() {
     json provider_array = json::array();
     for (const ProviderConfig& provider : providers) provider_array.push_back(provider_to_json(provider));
     data["providers"] = std::move(provider_array);
+    if (!data.contains("permissions") || !data.at("permissions").is_object()) data["permissions"] = json::object();
     data["permissions"]["always_allow"] = permissions.always_allow;
+    data["permissions"]["confirm_overwrite"] = permissions.confirm_overwrite;
+    data["permissions"]["confirm_mcp_tools"] = permissions.confirm_mcp_tools;
     if (!data.contains("ui") || !data.at("ui").is_object()) data["ui"] = json::object();
     data["ui"]["show_reasoning"] = ui.show_reasoning;
     data["ui"]["command_window"] = ui.command_window;
@@ -757,6 +788,13 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.commands.allowed_shells = commands.value("allowed_shells", std::vector<std::string>{"cmd", "powershell"});
     for (auto& shell : result.commands.allowed_shells) shell = lower_ascii(shell);
     result.commands.allowed_executables = commands.value("allowed_executables", default_allowed_executables());
+    // 旧版默认允许列表自动升级到新默认（原样未改动的配置）；用户自定义列表保持不变。
+    if (result.commands.allowed_executables == legacy_default_allowed_executables()) {
+        result.commands.allowed_executables = default_allowed_executables();
+        if (input.contains("commands") && input.at("commands").is_object()) {
+            result.data["commands"]["allowed_executables"] = result.commands.allowed_executables;
+        }
+    }
     result.commands.blocked_executables = commands.value("blocked_executables", default_blocked_executables());
     result.commands.confirm_all_commands = commands.value("confirm_all_commands", false);
     result.commands.default_timeout = positive_int(commands, "default_timeout", 60, "commands.default_timeout");
@@ -786,6 +824,8 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.permissions.mode = *parsed_mode;
     result.permissions.smart_model = permissions.value("smart_model", "");
     result.permissions.always_allow = string_list(permissions, "always_allow", {});
+    result.permissions.confirm_overwrite = permissions.value("confirm_overwrite", false);
+    result.permissions.confirm_mcp_tools = permissions.value("confirm_mcp_tools", false);
 
     const auto& context = section(input, "context");
     result.context.files = string_list(context, "files", {"CMDAGENT.md", "AGENTS.md"});
@@ -1044,7 +1084,8 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
                       {"restrict_paths_to_workspace", true}, {"allow_nested_shell", false}, {"allow_inline_code", false},
                       {"allow_script_blocks", false}, {"environment", json::object()}}},
         {"safety", {{"confirmation_text", "YES"}, {"confirm_categories", {"delete", "overwrite", "format", "permission", "system"}}}},
-        {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()}}},
+        {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()},
+                         {"confirm_overwrite", false}, {"confirm_mcp_tools", false}}},
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
         {"session", {{"persist", true}, {"dir", "sessions"}}},
         {"ui", {{"show_reasoning", true}, {"command_window", true}}},

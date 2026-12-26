@@ -16,6 +16,8 @@
     “慢”        每 0.5 秒输出一小段，共约 15 秒，用于测试 Ctrl+C 打断
     “工具”      第一次返回对 mcp__remote__echo 的工具调用；收到工具结果后正常总结
     “过期工具”  调用 mcp__remote__expire 触发 404 会话过期重连流程
+    “计算”      调用 run_command 执行无害 python -c "print(40+2)"（用于验证默认权限直接放行）
+    “待审批”    调用 run_command 执行不在默认允许列表的 attrib（用于测试审批面板与管道整行输入）
     其他         普通流式回复（包含思考过程与用量）
 
 注意：终端请保持运行本脚本的窗口不要关闭；日志直接打印在本窗口，方便核对请求头与会话。
@@ -131,11 +133,24 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
-        if ("过期工具" in last_user or "工具" in last_user) and not tool_results:
+        if ("过期工具" in last_user or "工具" in last_user or "计算" in last_user or "待审批" in last_user) and not tool_results:
             want_expire = "过期工具" in last_user
-            tool_name = "mcp__remote__expire" if want_expire else "mcp__remote__echo"
-            tool_args = "{}" if want_expire else "{\"text\":\"hello\"}"
-            call_id = "call_expire" if want_expire else "call_echo"
+            if want_expire:
+                tool_name = "mcp__remote__expire"
+                tool_args = "{}"
+                call_id = "call_expire"
+            elif "工具" in last_user:
+                tool_name = "mcp__remote__echo"
+                tool_args = "{\"text\":\"hello\"}"
+                call_id = "call_echo"
+            elif "待审批" in last_user:
+                tool_name = "run_command"
+                tool_args = json.dumps({"command": "attrib", "shell": "cmd"}, ensure_ascii=False)
+                call_id = "call_approval"
+            else:
+                tool_name = "run_command"
+                tool_args = json.dumps({"command": "python -c \"print(40+2)\"", "shell": "cmd"}, ensure_ascii=False)
+                call_id = "call_calc"
             if not stream:
                 self.send_json(200, {
                     "choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [

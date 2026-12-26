@@ -200,6 +200,9 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
         const ValidationResult validation = validator_.validate(command, shell, working_directory);
         std::vector<Risk> pending_risks;
         for (const Risk& risk : validation.risks) {
+            // 常规文件写入/重定向（Set-Content、Out-File、>、copy、move 等）不单独二次确认；
+            // 目标路径仍由 validate_paths 做工作区边界与读写权限检查，越界或动态路径会单独生成 path/dynamic_path 问题。
+            if (risk.routine) continue;
             if (std::find(config_.safety.confirm_categories.begin(), config_.safety.confirm_categories.end(), risk.category) != config_.safety.confirm_categories.end()) {
                 pending_risks.push_back(risk);
             }

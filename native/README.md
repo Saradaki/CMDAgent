@@ -3,6 +3,16 @@
 Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时依赖，仅使用系统 WinHTTP）。
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 
+## 0.3.1 更新（正式 QA 前的权限体验修正）
+
+- **默认权限大幅减少无谓确认**：
+  - `ask` 模式下 **MCP 工具直接调用**，不再逐次弹授权（用户主动添加的服务默认受信任）；如需严格模式，设置 `permissions.confirm_mcp_tools: true` 后恢复逐次审批和 `mcp:<服务>/<工具>` 规则。
+  - **无害 Python 内联计算直接放行**：`python -c "print(1+2)"`、`python -c "import math; print(math.sqrt(2))"`、`import json`/`re`/`collections` 等纯计算、打印、数据处理（含普通字符串）不再触发 `inline_code` 审批；访问 `os`、`subprocess`、`open`/文件写入、网络模块、`eval/exec/getattr`、f-string、双下划线属性等仍会进入审批。
+  - **工作区常规写入不再重复确认**：`write_file` 覆盖/追加工作区内已有文件默认直接执行（有 `/undo` 兜底）；`Set-Content`、`Out-File`、`>`/`>>` 重定向、`copy`/`move` 等常规文件操作在工作区内直接放行，越界路径仍由工作区边界检查拦截。仅当 `permissions.confirm_overwrite: true` 时恢复逐次覆盖确认；`del`、`Remove-Item`、`git reset --hard`、格式化、权限修改等破坏性操作仍然询问。
+  - **扩充默认允许列表**：新增 `whoami`、`hostname`、`ipconfig`、`tasklist`、`curl`、`tar`、`rg`、`make`、`python3`、`gcc/clang/zig` 及 `Get-Process`、`Get-Item`、`Get-Command`、`Get-FileHash`、`Join-Path`、`ConvertTo-Json`、`Format-Table`、`ForEach-Object` 等常见只读查询/开发命令；旧配置若仍是旧版默认列表会自动升级，自定义列表保持不动。
+  - **安全 PowerShell 脚本块/变量赋值直接放行**：`Get-ChildItem | ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name` 不再弹确认；块内出现 `Remove-Item`、`$_.Delete()`、管道/分号/重定向/赋值等仍会询问。
+  - **非交互模式提示优化**：管道/重定向等 stdin 不是控制台的环境下，需要审批的操作自动拒绝并明确提示原因与替代方式（预置 `always_allow` 规则或使用 `--mode full`），不会挂起等待按键。
+
 ## 0.3.0 新增与改进
 
 - **随时打断 Agent**：新增基于异步 WinHTTP 的可取消 HTTP 请求层（`src/http.cpp`），等待模型流式输出、拉取模型列表、智能审批、MCP（stdio 与 Streamable HTTP）以及本地命令执行期间按 `Ctrl+C` 都能立即取消当前任务并回到输入行；取消时会自动补齐未完成的 tool 消息，保证会话历史仍符合供应商格式，可以继续对话；不会退出程序（在空输入行按 `Ctrl+C` 才退出；任务中连按两次强制退出）。
@@ -21,7 +31,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **工作区不再卡死**：默认工作区自动探测项目根；越界路径/只读目录写入可以在提示中**单次 / 本会话 / 永久**授权；`/add-dir <目录>` 和 `--add-dir` 追加的工作区随当前对话保存，重新打开或 `/resume` 该对话时自动恢复，`/clear` 开始新对话时回到配置默认工作区；配置里不存在的工作区会自动回退并提示。
 - **工具更全**：`read_file`（支持 `offset` / `limit` / `max_chars` 分页）、`write_file`、`edit_file`（精确替换，支持 `replace_all`）、`list_directory`、`make_directory`、`glob`（`*`、`**`、`?`）、`grep`（正则 + `include` 过滤）、`run_command`。
 - **上下文与记忆**：自动读取项目根下的 `CMDAGENT.md` / `AGENTS.md` 注入系统提示（`/init` 可让模型生成）；历史过长自动裁剪；`/compact` 把当前对话压缩成摘要。
-- **权限更灵活**：`ask`（询问）/ `smart`（智能审批）/ `full`（完全权限）三种模式；审批提示支持单键选择 `y` 仅本次、`s` 本会话始终允许、`a` 永久允许（写入配置）、`n` 拒绝（可选填原因反馈给模型）。智能审批先调用审批模型判断，允许则直接执行，拒绝或不可用时再询问用户；`permissions.smart_model` 可指定独立的审批模型。
+- **权限更灵活**：`ask`（询问）/ `smart`（智能审批）/ `full`（完全权限）三种模式；审批提示支持单键选择 `y` 仅本次、`s` 本会话始终允许、`a` 永久允许（写入配置）、`n` 拒绝（可选填原因反馈给模型）。默认 `ask` 下常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入/覆盖直接放行；删除、系统级修改、未知命令、嵌套 Shell、有风险的脚本块和内联代码、越界路径才询问。智能审批先调用审批模型判断，允许则直接执行，拒绝或不可用时再询问用户；`permissions.smart_model` 可指定独立的审批模型。
 - **完全权限模式**：`--yolo`（或 `--mode full`、`/mode full`）跳过所有命令与路径审批。
 - **模型列表翻页**：`/models [关键词]` 和 `models` 子命令在终端中提供分页浏览器（`n` 下一页、`p` 上一页、`/关键词` 筛选（可匹配供应商名）、`r` 刷新、输入序号切换、`q` 取消），聚合全部供应商的 `/models` 结果与预置模型并按供应商顺序分组显示；`/model` 可快速切换最近使用的模型；`api.recent_models` 加载时自动规范化为“当前模型置顶、保留历史、去重、丢弃未知供应商、最多 10 个”。
 - **交互体验重做**：欢迎横幅、彩色输出（支持 `NO_COLOR` / `--no-color`）、等待动画、流式输出（正文与思考过程区分显示）、工具调用与结果摘要美化、单键审批提示、Ctrl+C 取消当前任务（再按一次强制退出）、`/status`、`/help` 等斜杠命令。
@@ -30,7 +40,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **流式与兼容性**：默认使用 SSE 流式请求；供应商不支持流式时自动回退到普通 JSON 重试；`/models` 自动跟随 `next_cursor` / `after` 翻页拉全量列表。
 - **每轮用量明细**：每次任务结束（交互会话、`run` 子命令、`/compact`）都会显示本轮请求次数、输入 / 输出 token、合计、缓存命中、思考 token、耗时与上下文消息数；`/usage`（别名 `/cost`）查看本次运行累计与最近一轮明细，`/status` 同步显示。
 - **Skill 开箱可加**：`<Data>\skills\` 始终被扫描；`/skill add <SKILL.md 或目录> [--force]` 安装到 `Data\skills\<名称>\`，`/skill new [名称]` 生成模板，`/skill remove <名称>` 删除用户 Skill，`/skill path` 查看目录；安装后立即重载并注入系统提示。
-- **MCP 支持（stdio）**：通过 `mcp.servers` 或会话内 `/mcp add|remove|enable|disable|restart|tools` 管理 MCP 服务；启动时自动建立 JSON-RPC 2.0 连接（initialize → tools/list 支持分页），把工具暴露为 `mcp__<服务>__<工具>` 交给模型调用；调用前走权限审批（`full` 直接放行，`ask` 询问，`smart` 智能审批），支持规则 `mcp:<服务>/<工具>` 或 `mcp:<服务>` 记住授权；`tools/call` 聚合文本内容并标记 `is_error`。
+- **MCP 支持（stdio 与 Streamable HTTP/HTTPS）**：通过 `mcp.servers` 或会话内 `/mcp add|remove|enable|disable|restart|tools` 管理 MCP 服务；启动时自动建立 JSON-RPC 2.0 / Streamable HTTP 连接，把工具暴露为 `mcp__<服务>__<工具>` 交给模型调用；**默认直接调用，不逐次审批**（用户主动添加的服务默认受信任）；设置 `permissions.confirm_mcp_tools: true` 后恢复逐次/按规则审批，支持规则 `mcp:<服务>/<工具>` 或 `mcp:<服务>` 记住授权；`tools/call` 聚合文本内容并标记 `is_error`。
 - **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 路径与可用性）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。
 
 ## 构建
@@ -222,16 +232,21 @@ CMDAgent skills | check | window   其它子命令
 
 | 模式 | 行为 |
 | --- | --- |
-| `ask`（默认） | 允许列表内的安全命令直接放行；风险命令、未知程序、嵌套 Shell、内联代码、越界路径逐个询问 |
+| `ask`（默认） | 默认直接放行：允许列表内的常见只读/开发命令、无害 Python 内联计算、MCP 工具调用、工作区常规文件写入/重定向/覆盖、安全 PowerShell 脚本块；仍逐个询问：删除/格式化/权限/系统级修改、未知程序、嵌套 Shell、有风险的脚本块/内联代码、越界路径 |
 | `smart` | 需要授权时先让审批模型输出 `{"allow":bool,"reason":str}`；允许直接执行，拒绝或不可用再询问用户 |
 | `full` | 所有命令与路径访问直接执行，不再询问（`--yolo`） |
 
 规则语法（`permissions.always_allow` 与会话规则共用）：
 
-- `cmd:<程序名>`：允许以该程序开头的命令段（如 `cmd:git`、`cmd:whoami`），仍需通过路径检查
+- `cmd:<程序名>`：允许以该程序开头的命令段（如 `cmd:git`、`cmd:attrib`），仍需通过路径检查
 - `path:<read|write>:<目录>`：允许读取 / 写入该目录及子目录（`write` 同时包含 `read`）
-- `overwrite:<绝对路径>`：允许无确认覆盖该文件
-- `mcp:<服务名>/<工具名>`：允许调用该 MCP 工具（`mcp:<服务名>` 允许该服务全部工具）
+- `overwrite:<绝对路径>`：在 `permissions.confirm_overwrite=true` 时允许无确认覆盖该文件
+- `mcp:<服务名>/<工具名>`：在 `permissions.confirm_mcp_tools=true` 时允许调用该 MCP 工具（`mcp:<服务名>` 允许该服务全部工具）
+
+新增配置开关（默认均为 `false`，在 `permissions` 段）：
+
+- `confirm_overwrite`：是否对覆盖/追加已有文件逐次确认（默认关闭；工作区内写入直接执行，可用 `/undo` 回退）
+- `confirm_mcp_tools`：是否对 MCP 工具调用逐次确认（默认关闭；默认直接调用）
 
 审批提示按键：`y` 仅本次、`s` 本会话始终允许、`a` 永久允许（写回配置文件）、`n` 拒绝；拒绝时可选填原因，原因会作为工具结果反馈给模型。
 
@@ -242,7 +257,7 @@ CMDAgent skills | check | window   其它子命令
   "api": { "provider": "openai", "recent_models": ["[openai] gpt-4o-mini"], "model": "gpt-4o-mini" },
   "providers": [ { "name": "openai", "base_url": "https://api.openai.com/v1", "models": ["gpt-4o-mini"] } ],
   "agent": { "max_history_chars": 200000 },
-  "permissions": { "mode": "ask", "smart_model": "", "always_allow": [] },
+  "permissions": { "mode": "ask", "smart_model": "", "always_allow": [], "confirm_overwrite": false, "confirm_mcp_tools": false },
   "context": { "files": ["CMDAGENT.md", "AGENTS.md"], "max_file_chars": 8000 },
   "session": { "persist": true, "dir": "sessions" },
   "ui": { "show_reasoning": true, "command_window": true },

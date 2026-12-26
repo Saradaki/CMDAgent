@@ -7,6 +7,8 @@ struct Risk {
     std::string category;
     std::string title;
     std::string detail;
+    // 常规工作区文件写入/重定向风险：仍保留风险分类，但默认不单独弹确认，边界由路径检查把关。
+    bool routine = false;
 };
 
 struct ResolvedRoot {

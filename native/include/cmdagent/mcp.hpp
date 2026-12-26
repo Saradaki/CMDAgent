@@ -24,7 +24,7 @@ struct McpServerStatus {
 
 // MCP 客户端管理器：支持 stdio（子进程换行分隔 JSON-RPC 2.0）与
 // Streamable HTTP（POST + JSON/SSE、HTTPS、Mcp-Session-Id、MCP-Protocol-Version、自定义请求头）。
-// 连接后执行 initialize / tools/list，并把工具暴露为 mcp__<server>__<tool>，由 Agent 在权限审批后调用。
+// 连接后执行 initialize / tools/list，并把工具暴露为 mcp__<server>__<tool>；默认直接调用，可通过 permissions.confirm_mcp_tools 开启审批。
 class McpManager {
 public:
     McpManager(AppConfig& config, const fs::path& default_cwd = {});

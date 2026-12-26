@@ -25,7 +25,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.3.0";
+const char* kVersion = "0.3.1";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -529,8 +529,13 @@ int read_choice_key() {
         if (ch > 0x7f) return 0;
         return static_cast<int>(ch);
     }
-    const int ch = std::cin.get();
-    return ch == EOF ? 'n' : ch;
+    std::string line;
+    if (!std::getline(std::cin, line)) return 'n';
+    for (char ch : line) {
+        if (ch == ' ' || ch == '\t' || ch == '\r') continue;
+        return std::tolower(static_cast<unsigned char>(ch));
+    }
+    return '\n';
 }
 
 Approver console_approver(AppConfig& config, bool non_interactive) {
@@ -550,7 +555,7 @@ Approver console_approver(AppConfig& config, bool non_interactive) {
         if (!request.remember_label.empty()) out("  " + yellow("│ ") + dim("选择 s / a 将记住：" + request.remember_label) + "\n");
         out("  " + yellow("╰────────────────────────────────────────────────────────────") + "\n");
         if (non_interactive) {
-            out("  " + dim("非交互模式：已自动拒绝。") + "\n");
+            out("  " + dim("非交互模式（stdin 不是交互控制台）：已自动拒绝；可预置 always_allow 规则或使用 --mode full。") + "\n");
             return {ApprovalDecision::Deny, "非交互模式自动拒绝"};
         }
         out("  " + green("[y]") + " 仅本次   " + cyan("[s]") + " 本会话始终允许   " + magenta("[a]") + " 永久允许（写入配置）   " + red("[n]") + " 拒绝   " + dim("(Ctrl+C 取消任务)") + "\n");
@@ -2080,7 +2085,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.3.0 — Windows 命令行 AI 助手\n\n"
+    return "CMDAgent Native 0.3.1 — Windows 命令行 AI 助手\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -3120,7 +3125,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (command == "/mode") {
             if (argument.empty()) {
                 out_line("当前权限模式：" + bold(std::string(permission_mode_name(permissions.mode()))) + "（" + permission_mode_label(permissions.mode()) + "）");
-                out_line(dim("  ask   询问授权：安全操作直接放行，风险/未知操作逐个询问（仅本次 / 本会话 / 永久 / 拒绝）"));
+                out_line(dim("  ask   询问授权：常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除/系统修改/未知命令/越界路径逐个询问"));
                 out_line(dim("  smart 智能审批：先由审批模型判断，允许则直接执行，拒绝或不可用时再询问你"));
                 out_line(dim("  full  完全权限：不再询问，所有命令与路径访问直接执行"));
                 out_line(dim("使用 /mode ask|smart|full 切换（仅本次运行生效；默认值见配置 permissions.mode，命令行 --yolo 等同 full）。"));
@@ -3157,6 +3162,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 return true;
             }
             out_line(std::string("权限模式：") + bold(permission_mode_name(permissions.mode())) + "（" + permission_mode_label(permissions.mode()) + "）");
+            out_line("默认放行：MCP 工具=" + std::string(config.permissions.confirm_mcp_tools ? "需要确认（confirm_mcp_tools=true）" : "直接通过") +
+                     "；工作区已有文件覆盖=" + std::string(config.permissions.confirm_overwrite ? "需要确认（confirm_overwrite=true）" : "直接通过"));
             out_line("工作区：");
             out_line(workspace.describe());
             const auto& session_rules = permissions.session_rules();
@@ -3167,7 +3174,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             out_line(bold("永久允许规则") + dim("（" + std::to_string(always_rules.size()) + " 条，保存在配置文件中）") + "：");
             if (always_rules.empty()) out_line(dim("  （无）"));
             for (std::size_t index = 0; index < always_rules.size(); ++index) out_line("  " + std::to_string(index + 1) + ". " + always_rules[index]);
-            out_line(dim("规则语法：cmd:<程序> 允许该程序；path:<read|write>:<目录> 允许读写目录；overwrite:<文件> 允许覆盖文件。"));
+            out_line(dim("规则语法：cmd:<程序> 允许该程序；path:<read|write>:<目录> 允许读写目录；overwrite:<文件> 允许覆盖文件；mcp:<服务>/<工具> 或 mcp:<服务> 在开启 confirm_mcp_tools 时放行。"));
+            out_line(dim("配置开关：permissions.confirm_mcp_tools（默认 false）、permissions.confirm_overwrite（默认 false）"));
             out_line(dim("操作：/permissions clear-session · /permissions remove <序号> · /permissions clear-always"));
             return true;
         }

@@ -120,6 +120,12 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
     check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
     check(config.ui.command_window, "默认辅助命令在新窗口打开");
+    check(!config.permissions.confirm_overwrite && !config.permissions.confirm_mcp_tools,
+          "默认不逐次确认工作区文件覆盖与 MCP 工具调用");
+    check(std::find(config.commands.allowed_executables.begin(), config.commands.allowed_executables.end(), "whoami") != config.commands.allowed_executables.end() &&
+          std::find(config.commands.allowed_executables.begin(), config.commands.allowed_executables.end(), "Get-Process") != config.commands.allowed_executables.end() &&
+          std::find(config.commands.allowed_executables.begin(), config.commands.allowed_executables.end(), "python3") != config.commands.allowed_executables.end(),
+          "默认允许列表包含常见只读系统命令、PowerShell 查询命令与 python3");
     check(parse_permission_mode("ask") == PermissionMode::Ask && parse_permission_mode("smart") == PermissionMode::Smart &&
           parse_permission_mode("auto") == PermissionMode::Smart && parse_permission_mode("yolo") == PermissionMode::Full &&
           parse_permission_mode("完全") == PermissionMode::Full && parse_permission_mode("智能") == PermissionMode::Smart &&
@@ -132,6 +138,8 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
           config.api.recent_models[1] == "[openai] vendor/model-b" && config.api.recent_models[2] == "[openai] gpt-4o-mini",
           "最近模型去重并前插，初始模型保留在历史中（统一 [供应商] 模型 格式）");
     config.permissions.always_allow = {"cmd:whoami"};
+    config.permissions.confirm_overwrite = true;
+    config.permissions.confirm_mcp_tools = true;
     config.ui.show_reasoning = false;
     config.ui.command_window = false;
     check(config.persist(), "persist 写盘成功");
@@ -140,6 +148,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
           reloaded.api.recent_models.front() == "[openai] vendor/model-a" && reloaded.active_model_label() == "[openai] vendor/model-a",
           "模型与最近模型持久化");
     check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
+    check(reloaded.permissions.confirm_overwrite && reloaded.permissions.confirm_mcp_tools, "文件覆盖与 MCP 确认开关持久化");
     check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
     check(!reloaded.ui.command_window, "新窗口面板开关持久化");
@@ -157,6 +166,19 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
           "不含新配置段的旧配置保持兼容");
     check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == "[openai] " + parsed.api.model,
           "旧配置缺少 recent_models 时补入当前模型（[供应商] 模型 格式）");
+    check(!parsed.permissions.confirm_overwrite && !parsed.permissions.confirm_mcp_tools, "旧配置缺省关闭新增确认开关");
+
+    json legacy_commands = default_config_data(workspace, workspace / L"skills");
+    legacy_commands["commands"]["allowed_executables"] = legacy_default_allowed_executables();
+    AppConfig upgraded = AppConfig::from_json(base / L"old-commands.json", legacy_commands);
+    const auto upgraded_whoami = std::find(upgraded.commands.allowed_executables.begin(), upgraded.commands.allowed_executables.end(), "whoami");
+    check(upgraded_whoami != upgraded.commands.allowed_executables.end() && upgraded.commands.allowed_executables.size() > legacy_default_allowed_executables().size(),
+          "旧版默认允许列表自动升级到新默认（常见命令直接放行）");
+    json custom_commands = default_config_data(workspace, workspace / L"skills");
+    custom_commands["commands"]["allowed_executables"] = json::array({"dir", "echo"});
+    AppConfig custom_parsed = AppConfig::from_json(base / L"custom-commands.json", custom_commands);
+    check(custom_parsed.commands.allowed_executables.size() == 2 && custom_parsed.commands.allowed_executables.front() == "dir",
+          "用户自定义 allowed_executables 不被默认升级覆盖");
 
     // 旧版 recent_models 可能不含当前模型或含重复/空项：加载时规范化为当前模型置顶、去重、非空。
     json messy = default_config_data(workspace, workspace / L"skills");
@@ -198,6 +220,14 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(result.issues.empty() && result.risks.empty() && result.primary_executable == "dir", "安全 CMD 命令无问题");
     result = validator.validate("Get-ChildItem | Select-Object Name", "powershell");
     check(result.issues.empty() && result.risks.empty(), "安全 PowerShell 管道无问题");
+    result = validator.validate("Get-ChildItem -Recurse | ForEach-Object { $_.Name.ToUpper() }", "powershell");
+    check(result.issues.empty(), "只含属性/方法访问的安全 PowerShell 脚本块直接放行");
+    result = validator.validate("$files = Get-ChildItem -Name", "powershell");
+    check(result.issues.empty(), "PowerShell 变量赋值给安全 cmdlet 直接放行");
+    result = validator.validate("Get-ChildItem | ForEach-Object { Remove-Item $_.FullName }", "powershell");
+    check(has_issue(result, "script_block"), "脚本块内包含 Remove-Item 仍要求审批");
+    result = validator.validate("Get-ChildItem | ForEach-Object { $_.Delete() }", "powershell");
+    check(has_issue(result, "script_block"), "脚本块内调用危险方法仍要求审批");
     result = validator.validate("del /q sample.txt", "cmd");
     check(has_risk(result, "delete"), "删除命令标记为高危");
     result = validator.validate("Set-Content -Path note.txt -Value changed", "powershell");
@@ -210,7 +240,23 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     result = validator.validate("cmd /c dir", "cmd");
     check(has_issue(result, "blocked_executable") && has_issue(result, "nested_shell"), "嵌套 Shell 产生 blocked + nested 问题");
     result = validator.validate("python -c \"print(1)\"", "cmd");
-    check(has_issue(result, "inline_code"), "Python 内联代码产生 inline_code 问题");
+    check(result.issues.empty() && result.risks.empty(), "无害 Python 内联计算（print）直接放行");
+    result = validator.validate("python -c \"import math; print(math.sqrt(2))\"", "cmd");
+    check(result.issues.empty(), "无害 Python 标准库计算直接放行");
+    result = validator.validate("python -c \"import json; print(json.dumps({'a': 1}))\"", "powershell");
+    check(result.issues.empty(), "PowerShell 中的无害 Python 内联计算直接放行");
+    result = validator.validate("python -c \"print('os is a word; open is fine')\"", "cmd");
+    check(result.issues.empty(), "无害字符串中的关键词不会被误判为危险 Python 代码");
+    result = validator.validate("python -c \"import os; os.system('dir')\"", "cmd");
+    check(has_issue(result, "inline_code"), "访问 os.system 的 Python 内联代码仍需审批");
+    result = validator.validate("python -c \"open('x.txt','w').write('x')\"", "cmd");
+    check(has_issue(result, "inline_code"), "进行文件写入的 Python 内联代码仍需审批");
+    result = validator.validate("python -c \"import subprocess; subprocess.run(['whoami'])\"", "cmd");
+    check(has_issue(result, "inline_code"), "导入 subprocess 的 Python 内联代码仍需审批");
+    result = validator.validate("whoami", "cmd");
+    check(result.issues.empty(), "whoami 等常见只读命令默认直接放行");
+    result = validator.validate("Get-Process | Select-Object -First 3", "powershell");
+    check(result.issues.empty(), "常见 PowerShell 查询管道默认直接放行");
 
     const fs::path outside_file = base / L"outside.txt";
     write_text_file(outside_file, "secret");
@@ -538,15 +584,20 @@ void test_file_tools(const fs::path& base, const fs::path& workspace) {
 
     result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "alpha\nbeta\nalpha\n"}}));
     check(fs::exists(workspace / L"new" / L"created.txt") && script.requests.empty(), "新建文件无需审批");
-    script.answers.push_back({ApprovalDecision::Deny, ""});
     result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "changed"}}));
-    check(result.value("type", "") == "cancelled" && read_text_file(workspace / L"new" / L"created.txt").find("alpha") != std::string::npos,
-          "拒绝覆盖不修改原文件");
+    check(result.value("overwritten", false) && read_text_file(workspace / L"new" / L"created.txt") == "changed" && script.requests.empty(),
+          "工作区内覆盖已有文件默认无需审批");
+    config.permissions.confirm_overwrite = true;
+    script.answers.push_back({ApprovalDecision::Deny, ""});
+    result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "denied"}}));
+    check(result.value("type", "") == "cancelled" && read_text_file(workspace / L"new" / L"created.txt") == "changed",
+          "开启 confirm_overwrite 后拒绝覆盖不修改原文件");
     check(script.requests.size() == 1 && script.requests.back().kind == "overwrite" &&
-          script.requests.back().remember_label.find("created.txt") != std::string::npos, "覆盖已有文件发起 overwrite 审批");
+          script.requests.back().remember_label.find("created.txt") != std::string::npos, "开启 confirm_overwrite 后覆盖已有文件发起 overwrite 审批");
     script.answers.push_back({ApprovalDecision::AllowOnce, ""});
     result = json::parse(agent.call_tool("write_file", {{"path", "new/created.txt"}, {"content", "alpha\nbeta\nalpha\n"}}));
-    check(result.value("overwritten", false) && script.requests.size() == 2, "允许后覆盖写入");
+    check(result.value("overwritten", false) && script.requests.size() == 2, "开启 confirm_overwrite 并允许后覆盖写入");
+    config.permissions.confirm_overwrite = false;
 
     result = json::parse(agent.call_tool("edit_file", {{"path", "new/created.txt"}, {"old_string", "beta"}, {"new_string", "BETA"}}));
     check(result.value("replaced", 0) == 1 && read_text_file(workspace / L"new" / L"created.txt").find("BETA") != std::string::npos, "edit_file 精确替换");
@@ -595,15 +646,13 @@ void test_agent_undo(const fs::path& base, const fs::path& workspace) {
     check(restored.size() == 1 && read_text_file(workspace / L"undo-edit.txt") == "original\n", "撤销编辑恢复旧内容");
 
     write_text_file(workspace / L"undo-cover.txt", "before");
-    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
     agent.call_tool("write_file", {{"path", "undo-cover.txt"}, {"content", "after"}});
-    check(read_text_file(workspace / L"undo-cover.txt") == "after", "覆盖已有文件生效");
+    check(read_text_file(workspace / L"undo-cover.txt") == "after" && script.requests.empty(), "工作区内覆盖已有文件生效且无需审批");
     restored = agent.undo_last_turn();
     check(restored.size() == 1 && read_text_file(workspace / L"undo-cover.txt") == "before", "撤销覆盖恢复旧内容");
 
     // 同一轮多次修改同一文件只记录轮首状态
     agent.call_tool("write_file", {{"path", "undo-multi.txt"}, {"content", "first"}});
-    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
     agent.call_tool("write_file", {{"path", "undo-multi.txt"}, {"content", "second"}});
     check(read_text_file(workspace / L"undo-multi.txt") == "second", "同一轮多次写入生效");
     restored = agent.undo_last_turn();
@@ -681,12 +730,20 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
         }
     }
 
-    script.answers.push_back({ApprovalDecision::Deny, "不要写文件"});
-    json declined = json::parse(agent.call_tool("run_command", {{"command", "echo forbidden > should-not-exist.txt"}, {"shell", "cmd"}}));
-    check(declined.value("type", "") == "cancelled" && !fs::exists(workspace / L"should-not-exist.txt"), "拒绝高危重定向时不启动命令");
+    const json redirect_result = json::parse(agent.call_tool("run_command", {{"command", "echo allowed > redirect-ok.txt"}, {"shell", "cmd"}}));
+    check(redirect_result.value("exit_code", -1) == 0 && fs::exists(workspace / L"redirect-ok.txt") && script.requests.empty(),
+          "工作区内重定向写入默认直接执行且不弹审批");
+    if (bundled_python_available()) {
+        const json calc_result = json::parse(agent.call_tool("run_command", {{"command", "python -c \"print(40+2)\""}, {"shell", "cmd"}}));
+        check(calc_result.value("exit_code", -1) == 0 && calc_result.value("stdout", "").find("42") != std::string::npos && script.requests.empty(),
+              "无害 Python 内联计算默认直接执行且不弹审批");
+    }
+    script.answers.push_back({ApprovalDecision::Deny, "不要删除"});
+    json declined = json::parse(agent.call_tool("run_command", {{"command", "del /q redirect-ok.txt"}, {"shell", "cmd"}}));
+    check(declined.value("type", "") == "cancelled" && fs::exists(workspace / L"redirect-ok.txt"), "拒绝高危删除时不启动命令");
     check(script.requests.size() == 1 && script.requests.back().kind == "command" &&
-          script.requests.back().remember_label.find("echo") != std::string::npos, "命令审批附带记住的规则说明");
-    check(declined.value("error", "").find("不要写文件") != std::string::npos, "命令被拒绝时带回拒绝原因");
+          script.requests.back().remember_label.find("del") != std::string::npos, "高风险命令审批附带记住的规则说明");
+    check(declined.value("error", "").find("不要删除") != std::string::npos, "命令被拒绝时带回拒绝原因");
 
     const json cmd_result = json::parse(agent.call_tool("run_command", {{"command", "echo hello"}, {"shell", "cmd"}}));
     check(cmd_result.value("exit_code", -1) == 0 && cmd_result.value("stdout", "").find("hello") != std::string::npos, "CMD 命令执行成功并捕获 stdout");
@@ -696,15 +753,15 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
           "PowerShell 命令执行成功并捕获 stdout");
 
     script.answers.push_back({ApprovalDecision::AllowOnce, ""});
-    const json allowed = json::parse(agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}}));
+    const json allowed = json::parse(agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}}));
     check(allowed.value("exit_code", -1) == 0 && !allowed.value("stdout", "").empty(), "不在允许列表的命令经单次授权后执行");
-    check(script.requests.size() == 2 && script.requests.back().remember_label.find("whoami") != std::string::npos, "发送 whoami 审批请求");
+    check(script.requests.size() == 2 && script.requests.back().remember_label.find("attrib") != std::string::npos, "发送 attrib 审批请求");
 
     script.answers.push_back({ApprovalDecision::AllowSession, ""});
-    agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}});
-    check(permissions.command_rule_matches("whoami") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
+    agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}});
+    check(permissions.command_rule_matches("attrib") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
     script.answers.clear();
-    const json again = json::parse(agent.call_tool("run_command", {{"command", "whoami"}, {"shell", "cmd"}}));
+    const json again = json::parse(agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}}));
     check(again.value("exit_code", -1) == 0 && script.requests.size() == 3, "本会话允许后同程序不再询问");
 
     const fs::path outside_dir = base / L"outside-cwd";
@@ -858,7 +915,6 @@ void test_app_layout(const fs::path& base) {
     Agent agent(config, client, manager, skills, permissions);
     const json written = json::parse(agent.call_tool("write_file", {{"path", "layout.txt"}, {"content", "one"}}));
     check(written.value("type", "") != "tool_error" && read_text_file(workspace / L"layout.txt") == "one", "write_file 经由 Temp 暂存写入工作区");
-    script.answers.push_back({ApprovalDecision::AllowOnce, ""});
     const json edited = json::parse(agent.call_tool("edit_file", {{"path", "layout.txt"}, {"old_string", "one"}, {"new_string", "two"}}));
     check(edited.value("replaced", 0) == 1 && read_text_file(workspace / L"layout.txt") == "two", "edit_file 经由 Temp 暂存替换文件");
     check(count_files(app_temp_directory()) == 0 && !fs::exists(workspace / L"layout.txt.tmp"), "写入工作区后不残留临时文件");
@@ -1559,6 +1615,28 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
         }
     }
     check(saw_protocol && saw_token && saw_session, "MCP HTTP 请求携带 Mcp-Session-Id、MCP-Protocol-Version 与自定义 header");
+
+    {
+        // 默认 ask 模式下 MCP 工具直接调用（无需审批）；显式开启 confirm_mcp_tools 后才进入审批。
+        SkillManager skills(config);
+        WorkspaceManager test_workspace(config);
+        ApprovalScript mcp_script;
+        PermissionManager mcp_permissions(config, mcp_script.approver(), nullptr);
+        auto client = std::make_shared<FakeClient>();
+        Agent agent(config, client, test_workspace, skills, mcp_permissions, {}, &manager);
+        const json auto_result = json::parse(agent.call_tool("mcp__hub__echo", {{"text", "no-approval"}}));
+        check(auto_result.value("ok", false) && auto_result.dump().find("native-echo:no-approval") != std::string::npos && mcp_script.requests.empty(),
+              "ask 模式下 MCP 工具调用默认直接放行，不弹审批");
+        config.permissions.confirm_mcp_tools = true;
+        const json strict_result = json::parse(agent.call_tool("mcp__hub__echo", {{"text", "needs-approval"}}));
+        check(strict_result.value("type", "") == "cancelled" && mcp_script.requests.size() == 1 && mcp_script.requests.back().kind == "mcp",
+              "开启 confirm_mcp_tools 后 MCP 调用进入审批并可被拒绝");
+        mcp_script.answers.push_back({ApprovalDecision::AllowSession, ""});
+        const json allowed_result = json::parse(agent.call_tool("mcp__hub__echo", {{"text", "approved"}}));
+        check(allowed_result.value("ok", false) && mcp_script.requests.size() == 2 && mcp_permissions.rule_allowed("mcp:hub/echo"),
+              "确认 MCP 模式选择本会话允许后记住 mcp:<服务>/<工具> 规则");
+        config.permissions.confirm_mcp_tools = false;
+    }
 
     manager.stop_all();
     bool saw_delete = false, delete_session = false;

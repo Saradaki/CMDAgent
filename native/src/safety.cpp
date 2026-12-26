@@ -50,23 +50,102 @@ const std::set<std::string>& shell_executables() {
     static const std::set<std::string> values = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wsl", "bash", "sh"};
     return values;
 }
-bool contains_unquoted_brace(const std::string& command) {
+bool has_unresolved_dynamic_path(const std::string& token) {
+    return token.find('%') != std::string::npos || lower_ascii(token).find("$env:") != std::string::npos || token.find("$(") != std::string::npos;
+}
+
+// 检查 PowerShell 脚本块 { ... } 是否只包含安全表达式（属性访问、算术、比较、格式化）。
+// 例：ForEach-Object { $_.Name } 直接放行；块内出现管道/分号/重定向/赋值或危险方法/命令时仍要求审批。
+bool contains_risky_script_block(const std::string& command) {
+    static const std::set<std::string> risky_identifiers = {
+        "delete", "deletefile", "removedirectory", "movedirectory", "copy", "copydirectory",
+        "writealltext", "writeallbytes", "appendalltext", "createtext", "openwrite", "openread",
+        "start", "stop", "kill", "invoke", "downloadfile", "uploadfile", "iex", "cmd", "powershell",
+        "pwsh", "python", "python3", "node"
+    };
     char quote = 0;
     bool escaped = false;
-    for (char c : command) {
+    for (std::size_t index = 0; index < command.size(); ++index) {
+        const char c = command[index];
         if (escaped) { escaped = false; continue; }
         if (c == '^' || c == '`') { escaped = true; continue; }
         if (quote) {
             if (c == quote) quote = 0;
             continue;
         }
-        if (c == '"' || c == '\'') quote = c;
-        else if (c == '{' || c == '}') return true;
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c != '{') continue;
+        // 找到匹配的右花括号（支持嵌套）；嵌套块也按内容统一检查。
+        int depth = 0;
+        std::string block;
+        std::size_t cursor = index;
+        bool closed = false;
+        char inner_quote = 0;
+        for (; cursor < command.size(); ++cursor) {
+            const char ch = command[cursor];
+            if (inner_quote) {
+                block.push_back(ch);
+                if (ch == inner_quote) inner_quote = 0;
+                continue;
+            }
+            if (ch == '"' || ch == '\'') { inner_quote = ch; block.push_back(ch); continue; }
+            if (ch == '{') { ++depth; if (depth > 1) block.push_back(ch); continue; }
+            if (ch == '}') {
+                --depth;
+                if (depth == 0) { closed = true; break; }
+                block.push_back(ch);
+                continue;
+            }
+            block.push_back(ch);
+        }
+        if (!closed) return true;
+        index = cursor;
+        const std::string trimmed = trim(block);
+        if (trimmed.empty()) continue;
+        std::string code_only;
+        code_only.reserve(trimmed.size());
+        char string_quote = 0;
+        for (char ch : trimmed) {
+            if (string_quote) {
+                if (ch == string_quote) string_quote = 0;
+                code_only.push_back(' ');
+            } else if (ch == '"' || ch == '\'') {
+                string_quote = ch;
+                code_only.push_back(' ');
+            } else {
+                code_only.push_back(ch);
+            }
+        }
+        const std::string code = trim(code_only);
+        if (code.empty()) continue;
+        if (code.find_first_of(";|&<>\n\r=`") != std::string::npos || code.find("$(") != std::string::npos) return true;
+        // `=` 赋值在脚本块内一律谨慎处理；比较运算符是 -eq/-ne/-gt 等，不包含 `=`。
+        if (code.find('=') != std::string::npos) return true;
+        const std::string lower = lower_ascii(code);
+        // 标识符/命令名检查（同时识别带连字符的 cmdlet，例如 remove-item）。
+        for (std::size_t pos = 0; pos < lower.size();) {
+            const unsigned char ch = static_cast<unsigned char>(lower[pos]);
+            if (std::isalnum(ch) || ch == '_' || ch == '-') {
+                const std::size_t start = pos;
+                while (pos < lower.size()) {
+                    const unsigned char next = static_cast<unsigned char>(lower[pos]);
+                    if (!std::isalnum(next) && next != '_' && next != '-') break;
+                    ++pos;
+                }
+                const std::string token = lower.substr(start, pos - start);
+                if (risky_identifiers.contains(token) || token.starts_with("remove-") || token.starts_with("set-") ||
+                    token.starts_with("out-") || token.starts_with("add-") || token.starts_with("clear-") ||
+                    token.starts_with("copy-") || token.starts_with("move-") || token.starts_with("rename-") ||
+                    token.starts_with("new-") || token.starts_with("invoke-") || token.starts_with("start-") ||
+                    token.starts_with("stop-")) {
+                    return true;
+                }
+            } else {
+                ++pos;
+            }
+        }
     }
     return false;
-}
-bool has_unresolved_dynamic_path(const std::string& token) {
-    return token.find('%') != std::string::npos || lower_ascii(token).find("$env:") != std::string::npos || token.find("$(") != std::string::npos;
 }
 bool looks_like_path(const std::string& token, const std::string& executable, bool redirection_target) {
     if (redirection_target) return true;
@@ -102,8 +181,166 @@ std::string expand_path_variables(const std::string& token) {
     }
     return utf8_from_wide(result);
 }
-void add_risk(std::vector<Risk>& risks, const char* category, const char* title, const char* detail) {
-    risks.push_back({category, title, detail});
+void add_risk(std::vector<Risk>& risks, const char* category, const char* title, const char* detail, bool routine = false) {
+    risks.push_back({category, title, detail, routine});
+}
+
+bool is_python_executable(const std::string& executable) {
+    return executable == "python" || executable == "python.exe" || executable == "py" || executable == "py.exe" ||
+        executable == "python3" || executable == "python3.exe" || executable == "pythonw" || executable == "pythonw.exe";
+}
+
+std::string extract_inline_code(const std::vector<std::string>& tokens, const std::set<std::string>& options) {
+    for (std::size_t index = 1; index < tokens.size(); ++index) {
+        const std::string flag = lower_ascii(tokens[index]);
+        if (options.contains(flag)) {
+            std::string code;
+            for (std::size_t rest = index + 1; rest < tokens.size(); ++rest) {
+                if (!code.empty()) code += " ";
+                code += tokens[rest];
+            }
+            return code;
+        }
+        for (const std::string& option : options) {
+            if (option.size() > 1 && flag.starts_with(option) && flag.size() > option.size()) {
+                return tokens[index].substr(option.size());
+            }
+        }
+    }
+    return "";
+}
+
+// 判断 Python 内联代码是否属于“无害计算/打印”：不访问文件、网络、进程、系统 API，只允许安全标准库与纯计算。
+// 判断采取保守白名单：命中任何危险标识符、非白名单导入或双下划线属性都返回 false，交由原有权限流程确认。
+bool is_harmless_python_inline(const std::string& raw_code) {
+    const std::string original = trim(raw_code);
+    if (original.empty() || original.size() > 16000) return false;
+
+    // 去掉普通字符串字面量与注释后再扫描标识符/import，避免 print('os') 这类文本被误判；
+    // f-string 可在 {} 中执行表达式，无法静态保证安全，直接交给审批。
+    std::string code;
+    code.reserve(original.size());
+    for (std::size_t index = 0; index < original.size();) {
+        const char ch = original[index];
+        if (ch == '#') break;
+        if (ch == '\'' || ch == '"') {
+            // 检查字符串前缀（f/F 表示 f-string；r/u/b 可组合）。
+            char prefix[2] = {0, 0};
+            std::size_t back = index;
+            int count = 0;
+            while (back > 0 && count < 2 && std::isalpha(static_cast<unsigned char>(original[back - 1]))) {
+                prefix[count++] = original[--back];
+            }
+            for (int i = 0; i < count; ++i) {
+                if (prefix[i] == 'f' || prefix[i] == 'F') return false;
+            }
+            const bool triple = index + 2 < original.size() && original[index + 1] == ch && original[index + 2] == ch;
+            index += triple ? 3 : 1;
+            while (index < original.size()) {
+                if (original[index] == '\\' && index + 1 < original.size()) { index += 2; continue; }
+                if (triple) {
+                    if (index + 2 < original.size() && original[index] == ch && original[index + 1] == ch && original[index + 2] == ch) { index += 3; break; }
+                    ++index;
+                } else {
+                    if (original[index] == ch) { ++index; break; }
+                    if (original[index] == '\n') return false;
+                    ++index;
+                }
+            }
+            code.push_back(' ');
+            continue;
+        }
+        code.push_back(ch);
+        ++index;
+    }
+    code = trim(code);
+    if (code.empty()) return true;
+
+    static const std::set<std::string> banned_identifiers = {
+        "os", "pathlib", "shutil", "subprocess", "socket", "ssl", "urllib", "http", "requests", "httpx",
+        "ftplib", "smtplib", "poplib", "imaplib", "ctypes", "winreg", "win32", "win32api", "win32con",
+        "msvcrt", "multiprocessing", "threading", "asyncio", "psutil", "pip", "ensurepip", "venv",
+        "virtualenv", "tempfile", "glob", "pickle", "marshal", "shelve", "dbm", "sqlite3", "webbrowser",
+        "tkinter", "pty", "fcntl", "signal", "resource", "mmap", "builtins", "importlib", "runpy",
+        "compileall", "dis", "inspect", "gc", "atexit", "open", "eval", "exec", "compile", "getattr",
+        "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint", "execfile", "system",
+        "popen", "spawn", "fork", "rmtree", "write_text", "write_bytes", "symlink", "link"
+    };
+    static const std::set<std::string> allowed_modules = {
+        "math", "cmath", "statistics", "decimal", "fractions", "random", "itertools", "functools", "operator",
+        "collections", "heapq", "bisect", "array", "datetime", "time", "zoneinfo", "calendar", "re", "json",
+        "csv", "string", "textwrap", "unicodedata", "base64", "binascii", "hashlib", "hmac", "secrets",
+        "uuid", "struct", "enum", "dataclasses", "typing", "copy", "pprint", "difflib", "numbers", "sys",
+        "io", "platform"
+    };
+
+    // 扫描标识符：禁止危险模块名/内建函数与任何双下划线属性（避免 __import__、__builtins__ 等绕过）。
+    for (std::size_t index = 0; index < code.size();) {
+        const unsigned char ch = static_cast<unsigned char>(code[index]);
+        if (std::isalpha(ch) || ch == '_') {
+            const std::size_t start = index;
+            while (index < code.size()) {
+                const unsigned char next = static_cast<unsigned char>(code[index]);
+                if (!std::isalnum(next) && next != '_') break;
+                ++index;
+            }
+            const std::string lower = lower_ascii(code.substr(start, index - start));
+            if (lower.starts_with("__") || banned_identifiers.contains(lower)) return false;
+        } else {
+            ++index;
+        }
+    }
+
+    // 逐条检查 import / from：只允许安全标准库模块；出现无法解析的 import 一律不放行。
+    std::size_t statement_start = 0;
+    while (statement_start <= code.size()) {
+        std::size_t end = code.find_first_of(";\n", statement_start);
+        if (end == std::string::npos) end = code.size();
+        const std::string statement = trim(code.substr(statement_start, end - statement_start));
+        statement_start = end + 1;
+        if (statement.empty()) continue;
+        auto check_module = [&](std::string module) -> bool {
+            module = lower_ascii(trim(module));
+            if (module.empty()) return false;
+            if (const std::size_t dot = module.find('.'); dot != std::string::npos) module = module.substr(0, dot);
+            if (module.empty()) return false;
+            for (char c : module) {
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;
+            }
+            return allowed_modules.contains(module);
+        };
+        if (statement.starts_with("import ")) {
+            const std::string rest = trim(statement.substr(7));
+            std::size_t part_start = 0;
+            while (part_start <= rest.size()) {
+                std::size_t comma = rest.find(',', part_start);
+                if (comma == std::string::npos) comma = rest.size();
+                std::string part = trim(rest.substr(part_start, comma - part_start));
+                part_start = comma + 1;
+                if (part.empty()) return false;
+                const std::size_t as_pos = lower_ascii(part).find(" as ");
+                if (as_pos != std::string::npos) part = trim(part.substr(0, as_pos));
+                if (!check_module(part)) return false;
+            }
+        } else if (statement.starts_with("from ")) {
+            const std::string rest = trim(statement.substr(5));
+            const std::size_t space = rest.find_first_of(" \t");
+            if (space == std::string::npos) return false;
+            if (!check_module(rest.substr(0, space))) return false;
+        } else {
+            // 非语句开头的 import（例如 if/try 中动态导入）不可静态判断，保守交给审批。
+            const std::string lower = lower_ascii(statement);
+            const std::size_t import_pos = lower.find("import");
+            if (import_pos != std::string::npos) {
+                bool token_import = false;
+                if (import_pos > 0 && (std::isalnum(static_cast<unsigned char>(lower[import_pos - 1])) || lower[import_pos - 1] == '_')) token_import = true;
+                const std::size_t after = import_pos + 6;
+                if (after < lower.size() && (std::isalnum(static_cast<unsigned char>(lower[after])) || lower[after] == '_')) token_import = true;
+                if (!token_import) return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -123,7 +360,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
     ValidationResult result;
     if (permissions_.is_full()) return result;
 
-    const bool script_block = !policy_.allow_script_blocks && contains_unquoted_brace(command);
+    const bool script_block = !policy_.allow_script_blocks && contains_risky_script_block(command);
     const std::vector<std::string> segments = split_command_chains(command, shell);
     if (segments.empty() || std::any_of(segments.begin(), segments.end(), [](const std::string& item) { return trim(item).empty(); })) {
         throw PermissionDenied("命令包含空的连接段，已拒绝执行。");
@@ -138,7 +375,10 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
     for (const std::string& segment : segments) {
         const std::vector<std::string> tokens = tokenize(segment);
         if (tokens.empty()) throw PermissionDenied("命令包含无法解析的片段。");
-        const std::string executable = canonical_executable(tokens.front());
+        // PowerShell 常见写法：$files = Get-ChildItem ...；按赋值右侧的命令检查（$x = Remove-Item ... 仍会命中风险规则）。
+        std::size_t head = 0;
+        if (tokens.size() >= 3 && tokens[1] == "=" && tokens[0].starts_with("$")) head = 2;
+        const std::string executable = canonical_executable(tokens[head]);
         if (first_segment) {
             result.primary_executable = executable;
             first_segment = false;
@@ -172,20 +412,34 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
             if (!program_flagged && !allowed_.contains(executable)) {
                 ValidationIssue issue;
                 issue.kind = "not_allowed";
-                issue.message = "命令 [" + tokens.front() + "] 不在 allowed_executables 允许列表中";
+                issue.message = "命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
                 add_issue(std::move(issue));
             }
             if (!policy_.allow_inline_code) {
-                static const std::map<std::string, std::set<std::string>> inline_options = {
-                    {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
-                    {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
-                };
-                const auto found = inline_options.find(executable);
-                if (found != inline_options.end() && std::any_of(tokens.begin() + 1, tokens.end(), [&](const std::string& token) { return found->second.contains(lower_ascii(token)); })) {
-                    ValidationIssue issue;
-                    issue.kind = "inline_code";
-                    issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
-                    add_issue(std::move(issue));
+                bool harmless_python = false;
+                if (is_python_executable(executable)) {
+                    const std::set<std::string> python_options = {"-c", "--command"};
+                    harmless_python = is_harmless_python_inline(extract_inline_code(tokens, python_options));
+                }
+                if (!harmless_python) {
+                    static const std::map<std::string, std::set<std::string>> inline_options = {
+                        {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
+                        {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
+                    };
+                    const auto found = inline_options.find(executable);
+                    if (found != inline_options.end() && std::any_of(tokens.begin() + 1, tokens.end(), [&](const std::string& token) {
+                            const std::string lowered = lower_ascii(token);
+                            if (found->second.contains(lowered)) return true;
+                            for (const std::string& option : found->second) {
+                                if (option.size() > 1 && lowered.starts_with(option) && lowered.size() > option.size()) return true;
+                            }
+                            return false;
+                        })) {
+                        ValidationIssue issue;
+                        issue.kind = "inline_code";
+                        issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
+                        add_issue(std::move(issue));
+                    }
                 }
             }
             const auto command_risks = classify_risks(executable, segment, tokens);
@@ -359,15 +613,15 @@ std::vector<Risk> classify_risks(const std::string& executable, const std::strin
     std::vector<Risk> risks;
     const std::string lowered = lower_ascii(segment);
     if (delete_commands().contains(executable)) add_risk(risks, "delete", "删除或清空", "该命令可能永久删除文件、目录或清空内容。");
-    if (overwrite_commands().contains(executable)) add_risk(risks, "overwrite", "覆盖或移动", "该命令可能覆盖、移动或重命名已有内容。");
+    if (overwrite_commands().contains(executable)) add_risk(risks, "overwrite", "覆盖或移动", "该命令可能覆盖、移动或重命名已有内容。", true);
     if (format_commands().contains(executable)) add_risk(risks, "format", "格式化", "该命令可能清除整个卷上的数据。");
     if (permission_commands().contains(executable)) add_risk(risks, "permission", "权限或所有者修改", "该命令可能改变文件 ACL 或系统权限。");
     if (system_commands().contains(executable)) add_risk(risks, "system", "系统级修改", "该命令可能修改系统状态、服务、进程或注册表。");
     if (std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) { return token == ">" || token == ">>"; })) {
-        add_risk(risks, "overwrite", "重定向写入", "输出重定向会创建、覆盖或追加文件。");
+        add_risk(risks, "overwrite", "重定向写入", "输出重定向会创建、覆盖或追加文件。", true);
     }
     if (executable == "new-item" && std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) { return iequals(token, "-force"); })) {
-        add_risk(risks, "overwrite", "强制创建", "New-Item -Force 可能覆盖已有项目。");
+        add_risk(risks, "overwrite", "强制创建", "New-Item -Force 可能覆盖已有项目。", true);
     }
     if (executable == "git") {
         if (lowered.find("reset") != std::string::npos && lowered.find("--hard") != std::string::npos) add_risk(risks, "overwrite", "Git 硬重置", "git reset --hard 会丢弃工作区和暂存区修改。");

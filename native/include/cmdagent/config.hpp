@@ -92,6 +92,10 @@ struct PermissionConfig {
     PermissionMode mode = PermissionMode::Ask;
     std::string smart_model;
     std::vector<std::string> always_allow;
+    // 默认关闭：工作区内写/覆盖文件由工作区写权限与 /undo 兜底，不再逐次确认。
+    bool confirm_overwrite = false;
+    // 默认关闭：用户主动添加的 MCP 服务工具默认直接调用；设为 true 才逐次/按规则审批。
+    bool confirm_mcp_tools = false;
 };
 
 struct ContextConfig {
@@ -184,6 +188,7 @@ struct AppConfig {
 };
 
 const std::vector<std::string>& default_allowed_executables();
+const std::vector<std::string>& legacy_default_allowed_executables();
 const std::vector<std::string>& default_blocked_executables();
 // 应用主目录（即软件目录）：优先环境变量 CMDAGENT_HOME，否则为可执行文件所在目录。
 // 用户数据（配置、会话）放在主目录下的 Data，临时文件统一放在主目录下的 Temp。

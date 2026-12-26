@@ -117,7 +117,7 @@ void atomic_write_file(const fs::path& path, const std::string& content) {
 const json& tool_schemas() {
     static const json schemas = json::array({
         json{{"type", "function"}, {"function", {
-            {"name", "run_command"}, {"description", "在 Windows 上执行 CMD 或 PowerShell 命令并返回退出码与输出。命令会经过权限检查：需要授权时会询问用户（或在智能/完全权限模式下自动放行）。"},
+            {"name", "run_command"}, {"description", "在 Windows 上执行 CMD 或 PowerShell 命令并返回退出码与输出。常见命令、无害 Python 内联计算以及工作区内的常规文件写入/重定向直接执行；删除、系统级修改、未知命令和越界路径需要授权（或在智能/完全权限模式下自动放行）。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"command", {{"type", "string"}, {"description", "要执行的完整命令。"}}},
                 {"shell", {{"type", "string"}, {"enum", {"cmd", "powershell"}}, {"description", "默认使用配置的 default_shell。"}}},
@@ -135,7 +135,7 @@ const json& tool_schemas() {
             }}, {"required", {"path"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "write_file"}, {"description", "创建、整体覆盖或追加文本文件；覆盖或追加已有文件需要用户确认（或智能审批）。修改已有文件优先用 edit_file。"},
+            {"name", "write_file"}, {"description", "创建、整体覆盖或追加文本文件；工作区内覆盖/追加已有文件默认直接执行（可用 /undo 回退）；设置 permissions.confirm_overwrite=true 时才逐次确认。修改已有文件也可用 edit_file。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"path", {{"type", "string"}}}, {"content", {{"type", "string"}}},
                 {"append", {{"type", "boolean"}, {"default", false}, {"description", "为 true 时追加到文件末尾。"}}}
@@ -422,13 +422,14 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
             if (!tool) return dump_json(json_error("未知或未连接的 MCP 工具：" + name + "（可用 /mcp tools 查看已连接工具）。", "unknown_tool"));
             const std::string tool_rule = "mcp:" + tool->server + "/" + tool->name;
             const std::string server_rule = "mcp:" + tool->server;
-            if (!permissions_.is_full() && !permissions_.rule_allowed(tool_rule) && !permissions_.rule_allowed(server_rule)) {
+            // 默认直接调用用户主动添加的 MCP 服务工具；只有显式设置 permissions.confirm_mcp_tools=true 才逐次/按规则审批。
+            if (config_.permissions.confirm_mcp_tools && !permissions_.is_full() && !permissions_.rule_allowed(tool_rule) && !permissions_.rule_allowed(server_rule)) {
                 PermissionRequest request;
                 request.kind = "mcp";
                 request.title = "调用 MCP 工具：" + tool->exposed_name;
                 request.detail = "MCP 服务：" + tool->server + "\n工具：" + tool->name + "\n参数：" + dump_json(arguments);
-                request.reasons.push_back("MCP 工具由外部服务提供，可能在本地或网络产生副作用。");
-                request.risks.push_back({"mcp", "外部 MCP 工具", "通过 stdio 服务 " + tool->server + " 执行 " + tool->name});
+                request.reasons.push_back("已启用 permissions.confirm_mcp_tools：MCP 工具由外部服务提供，可能产生副作用。");
+                request.risks.push_back({"mcp", "外部 MCP 工具", "通过已配置的 MCP 服务 " + tool->server + " 执行 " + tool->name});
                 request.remember_label = "允许调用 MCP 工具 " + tool->server + "/" + tool->name;
                 request.session_rules = {tool_rule};
                 request.always_rules = {tool_rule};
@@ -532,7 +533,8 @@ std::string Agent::write_file(const json& arguments) {
     if (content.size() > 2'000'000) throw std::invalid_argument("单次 write_file 内容不能超过 2,000,000 字符。");
     if (fs::exists(path) && fs::is_directory(path)) throw AgentError("目标是目录：" + path_text(path));
     const bool existed = fs::exists(path);
-    if (existed && !permissions_.overwrite_allowed(path)) {
+    // 工作区内已有文件默认直接覆盖/追加（有 /undo 兜底）；只有显式开启 permissions.confirm_overwrite 才逐次确认。
+    if (existed && config_.permissions.confirm_overwrite && !permissions_.is_full() && !permissions_.overwrite_allowed(path)) {
         PermissionRequest request;
         request.kind = "overwrite";
         request.title = append ? "追加到已有文件" : "覆盖已有文件";
@@ -796,10 +798,10 @@ std::string Agent::system_prompt() const {
             mode_rule = "完全权限（full）——所有命令与路径访问都会直接执行，不再询问用户；仍应避免不必要的破坏性操作。";
             break;
         case PermissionMode::Smart:
-            mode_rule = "智能审批（smart）——只读与低风险操作直接放行；需要授权时先由审批模型判断，审批拒绝时再询问用户。";
+            mode_rule = "智能审批（smart）——只读与低风险操作、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；需要授权时先由审批模型判断，审批拒绝时再询问用户。";
             break;
         default:
-            mode_rule = "询问授权（ask）——安全操作直接放行；风险命令、不在允许列表中的命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
+            mode_rule = "询问授权（ask）——常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除、系统级修改、未知命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
     }
     std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep";
     std::string mcp_context;
@@ -807,7 +809,7 @@ std::string Agent::system_prompt() const {
         if (mcp_->tool_count() > 0) {
             tools_text += "，以及 MCP 工具（名称形如 mcp__<服务>__<工具>）";
         }
-        mcp_context = "\nMCP 服务：\n" + mcp_->summarize() + "\n调用 MCP 工具前会按当前权限模式授权（可记住规则 mcp:<服务>/<工具>；/mcp 管理服务）。\n";
+        mcp_context = "\nMCP 服务：\n" + mcp_->summarize() + "\nMCP 工具默认直接调用，无需逐次授权；仅当配置 permissions.confirm_mcp_tools=true 时才按当前权限模式审批（/mcp 管理服务）。\n";
     }
     std::string python_text = bundled_python_available()
             ? path_text(bundled_python_executable()) + "（随软件内置，已加入命令 PATH）"
