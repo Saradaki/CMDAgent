@@ -25,7 +25,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.3.1";
+const char* kVersion = "0.3.2";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -2085,7 +2085,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.3.1 — Windows 命令行 AI 助手\n\n"
+    return "CMDAgent Native 0.3.2 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -2095,6 +2095,7 @@ const char* usage_text() {
            "  CMDAgent doctor                    环境自检（系统/控制台/Python/配置/目录/API 连通性）\n"
            "  CMDAgent skills | check | window   其它子命令\n\n"
            "选项：\n"
+           "  --accept-eula          首次非交互运行：表示已阅读并同意 EULA（交互终端会显示协议并需输入同意）\n"
            "  --config <文件>        指定配置文件（默认 <软件目录>\\Data\\native-config.json）\n"
            "  --mode <模式>          权限模式：ask（询问，默认）| smart（智能审批）| full（完全权限）\n"
            "  --yolo                 等同 --mode full（完全权限，不再询问）\n"
@@ -2112,7 +2113,8 @@ const char* usage_text() {
            "  -h, --help             显示本帮助\n"
            "  -V, --version          显示版本\n\n"
            "init 选项：--workspace <目录> --base-url <URL> --provider <名称> --model <模型> --api-key <Key> --force\n"
-           "models 选项：--limit <N>（非交互列出数量） --select（手动选择）\n";
+           "models 选项：--limit <N>（非交互列出数量） --select（手动选择）\n\n"
+           "Copyright (c) 2026 Saradiki 版权所有 · MIT License\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -2125,6 +2127,7 @@ struct Options {
     std::vector<std::string> positional;
     bool version = false;
     bool help = false;
+    bool accept_eula = false;
     bool no_bootstrap = false;
     bool force = false;
     bool select = false;
@@ -2158,6 +2161,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
         const std::string& item = arguments[index];
         if (item == "--version" || item == "-V") options.version = true;
         else if (item == "--help" || item == "-h") options.help = true;
+        else if (item == "--accept-eula") options.accept_eula = true;
         else if (item == "--no-bootstrap") options.no_bootstrap = true;
         else if (item == "--config") options.config_path = normalized_path(fs::path(wide_from_utf8(next(index, "--config"))));
         else if (item == "init" || item == "run" || item == "models" || item == "skills" || item == "check" || item == "window" || item == "sessions" ||
@@ -2752,9 +2756,10 @@ int repl(AppConfig& config, const ReplOptions& options) {
         const std::string model_name = trim(config.api.model).empty() ? std::string("(未指定模型)") : trim(config.api.model);
         const bool full_mode = permissions.mode() == PermissionMode::Full;
         const std::string mode_badge = full_mode ? paint("1;31", "full") : (permissions.mode() == PermissionMode::Smart ? yellow("smart") : green("ask"));
-        out("\n" + paint("1;36", "CMDAgent") + dim(" " + std::string(kVersion)) + dim("  ·  Windows 命令行 AI Agent") + "\n");
+        out("\n" + paint("1;36", "CMDAgent") + dim(" " + std::string(kVersion)) + dim("  ·  原生 Win32 命令行 AI Agent") + "\n");
         out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
         out("  " + dim("模型  ") + provider_badge + bold(model_name) + "\n");
+        out("  " + dim("内核  ") + dim("原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速") + "\n");
         out("  " + dim("权限  ") + mode_badge + dim("  ·  ") + dim("工作区  ") + path_text(workspace.primary_root().path) + "\n");
         out("  " + dim("会话  ") + cyan(session_id) + (resumed ? green("  （已恢复）") : "") + dim("  ·  Skill " + std::to_string(skills.skills().size()) +
             " 个  ·  MCP " + std::to_string(mcp.running_count()) + "/" + std::to_string(config.mcp.servers.size()) + " 服务、" +
@@ -2762,6 +2767,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         out("  " + dim("能力  ") + dim("思考过程 ") + (renderer.show_reasoning ? green("展示") : dim("不展示")) + dim("  ·  Python ") +
             (bundled_python_available() ? green("内置 " + path_text(bundled_python_directory())) : yellow("未内置")) + "\n");
         out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
+        out("  " + dim("© 2026 Saradiki 版权所有 · MIT License") + "\n");
         if (config.api.resolved_api_key().empty()) {
             std::string hint = "提示：尚未配置 API Key，输入 /setup 快速设置";
             if (!config.api.api_key_env.empty()) hint += "（或设置环境变量 " + config.api.api_key_env + "）";
@@ -3937,12 +3943,53 @@ int panel_command(AppConfig& config, const Options& options) {
     return 0;
 }
 
+// 首次运行 EULA：交互终端需输入“同意”/“AGREE”；非交互自动化首次运行需显式 --accept-eula。
+bool ensure_eula_accepted(bool accept_flag) {
+    if (is_eula_accepted()) return true;
+    if (accept_flag) {
+        if (!record_eula_accepted()) {
+            err_line("错误：无法写入 EULA 接受记录：" + path_text(eula_record_path()));
+            return false;
+        }
+        out_line(green("✓ ") + "已接受 EULA（--accept-eula） · " + dim(copyright_notice()));
+        return true;
+    }
+    if (!stdin_is_console() || !stdout_is_console()) {
+        std::cerr << "错误：首次运行需先阅读并接受 CMDAgent 最终用户许可协议（EULA）。\n\n"
+                  << eula_text()
+                  << "\n请先在交互终端启动并输入“同意”，或在命令行追加 --accept-eula 表示已阅读并同意。\n";
+        return false;
+    }
+    out("\n" + paint("1;36", "CMDAgent 最终用户许可协议（EULA 1.0）") + "\n");
+    out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n\n");
+    out(eula_text());
+    out("\n");
+    std::string answer;
+    if (!prompt_line(cyan("请输入 同意 或 AGREE 表示接受；输入其他内容将退出："), answer)) {
+        out_line(yellow("未接受 EULA，已退出。"));
+        return false;
+    }
+    answer = trim(answer);
+    if (!(answer == "同意" || iequals(answer, "agree") || iequals(answer, "i agree"))) {
+        out_line(yellow("未接受 EULA，已退出。"));
+        return false;
+    }
+    if (!record_eula_accepted()) {
+        out_line(red("错误：无法写入 EULA 接受记录：") + path_text(eula_record_path()));
+        return false;
+    }
+    out_line(green("✓ ") + "已接受 EULA，接受记录已保存到 Data\\eula.json");
+    out_line(dim("  " + copyright_notice()));
+    return true;
+}
+
 } // namespace
 
 int run_cli(const std::vector<std::string>& arguments) {
     const Options options = parse_options(arguments);
     if (options.version) {
         out("CMDAgent Native " + std::string(kVersion) + "\n");
+        out(copyright_notice() + "\n");
         return 0;
     }
     if (options.help) {
@@ -3967,6 +4014,7 @@ int run_cli(const std::vector<std::string>& arguments) {
         fs::create_directories(user_skills_directory(), temp_error);
         ensure_prompt_files();
     }
+    if (!ensure_eula_accepted(options.accept_eula)) return 3;
     if (options.command == "init") return init_command(options);
     AppConfig config = load_or_create_config(options.config_path);
     if (options.no_command_window) config.ui.command_window = false;

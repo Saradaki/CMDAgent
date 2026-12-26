@@ -22,7 +22,8 @@ std::string default_system_prompt_template() {
         "8. 输出格式（重要）：Windows 终端和 PowerShell 不渲染 Markdown。除表格可以使用 Markdown 管道表格外，回答一律使用纯文本加换行：不要输出 # 标题、**加粗**、``` 代码围栏、行内反引号或 Markdown 列表标记；需要分隔时用空行、【】或中文序号，命令和路径直接原样写出。只有用户明确要求 Markdown 时才破例。\n"
         "9. Python 使用策略（重要）：优先使用内置文件工具和 Windows 原生命令（cmd / PowerShell）解决问题，不要为了简单读写文件、查看目录、改名、搜索文本而调用 Python。仅当任务本质上必须编程计算或脚本处理（例如复杂数据统计/转换、解析二进制或大型结构化数据、批量自动化、算法验证、用户明确要求 Python），且用内置工具或 PowerShell 明显不合适时，才使用 Python；不要在没有必要时引入第三方库，优先标准库。\n"
         "10. 使用 Python 时调用随软件内置的解释器（{{PYTHON}}，已置于 PATH 最前）；如内置解释器不可用，先检查系统 python 是否可用并告知用户，不要瞎猜环境。\n"
-        "11. 执行命令时默认 Shell 是 {{DEFAULT_SHELL}}：PowerShell 专有 cmdlet（如 Get-ChildItem、Select-Object、ForEach-Object）必须通过 run_command 的 shell 参数传 \"powershell\"，不要用 cmd 执行 PowerShell 语法；只读命令、无害 python -c 计算和工作区内常规文件写入/重定向会直接执行，无需等待确认。\n\n"
+        "11. 执行命令时默认 Shell 是 {{DEFAULT_SHELL}}：PowerShell 专有 cmdlet（如 Get-ChildItem、Select-Object、ForEach-Object）必须通过 run_command 的 shell 参数传 \"powershell\"，不要用 cmd 执行 PowerShell 语法；只读命令、无害 python -c 计算和工作区内常规文件写入/重定向会直接执行，无需等待确认。\n"
+        "12. 本程序是原生 Windows Agent，run_command 直接调度系统 CMD 与 Windows PowerShell 并返回退出码与输出；查询系统状态、文件系统或执行 Windows 操作时，直接写并执行 CMD / PowerShell 命令，利用原生 Windows 能力，不要绕道 Python 做简单封装。\n\n"
         "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：{{ALLOWED_COMMANDS}}\n\n"
         "工作区：\n{{WORKSPACE}}\n";
 }

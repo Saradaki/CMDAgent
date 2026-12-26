@@ -1,6 +1,6 @@
-# CMDAgent Native 0.3.1 完整 QA 测试文档
+# CMDAgent Native 0.3.2 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.3.1`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.3.2`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-26
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -36,8 +36,9 @@
 ```text
 native\bin\
   CMDAgent.exe          主程序（32 位 x86）
+  LICENSE               MIT License 完整条款（Copyright (c) 2026 Saradiki）
   Python\python.exe     内置 Python 3.15.3
-  Data\                 用户数据：native-config.json、sessions\、skills\、history.txt
+  Data\                 用户数据：native-config.json、sessions\、skills\、history.txt、eula.json
   Temp\                 运行期临时文件
   Promot\               可编辑提示词：system.md、smart_approval.md、compact.md
 native\qa\
@@ -57,6 +58,8 @@ $env:CMDAGENT_HOME = "G:\2026-12-25-15-16-47\native\qa-test-home"
 说明：
 - `CMDAGENT_HOME` 只改变 `Data`、`Temp`、`Promot` 的位置；内置 Python 仍固定从 `CMDAgent.exe` 同级的 `Python\` 查找。
 - 需要测试"全新安装"时，删除该隔离目录即可；不要直接删除真实 `native\bin\Data`，除非你确定要清空自己的数据。
+- **首次启动 EULA**：全新隔离目录第一次启动会先显示《CMDAgent 最终用户许可协议（EULA 1.0）》，交互终端需输入 `同意` 或 `AGREE` 才会继续（接受记录写入 `Data\eula.json`，之后不再询问；`/clear-data` 或删除该文件可重新测试）。
+- **非交互/自动化测试**：管道、重定向等 stdin 非控制台环境下首次运行不会等待输入，需显式追加 `--accept-eula`（表示已阅读并同意），或在交互终端先接受一次。例如：`echo "/exit" | .\native\bin\CMDAgent.exe --no-bootstrap --accept-eula`。
 - 准备测试真实供应商时，请自行准备可用的 API Key，不要把密钥写入测试报告或截图。
 
 ### 2.3 启动本地 QA 模拟服务（无需真实 API Key）
@@ -99,13 +102,15 @@ QA mock server 已启动：
 - 发送包含 **“过期工具”** 的任务：调用 `mcp__remote__expire`，触发服务端 404，验证客户端自动重新 `initialize` 并重试。
 - 发送包含 **“计算”** 的任务：调用 `run_command` 执行 `python -c "print(40+2)"`，用于验证默认权限下无害 Python 内联计算直接放行（不弹审批，工具结果含 `42`）。
 - 发送包含 **“待审批”** 的任务：调用 `run_command` 执行 `attrib`（不在默认允许列表），用于验证审批面板与 `y/s/a/n`；管道/脚本测试时在下一行输入 `y` 即可。
+- 发送包含 **“cmd原生”** 的任务：模型调用 `run_command(shell="cmd")` 自动执行 `echo CMD-NATIVE-OK`，用于验证原生 CMD 自动编写并执行（预期输出 `CMD-NATIVE-OK`、退出码 0）。
+- 发送包含 **“ps原生”** 的任务：模型调用 `run_command(shell="powershell")` 自动执行 `Write-Output 'PS-NATIVE-OK'`，用于验证原生 Windows PowerShell 自动编写并执行（预期输出 `PS-NATIVE-OK`、退出码 0）。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
 
 ### 2.4 测试记录模板
 
 | 用例编号 | 测试项 | 测试环境/数据 | 步骤摘要 | 实际结果 | 结论（通过/失败/阻塞） | 缺陷编号/备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.1 | 通过 |  |
+| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.2 | 通过 |  |
 
 ---
 
@@ -115,9 +120,9 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.1` |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.2`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
 | SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
-| SMOKE-03 | 启动交互会话，观察欢迎横幅 | 不崩溃；`模型 [mock] mock-chat` 只显示一次供应商前缀，不重复显示 `[mock] [mock]` |
+| SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradiki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
 | SMOKE-05 | 按退格键删除 `c`，按 ↑/↓ 翻历史 | 删除正确；历史命令可回填、光标位置正确 |
 | SMOKE-06 | 输入 `/status` 回车 | 显示会话、模型、权限、工作区、MCP、思考过程、面板设置等，无异常 |
@@ -204,7 +209,7 @@ QA mock server 已启动：
 | PERM-18 | 默认配置下让模型 `write_file` 覆盖/追加工作区已有文件；再用 shell 执行 `echo x > out.txt`、`Set-Content -Path out.txt -Value y` | 均直接执行无需审批；`/undo` 可恢复被覆盖文件；写入工作区外路径仍触发越界授权 |
 | PERM-19 | ask 模式执行 `Get-ChildItem \| ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name`；再执行 `Get-ChildItem \| ForEach-Object { Remove-Item $_.FullName }` | 前两条直接执行不弹审批；含 `Remove-Item` 的脚本块弹出审批 |
 | PERM-20 | 删除工作区文件（`del /q x.txt` 或 `Remove-Item x.txt`）与执行 `git reset --hard` | 仍弹出高危审批；拒绝后文件/仓库未被修改 |
-| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.1 启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
+| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.2（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
 | PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
@@ -317,6 +322,22 @@ QA mock server 已启动：
 | EDGE-10 | `/clear-data` 进行到一半输入 `Ctrl+C` 或关闭窗口 | 数据未被删除；重新启动正常 |
 | EDGE-11 | 同时运行两个 CMDAgent 实例访问同一 `Data`（可选） | 配置保存使用原子替换；若出现配置竞争/覆盖，记录为已知限制；不崩溃、不丢失正在进行的会话文件 |
 
+### 4.11 LIC & NATIVE：版权许可、首次 EULA 与原生 Windows 执行
+
+| 编号 | 步骤 | 期望结果 |
+| --- | --- | --- |
+| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.3.2` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
+| LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradiki` |
+| LIC-03 | 在全新隔离目录首次启动，EULA 界面输入非同意内容（如 `no` 或直接回车） | 提示“未接受 EULA，已退出。”，退出码 3；不生成 `Data\eula.json`，不继续创建配置/进入会话 |
+| LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradiki`；随后正常进入欢迎横幅 |
+| LIC-05 | 已接受后再次启动 | 不再显示 EULA，直接进入欢迎横幅 |
+| LIC-06 | 全新隔离目录用管道首次运行：不带 `--accept-eula` 执行 `echo "/exit" \| CMDAgent.exe --no-bootstrap`；再带 `--accept-eula` 重试 | 不带参数时打印 EULA 与提示并以退出码 3 退出、不挂起；带 `--accept-eula` 时记录接受、提示“已接受 EULA（--accept-eula）”、正常执行并退出 0；之后不带参数再次启动可直接进入 |
+| LIC-07 | 接受 EULA 后执行 `/clear-data` 完成三层核验；重新启动 | `Data\eula.json` 随 Data 清空被删除；重新启动再次要求接受 EULA |
+| LIC-08 | 欢迎横幅、`--help`、`--version` 视觉检查 | 明确显示原生 Win32、原生 C++/Win32 内核、直接调度 CMD / PowerShell、WinHTTP 流式直连、单文件轻量快速，以及 Saradiki 版权与 MIT 许可；不出现虚假“基于 PowerShell 运行时”等表述 |
+| NATIVE-01 | 用真实模型或 mock 让模型执行 CMD 命令（如 `echo hello-cmd`）与 PowerShell 命令（如 `Get-ChildItem \| Select-Object -First 3 Name` 或 `Write-Output "hello-ps"`）；使用 mock 时分别发送 **“cmd原生”**、**“ps原生”** | 模型自行调用 `run_command(shell="cmd"/"powershell")` 并执行，返回 `exit_code: 0` 与对应 stdout（mock 预期分别含 `CMD-NATIVE-OK`、`PS-NATIVE-OK`）；PowerShell 走系统 Windows PowerShell 5.1 绝对路径；无需用户手工复制命令 |
+| NATIVE-02 | 用 `!` 本地直达执行 `!cmd /c ver`、`!powershell -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"`（可选） | 直接由当前控制台执行并返回输出；不经过模型、不触发命令审批 |
+| NATIVE-03 | 启动计时与依赖观察（可选）：在普通机器上连续启动 `--version` 或进入主界面 | 启动迅速、无明显运行时加载延迟；任务管理器/PE 导入表确认原生 exe 仅依赖系统 DLL，不加载 .NET / Node / Python 运行时（内置 Python 仅作为子进程按需调用） |
+
 ---
 
 ## 5. 端到端手工脚本（可直接照着输入）
@@ -378,7 +399,7 @@ y
 
 ## 6. 通过标准与回归要求
 
-- **P0 通过标准**：第 3 节冒烟 10 项 + 第 4 节中 MCP-01/02/08/13/16/17/18/19、PERM-13/14/16/18/20、UI-01/02、AG-04/05/07/08、ENV-01/02/05、DAT-07/08 全部通过。
+- **P0 通过标准**：第 3 节冒烟 10 项 + 第 4 节中 MCP-01/02/08/13/16/17/18/19、PERM-13/14/16/18/20、LIC-01/03/04/06/08、NATIVE-01、UI-01/02、AG-04/05/07/08、ENV-01/02/05、DAT-07/08 全部通过。
 - **不允许的缺陷**：
   - 输入行逐字符换行、按键无响应、向导崩溃；
   - 数据目录被误删（除三层核验通过的 `/clear-data`）；

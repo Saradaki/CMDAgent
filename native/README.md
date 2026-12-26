@@ -2,6 +2,14 @@
 
 Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时依赖，仅使用系统 WinHTTP）。
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
+**作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
+
+## 0.3.2 更新（版权许可、首次启动 EULA 与原生 Windows 能力强化）
+
+- **CMD / PowerShell 自动编写并执行**：模型通过 `run_command` 工具直接写 CMD 或 Windows PowerShell 命令并自行执行，强制指定 `shell: "cmd"` 或 `shell: "powershell"`（PowerShell 5.1 绝对路径），实时返回退出码、stdout、stderr、耗时；支持超时、Ctrl+C 立即取消、工作区边界与风险权限检查。用户也可用 `!<命令>` 本地直达执行。本程序本身是原生 C++/Win32 可执行文件，直接运行在 Windows Terminal / PowerShell / CMD 控制台里（双击时由轻量 PowerShell 窗口承载），不依赖 .NET / Node / Python 运行时，HTTP 通过系统 WinHTTP 直连；系统提示词明确要求查询 Windows 状态或执行系统操作时直接写 CMD / PowerShell，不绕道 Python。
+- **原生 Windows 特性展示**：欢迎横幅新增“内核：原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”说明，`--help` 与 `--version` 标明原生 Win32、作者与 MIT 许可。
+- **版权与 MIT 许可证**：新增 `LICENSE`（软件目录、`native\` 与仓库根目录各一份），版权署名 **Saradiki**；`--version`、`--help`、欢迎横幅、README 与 EULA 均包含版权声明。
+- **首次启动 EULA**：首次运行显示《CMDAgent 最终用户许可协议（EULA 1.0）》，须输入“同意”或 `AGREE` 接受（交互终端）；接受记录保存在 `Data\eula.json`，`/clear-data` 清空用户数据后会重新要求接受。EULA 包含三项声明：① 使用用途不得违反中华人民共和国法律及所在地法律法规；② 用户知道本软件是个人开源玩具，不能替代成熟的 CLI Agent；③ 用户因自身不当操作导致的误操作/数据损失，或 API Key 泄露、账号损失与费用，均与作者 Saradiki 无关，由用户自行承担。非交互/自动化首次运行需显式传入 `--accept-eula`（表示已阅读并同意）或先在交互终端接受一次；未接受会打印协议并以退出码 3 退出。
 
 ## 0.3.1 更新（正式 QA 前的权限体验修正）
 
@@ -95,6 +103,7 @@ CMDAgent skills | check | window   其它子命令
 
 | 选项 | 说明 |
 | --- | --- |
+| `--accept-eula` | 首次非交互运行使用：表示已阅读并同意 EULA（交互终端首次启动会展示协议并要求输入“同意”/`AGREE`） |
 | `--config <文件>` | 指定配置文件（默认 `<软件目录>\Data\native-config.json`） |
 | `--mode <ask\|smart\|full>` | 权限模式（默认取配置 `permissions.mode`，缺省为 `ask`） |
 | `--yolo` | 等同 `--mode full`，跳过所有审批 |
@@ -330,8 +339,9 @@ MCP 服务支持两种传输：
 
 ```text
 CMDAgent.exe
+LICENSE                 MIT License 完整条款（Copyright (c) 2026 Saradiki）
 Python\python.exe      Python 3.15.3（32 位，pip 可用）
-Data\                  配置、会话、Skill、输入历史（用户数据）
+Data\                  配置、会话、Skill、输入历史、EULA 接受记录（用户数据）
 Temp\                  运行期临时文件
 Promot\                可编辑提示词模板
 ```
@@ -343,4 +353,10 @@ Promot\                可编辑提示词模板
 - 自检：`CMDAgent doctor` 会输出系统版本（`RtlGetVersion` 实测，不依赖 manifest；Build ≥ 22000 显示为 Windows 11，其余 Windows 10 显示为 Windows 10，低于 Windows 10 会明确告警）、终端 VT/纯文本状态、控制台代码页、程序位数、内置 Python 版本/位数、配置路径、工作区、Skill、会话/临时/提示词目录、MCP 与逐供应商 API 连通性。为适应离线或受限网络环境，未配置 API Key 的远程供应商会跳过连通性测试，实际测试每个供应商最多等待 10 秒且不重试。
 - 测试：`cmdagent_native_tests.exe` 覆盖配置/多供应商、权限/智能审批、工具循环与取消后的历史完整性、命令执行（含内置 Python PATH/PowerShell 探测）、会话/数据布局、`http_url_encode`、异步 WinHTTP GET/POST/chunked SSE/大小上限/取消（本地回环服务器实测取消在 ~0.3 秒返回）、MCP Streamable HTTP（初始化、会话头、自定义头、SSE、404 重连、DELETE 清理、配置校验）以及提示词与内置运行时路径检查。
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移与 `clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移、EULA 三项声明与 `Data\eula.json` 接受/清除、`clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
+
+## 版权与许可
+
+Copyright (c) 2026 Saradiki 版权所有。
+
+本项目采用 **MIT License** 开源许可：允许使用、复制、修改、合并、发布、分发、再许可及销售软件副本，但须保留版权声明与许可声明；软件按“现状（AS IS）”提供，不附带任何明示或暗示担保。完整条款见随软件分发的 `LICENSE` 文件。使用本软件即表示您已阅读并同意首次启动展示的 EULA 三项声明；如不同意，请停止使用并删除本软件。

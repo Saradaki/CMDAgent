@@ -937,6 +937,24 @@ void test_app_layout(const fs::path& base) {
     migrate_legacy_layout(legacy2);
     check(read_text_file(legacy2 / L"Data" / L"native-config.json") == "new", "迁移不覆盖 Data 中已有的新配置");
 
+    // 首次运行 EULA 与版权声明。
+    check(copyright_notice().find("Saradiki") != std::string::npos && copyright_notice().find("MIT") != std::string::npos,
+          "版权声明包含作者 Saradiki 与 MIT License");
+    const std::string eula = eula_text();
+    check(eula.find("中华人民共和国法律") != std::string::npos && eula.find("不得违反") != std::string::npos,
+          "EULA 第一条：使用用途不得违反中国法律和所在地法律");
+    check(eula.find("不能替代成熟的 CLI Agent") != std::string::npos,
+          "EULA 第二条：明确本工具是玩具不能替代成熟 CLI Agent");
+    check(eula.find("API Key") != std::string::npos && eula.find("与作者 Saradiki 无关") != std::string::npos &&
+          eula.find("误操作") != std::string::npos, "EULA 第三条：不当操作、误操作和 API Key 泄露与作者无关");
+    check(!is_eula_accepted(), "首次运行默认尚未接受 EULA");
+    check(record_eula_accepted() && is_eula_accepted() && fs::is_regular_file(eula_record_path()),
+          "接受 EULA 后写入 Data\\eula.json 并识别为已接受");
+    const json eula_record = json::parse(read_text_file(eula_record_path()));
+    check(eula_record.value("version", 0) >= kEulaVersion && eula_record.value("accepted", false) &&
+          eula_record.value("license", "") == "MIT" && eula_record.value("copyright", "").find("Saradiki") != std::string::npos,
+          "EULA 接受记录包含版本、MIT 许可与作者版权");
+
     // 清空用户数据：删除 Data 与 Temp 中的全部内容和子目录，并保留空的 Data/Temp 目录。
     const fs::path probe = create_temp_file(L"wipe");
     write_text_file(probe, "temporary");
@@ -945,8 +963,9 @@ void test_app_layout(const fs::path& base) {
     clear_user_data();
     check(fs::is_directory(app_data_directory()) && count_files(app_data_directory()) == 0 &&
           !fs::exists(app_data_directory() / L"sessions") && !fs::exists(app_data_directory() / L"native-config.json") &&
+          !is_eula_accepted() && !fs::exists(eula_record_path()) &&
           fs::is_directory(app_temp_directory()) && count_files(app_temp_directory()) == 0,
-          "clear_user_data 清空 Data 与 Temp 全部内容并保留空目录");
+          "clear_user_data 清空 Data 与 Temp 全部内容（含 EULA 接受记录）并保留空目录");
 
     set_env(L"CMDAGENT_HOME", previous_home);
     set_env(L"CMDAGENT_NATIVE_CONFIG", previous_config);
@@ -1657,6 +1676,8 @@ void test_prompts_and_runtime() {
           "默认系统提示词要求除表格外用纯文本加换行，不使用 Markdown");
     check(prompt.find("Python 使用策略") != std::string::npos && prompt.find("不要为了简单读写文件") != std::string::npos,
           "默认系统提示词限制过度依赖 Python");
+    check(prompt.find("原生 Windows Agent") != std::string::npos && prompt.find("直接调度系统 CMD 与 Windows PowerShell") != std::string::npos,
+          "默认系统提示词引导直接编写并执行 CMD / PowerShell 命令，发挥原生 Windows 优势");
     const std::string rendered = render_prompt_variables(prompt, {{"PYTHON", "C:\\App\\Python\\python.exe"}, {"DATE", "2026-12-26"}});
     check(rendered.find("{{PYTHON}}") == std::string::npos && rendered.find("C:\\App\\Python\\python.exe") != std::string::npos,
           "提示词变量渲染替换 {{PYTHON}}");

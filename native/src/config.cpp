@@ -1,4 +1,5 @@
 #include "cmdagent/config.hpp"
+#include <ctime>
 
 namespace cmdagent {
 namespace {
@@ -975,6 +976,68 @@ fs::path bundled_python_executable() {
 bool bundled_python_available() {
     std::error_code error;
     return fs::is_regular_file(bundled_python_executable(), error);
+}
+
+fs::path eula_record_path() {
+    return app_data_directory() / L"eula.json";
+}
+
+std::string copyright_notice() {
+    return "Copyright (c) 2026 Saradiki 版权所有 · MIT License";
+}
+
+std::string eula_text() {
+    return
+        "CMDAgent 最终用户许可协议（EULA 1.0）\n"
+        "Copyright (c) 2026 Saradiki 版权所有。本软件以 MIT License 开源发布。\n"
+        "\n"
+        "欢迎使用 CMDAgent。首次使用前，请完整阅读并确认以下三项声明：\n"
+        "\n"
+        "1. 合法使用：我承诺使用本软件的全部用途不得违反中华人民共和国法律以及我所在地的法律法规；"
+        "不得利用本软件从事危害国家安全、侵犯他人合法权益、破坏计算机信息系统或其他违法活动。\n"
+        "2. 工具定位：我知道并理解 CMDAgent 是作者个人开发的开源实验性工具（“玩具”），"
+        "不能替代成熟的 CLI Agent，作者不对其生产环境适用性、稳定性、准确性或特定用途作任何担保。\n"
+        "3. 责任自负：我知道并理解，因我自身不当操作（包括但不限于错误指令、选择完全权限模式、"
+        "文件覆盖或删除等）导致的误操作或数据损失，以及因我保管不当或第三方原因造成的 API Key 泄露、"
+        "账号损失或 API 费用，均与作者 Saradiki 无关，由我自行承担责任。\n"
+        "\n"
+        "本软件按 MIT License “按现状（AS IS）”提供，不附带任何明示或暗示担保；完整条款见软件目录 LICENSE 文件。\n"
+        "输入“同意”或“AGREE”即表示我已阅读、理解并接受上述全部条款；输入其他内容将退出。\n";
+}
+
+bool is_eula_accepted() {
+    std::error_code error;
+    const fs::path record_path = eula_record_path();
+    if (!fs::is_regular_file(record_path, error)) return false;
+    try {
+        const json record = json::parse(read_text_file(record_path));
+        return record.is_object() && record.value("accepted", false) && record.value("version", 0) >= kEulaVersion;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool record_eula_accepted() {
+    try {
+        std::error_code error;
+        fs::create_directories(app_data_directory(), error);
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char buffer[32] = {};
+        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
+        const json record = {
+            {"version", kEulaVersion},
+            {"accepted", true},
+            {"accepted_at", buffer},
+            {"license", "MIT"},
+            {"copyright", "Copyright (c) 2026 Saradiki"}
+        };
+        write_text_file(eula_record_path(), record.dump(2) + "\n");
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void clear_user_data() {

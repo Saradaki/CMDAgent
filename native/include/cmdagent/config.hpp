@@ -203,6 +203,13 @@ fs::path bundled_python_executable();
 bool bundled_python_available();
 // 清空所有用户数据：删除 Data 与 Temp 目录下的全部内容并重建空的 Data/Temp 目录。失败时抛出 AgentError。
 void clear_user_data();
+// 最终用户许可协议（EULA）与版权信息：首次运行需阅读并同意三项声明，接受记录保存在 <Data>\eula.json。
+constexpr int kEulaVersion = 1;
+fs::path eula_record_path();
+bool is_eula_accepted();
+bool record_eula_accepted();
+std::string eula_text();
+std::string copyright_notice();
 // 在 Temp 目录中创建一个唯一的空临时文件并返回路径（目录不存在时自动创建）。
 fs::path create_temp_file(const std::wstring& prefix);
 // 把旧版布局（主目录下直接的 native-config.json / sessions / native-config.json.bak*）迁入 Data 目录。
