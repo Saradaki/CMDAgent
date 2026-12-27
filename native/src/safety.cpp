@@ -51,7 +51,10 @@ const std::set<std::string>& shell_executables() {
     return values;
 }
 bool has_unresolved_dynamic_path(const std::string& token) {
-    return token.find('%') != std::string::npos || lower_ascii(token).find("$env:") != std::string::npos || token.find("$(") != std::string::npos;
+    const std::string lower = lower_ascii(token);
+    return token.find('%') != std::string::npos || lower.find("$env:") != std::string::npos ||
+        lower.find("${env:") != std::string::npos || token.find("$(") != std::string::npos ||
+        token.find('$') != std::string::npos || token.find('`') != std::string::npos;
 }
 
 // 检查 PowerShell 脚本块 { ... } 是否只包含安全表达式（属性访问、算术、比较、格式化）。
@@ -147,38 +150,95 @@ bool contains_risky_script_block(const std::string& command) {
     }
     return false;
 }
-bool looks_like_path(const std::string& token, const std::string& executable, bool redirection_target) {
-    if (redirection_target) return true;
+bool looks_like_path_shape(const std::string& token) {
+    if (token.empty()) return false;
+    if (token == "." || token == "..") return true;
     if (token.size() >= 3 && std::isalpha(static_cast<unsigned char>(token[0])) && token[1] == ':' && (token[2] == '\\' || token[2] == '/')) return true;
     if (token.starts_with("\\\\")) return true;
     if (token.starts_with("~") || token.starts_with(".\\") || token.starts_with("./") || token.starts_with("..\\") || token.starts_with("../")) return true;
     if (token.find('\\') != std::string::npos || token.find('/') != std::string::npos) return true;
+    return false;
+}
+bool looks_like_path(const std::string& token, const std::string& executable, bool redirection_target) {
+    if (redirection_target) return true;
+    if (looks_like_path_shape(token)) return true;
     return file_commands().contains(executable) && !token.starts_with("-") && !token.starts_with("/");
+}
+bool option_suggests_path(const std::string& flag) {
+    const std::string lower = lower_ascii(flag);
+    if (lower == "-o" || lower == "--out") return true;
+    static const std::vector<std::string> keywords = {
+        "path", "file", "output", "outfile", "destination", "directory", "source", "target", "dest", "data"
+    };
+    for (const std::string& keyword : keywords) {
+        if (lower.find(keyword) != std::string::npos) return true;
+    }
+    return false;
+}
+std::string option_flag_access(const std::string& executable, const std::string& flag) {
+    const std::string lower = lower_ascii(flag);
+    if (lower.empty()) return "";
+    if (executable == "tar" || executable == "tar.exe" || executable == "bsdtar" || executable == "bsdtar.exe") {
+        if (flag == "-C" || lower == "--directory") return "write";
+    }
+    if (lower.find("output") != std::string::npos || lower.find("outfile") != std::string::npos ||
+        lower.find("destination") != std::string::npos || lower == "-o" ||
+        lower.find("directory") != std::string::npos) {
+        return "write";
+    }
+    if (lower == "-d" || lower.find("--data") == 0 || lower == "-f" || lower == "--form" || lower == "--form-string") return "read";
+    return "";
+}
+enum class ProviderKind { none, environment, other };
+ProviderKind provider_kind(const std::string& value) {
+    const std::string lower = lower_ascii(trim(value));
+    static const std::vector<std::string> env_prefixes = {"env:", "environment:"};
+    for (const std::string& prefix : env_prefixes) {
+        if (lower.starts_with(prefix)) return ProviderKind::environment;
+    }
+    static const std::vector<std::string> other_prefixes = {
+        "hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "registry::", "cert:", "wsman:", "variable:",
+        "function:", "alias:", "filesystem::"
+    };
+    for (const std::string& prefix : other_prefixes) {
+        if (lower.starts_with(prefix)) return ProviderKind::other;
+    }
+    return ProviderKind::none;
 }
 std::string expand_path_variables(const std::string& token) {
     std::wstring wide = wide_from_utf8(token);
-    std::wregex pattern(L"\\$env:([A-Za-z_][A-Za-z0-9_]*)", std::regex_constants::icase);
-    std::wstring result;
-    auto begin = std::wsregex_iterator(wide.begin(), wide.end(), pattern);
-    auto end = std::wsregex_iterator();
-    if (begin == end) {
-        wchar_t buffer[32768] = {};
-        const DWORD length = ExpandEnvironmentStringsW(wide.c_str(), buffer, 32768);
-        if (length > 0 && length < 32768) result.assign(buffer, length - 1);
-        else result = wide;
-    } else {
+    const wchar_t* user_profile = _wgetenv(L"USERPROFILE");
+    const std::wstring home = user_profile ? std::wstring(user_profile) : std::wstring();
+    auto replace_environment_pattern = [](const std::wstring& input, const std::wregex& pattern) {
+        std::wstring result;
+        auto begin = std::wsregex_iterator(input.begin(), input.end(), pattern);
+        auto end = std::wsregex_iterator();
+        if (begin == end) return input;
         auto previous = begin;
         for (auto it = begin; it != end; ++it) {
             result += it->prefix().str();
-            const wchar_t* value = _wgetenv(it->str(1).c_str());
+            const wchar_t* value = _wgetenv((*it)[1].str().c_str());
             result += value ? value : it->str();
             previous = it;
         }
         result += previous->suffix().str();
-        wchar_t buffer[32768] = {};
-        const DWORD length = ExpandEnvironmentStringsW(result.c_str(), buffer, 32768);
-        if (length > 0 && length < 32768) result.assign(buffer, length - 1);
+        return result;
+    };
+    const auto flags = std::regex_constants::icase;
+    wide = replace_environment_pattern(wide, std::wregex(L"\\$\\{env:([A-Za-z_][A-Za-z0-9_]*)\\}", flags));
+    wide = replace_environment_pattern(wide, std::wregex(L"\\$env:([A-Za-z_][A-Za-z0-9_]*)", flags));
+    wide = std::regex_replace(wide, std::wregex(L"\\$\\{PWD\\}", flags), L".");
+    wide = std::regex_replace(wide, std::wregex(L"\\$PWD(?![A-Za-z0-9_])", flags), L".");
+    if (!home.empty()) {
+        wide = std::regex_replace(wide, std::wregex(L"\\$\\{HOME\\}", flags), home);
+        wide = std::regex_replace(wide, std::wregex(L"\\$HOME(?![A-Za-z0-9_])", flags), home);
+        if (!wide.empty() && wide[0] == L'~' && (wide.size() == 1 || wide[1] == L'\\' || wide[1] == L'/')) {
+            wide = home + wide.substr(1);
+        }
     }
+    wchar_t buffer[32768] = {};
+    const DWORD length = ExpandEnvironmentStringsW(wide.c_str(), buffer, 32768);
+    std::wstring result = (length > 0 && length < 32768) ? std::wstring(buffer, length - 1) : wide;
     return utf8_from_wide(result);
 }
 void add_risk(std::vector<Risk>& risks, const char* category, const char* title, const char* detail, bool routine = false) {
@@ -257,24 +317,24 @@ bool is_harmless_python_inline(const std::string& raw_code) {
     if (code.empty()) return true;
 
     static const std::set<std::string> banned_identifiers = {
-        "os", "pathlib", "shutil", "subprocess", "socket", "ssl", "urllib", "http", "requests", "httpx",
+        "os", "sys", "pathlib", "shutil", "subprocess", "socket", "ssl", "urllib", "http", "requests", "httpx",
         "ftplib", "smtplib", "poplib", "imaplib", "ctypes", "winreg", "win32", "win32api", "win32con",
         "msvcrt", "multiprocessing", "threading", "asyncio", "psutil", "pip", "ensurepip", "venv",
         "virtualenv", "tempfile", "glob", "pickle", "marshal", "shelve", "dbm", "sqlite3", "webbrowser",
         "tkinter", "pty", "fcntl", "signal", "resource", "mmap", "builtins", "importlib", "runpy",
         "compileall", "dis", "inspect", "gc", "atexit", "open", "eval", "exec", "compile", "getattr",
         "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint", "execfile", "system",
-        "popen", "spawn", "fork", "rmtree", "write_text", "write_bytes", "symlink", "link"
+        "popen", "spawn", "fork", "rmtree", "write_text", "write_bytes", "symlink", "link",
+        "attrgetter", "methodcaller", "fileio", "format", "format_map"
     };
     static const std::set<std::string> allowed_modules = {
-        "math", "cmath", "statistics", "decimal", "fractions", "random", "itertools", "functools", "operator",
+        "math", "cmath", "statistics", "decimal", "fractions", "random", "itertools", "functools",
         "collections", "heapq", "bisect", "array", "datetime", "time", "zoneinfo", "calendar", "re", "json",
-        "csv", "string", "textwrap", "unicodedata", "base64", "binascii", "hashlib", "hmac", "secrets",
-        "uuid", "struct", "enum", "dataclasses", "typing", "copy", "pprint", "difflib", "numbers", "sys",
-        "io", "platform"
+        "csv", "unicodedata", "base64", "binascii", "hashlib", "hmac", "secrets",
+        "uuid", "struct", "enum", "dataclasses", "typing", "copy", "pprint", "difflib", "numbers"
     };
 
-    // 扫描标识符：禁止危险模块名/内建函数与任何双下划线属性（避免 __import__、__builtins__ 等绕过）。
+    // 扫描标识符：禁止危险模块名/内建函数与任何下划线开头的内部属性（避免 __import__ 以及 _os/_sys 等别名绕过）。
     for (std::size_t index = 0; index < code.size();) {
         const unsigned char ch = static_cast<unsigned char>(code[index]);
         if (std::isalpha(ch) || ch == '_') {
@@ -285,7 +345,7 @@ bool is_harmless_python_inline(const std::string& raw_code) {
                 ++index;
             }
             const std::string lower = lower_ascii(code.substr(start, index - start));
-            if (lower.starts_with("__") || banned_identifiers.contains(lower)) return false;
+            if (lower.starts_with("_") || banned_identifiers.contains(lower)) return false;
         } else {
             ++index;
         }
@@ -343,6 +403,203 @@ bool is_harmless_python_inline(const std::string& raw_code) {
     return true;
 }
 
+void append_issue(std::vector<ValidationIssue>& issues, ValidationIssue issue) {
+    for (const ValidationIssue& existing : issues) {
+        if (existing.kind == issue.kind && existing.path == issue.path && existing.access == issue.access) return;
+    }
+    issues.push_back(std::move(issue));
+}
+
+void append_inline_code_issues(const std::string& executable, const std::vector<std::string>& tokens, bool allow_inline_code, std::vector<ValidationIssue>& issues) {
+    if (allow_inline_code) return;
+    bool harmless_python = false;
+    if (is_python_executable(executable)) {
+        const std::set<std::string> python_options = {"-c", "--command"};
+        harmless_python = is_harmless_python_inline(extract_inline_code(tokens, python_options));
+    }
+    if (harmless_python) return;
+    static const std::map<std::string, std::set<std::string>> inline_options = {
+        {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
+        {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
+    };
+    const auto found = inline_options.find(executable);
+    if (found == inline_options.end()) return;
+    for (std::size_t index = 1; index < tokens.size(); ++index) {
+        const std::string lowered = lower_ascii(tokens[index]);
+        if (found->second.contains(lowered)) {
+            ValidationIssue issue;
+            issue.kind = "inline_code";
+            issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
+            append_issue(issues, std::move(issue));
+            return;
+        }
+        for (const std::string& option : found->second) {
+            if (option.size() > 1 && lowered.starts_with(option) && lowered.size() > option.size()) {
+                ValidationIssue issue;
+                issue.kind = "inline_code";
+                issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
+                append_issue(issues, std::move(issue));
+                return;
+            }
+        }
+    }
+}
+
+void scan_environment_access(const std::string& command, const std::string& shell, std::vector<ValidationIssue>& issues) {
+    auto add = [&](const std::string& message) {
+        ValidationIssue issue;
+        issue.kind = "environment_access";
+        issue.message = message;
+        append_issue(issues, std::move(issue));
+    };
+    if (shell == "powershell") {
+        std::string masked = command;
+        bool in_single = false;
+        bool in_double = false;
+        for (std::size_t index = 0; index < command.size(); ++index) {
+            const char c = command[index];
+            if (in_single) {
+                masked[index] = ' ';
+                if (c == '\'') {
+                    if (index + 1 < command.size() && command[index + 1] == '\'') {
+                        masked[++index] = ' ';
+                    } else {
+                        in_single = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '`' && index + 1 < command.size()) {
+                masked[index] = ' ';
+                masked[++index] = ' ';
+                continue;
+            }
+            if (!in_double && c == '\'') {
+                in_single = true;
+                masked[index] = ' ';
+                continue;
+            }
+            if (c == '"') in_double = !in_double;
+        }
+        const std::string lower = lower_ascii(masked);
+        if (lower.find("$env:") != std::string::npos || lower.find("${env:") != std::string::npos) {
+            add("检测到读取 PowerShell 环境变量（$env:），需要确认");
+        }
+        if (lower.find("getenvironmentvariable") != std::string::npos) {
+            add("检测到读取 .NET 环境变量 API，需要确认");
+        }
+    } else if (shell == "cmd") {
+        for (std::size_t index = 0; index < command.size(); ++index) {
+            if (command[index] != '%') continue;
+            std::size_t cursor = index + 1;
+            if (cursor >= command.size()) break;
+            const unsigned char first = static_cast<unsigned char>(command[cursor]);
+            if (!std::isalpha(first) && command[cursor] != '_') continue;
+            ++cursor;
+            while (cursor < command.size()) {
+                const unsigned char next = static_cast<unsigned char>(command[cursor]);
+                if (!std::isalnum(next) && command[cursor] != '_') break;
+                ++cursor;
+            }
+            if (cursor < command.size() && command[cursor] == '%' && cursor > index + 1) {
+                add("检测到读取 CMD 环境变量（%VAR%），需要确认");
+                break;
+            }
+        }
+    }
+}
+
+struct EmbeddedGroup {
+    std::string body;
+    bool strict = false;
+};
+
+std::size_t find_matching_paren(const std::string& text, std::size_t open_index) {
+    int depth = 0;
+    char quote = 0;
+    bool escaped = false;
+    for (std::size_t index = open_index; index < text.size(); ++index) {
+        const char c = text[index];
+        if (escaped) { escaped = false; continue; }
+        if (quote) {
+            if (c == quote) {
+                if (quote == '\'' && index + 1 < text.size() && text[index + 1] == '\'') {
+                    ++index;
+                    continue;
+                }
+                quote = 0;
+            } else if (c == '`' && quote == '"') {
+                escaped = true;
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') { quote = c; continue; }
+        if (c == '(') ++depth;
+        else if (c == ')') {
+            --depth;
+            if (depth == 0) return index;
+        }
+    }
+    return std::string::npos;
+}
+
+bool starts_with_dangerous_command(const std::string& body) {
+    const std::vector<std::string> tokens = tokenize(trim(body));
+    if (tokens.empty()) return false;
+    std::size_t head = 0;
+    if (tokens.size() >= 3 && tokens[1] == "=" && tokens[0].starts_with("$")) head = 2;
+    const std::string executable = canonical_executable(tokens[head]);
+    return write_commands().contains(executable) || system_commands().contains(executable) || shell_executables().contains(executable);
+}
+
+std::vector<EmbeddedGroup> extract_powershell_embedded(const std::string& command) {
+    std::vector<EmbeddedGroup> groups;
+    bool in_single = false;
+    bool in_double = false;
+    for (std::size_t index = 0; index < command.size(); ++index) {
+        const char c = command[index];
+        if (in_single) {
+            if (c == '\'') {
+                if (index + 1 < command.size() && command[index + 1] == '\'') ++index;
+                else in_single = false;
+            }
+            continue;
+        }
+        if (c == '`' && index + 1 < command.size()) {
+            ++index;
+            continue;
+        }
+        if (!in_double && c == '\'') {
+            in_single = true;
+            continue;
+        }
+        if (c == '"') {
+            in_double = !in_double;
+            continue;
+        }
+        if (c == '$' && index + 1 < command.size() && command[index + 1] == '(') {
+            const std::size_t close = find_matching_paren(command, index + 1);
+            if (close == std::string::npos) {
+                groups.push_back({command.substr(index + 2), true});
+                break;
+            }
+            groups.push_back({command.substr(index + 2, close - (index + 2)), true});
+            index = close;
+            continue;
+        }
+        if (c == '(' && !in_double) {
+            const std::size_t close = find_matching_paren(command, index);
+            if (close != std::string::npos) {
+                const std::string body = command.substr(index + 1, close - index - 1);
+                if (starts_with_dangerous_command(body)) groups.push_back({body, false});
+                index = close;
+                continue;
+            }
+        }
+    }
+    return groups;
+}
+
 } // namespace
 
 CommandValidator::CommandValidator(const CommandPolicy& policy, const WorkspaceManager& workspace, const PermissionManager& permissions)
@@ -360,17 +617,13 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
     ValidationResult result;
     if (permissions_.is_full()) return result;
 
+    scan_environment_access(command, shell, result.issues);
     const bool script_block = !policy_.allow_script_blocks && contains_risky_script_block(command);
     const std::vector<std::string> segments = split_command_chains(command, shell);
     if (segments.empty() || std::any_of(segments.begin(), segments.end(), [](const std::string& item) { return trim(item).empty(); })) {
         throw PermissionDenied("命令包含空的连接段，已拒绝执行。");
     }
-    auto add_issue = [&](ValidationIssue issue) {
-        for (const ValidationIssue& existing : result.issues) {
-            if (existing.kind == issue.kind && existing.path == issue.path && existing.access == issue.access) return;
-        }
-        result.issues.push_back(std::move(issue));
-    };
+    auto add_issue = [&](ValidationIssue issue) { append_issue(result.issues, std::move(issue)); };
     bool first_segment = true;
     for (const std::string& segment : segments) {
         const std::vector<std::string> tokens = tokenize(segment);
@@ -383,9 +636,15 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
             result.primary_executable = executable;
             first_segment = false;
         }
+        if (shell == "cmd" && (executable == "set" || executable == "set.exe")) {
+            ValidationIssue issue;
+            issue.kind = "environment_access";
+            issue.message = "检测到 set 命令，可能读取 CMD 环境变量，需要确认";
+            add_issue(std::move(issue));
+        }
         const bool ruled = permissions_.command_rule_matches(executable);
         if (ruled) {
-            // 用户已选择「始终允许」该程序：跳过程序级检查与风险确认，但仍执行路径边界检查。
+            // 用户已选择「始终允许」该程序：跳过程序级白名单检查，但仍执行高风险分类、路径与环境变量边界检查。
         } else {
             result.has_unruled_segments = true;
             if (script_block) {
@@ -415,38 +674,13 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
                 issue.message = "命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
                 add_issue(std::move(issue));
             }
-            if (!policy_.allow_inline_code) {
-                bool harmless_python = false;
-                if (is_python_executable(executable)) {
-                    const std::set<std::string> python_options = {"-c", "--command"};
-                    harmless_python = is_harmless_python_inline(extract_inline_code(tokens, python_options));
-                }
-                if (!harmless_python) {
-                    static const std::map<std::string, std::set<std::string>> inline_options = {
-                        {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
-                        {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
-                    };
-                    const auto found = inline_options.find(executable);
-                    if (found != inline_options.end() && std::any_of(tokens.begin() + 1, tokens.end(), [&](const std::string& token) {
-                            const std::string lowered = lower_ascii(token);
-                            if (found->second.contains(lowered)) return true;
-                            for (const std::string& option : found->second) {
-                                if (option.size() > 1 && lowered.starts_with(option) && lowered.size() > option.size()) return true;
-                            }
-                            return false;
-                        })) {
-                        ValidationIssue issue;
-                        issue.kind = "inline_code";
-                        issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
-                        add_issue(std::move(issue));
-                    }
-                }
-            }
-            const auto command_risks = classify_risks(executable, segment, tokens);
-            result.risks.insert(result.risks.end(), command_risks.begin(), command_risks.end());
+            append_inline_code_issues(executable, tokens, policy_.allow_inline_code, result.issues);
         }
+        const auto command_risks = classify_risks(executable, segment, tokens);
+        result.risks.insert(result.risks.end(), command_risks.begin(), command_risks.end());
         if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues);
     }
+    if (shell == "powershell") validate_embedded_commands(command, cwd, 1, result);
     std::vector<Risk> unique;
     std::set<std::pair<std::string, std::string>> seen;
     for (Risk risk : result.risks) {
@@ -458,13 +692,64 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
 }
 
 void CommandValidator::validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues) const {
-    auto add_issue = [&](ValidationIssue issue) {
-        for (const ValidationIssue& existing : issues) {
-            if (existing.kind == issue.kind && existing.path == issue.path && existing.access == issue.access) return;
-        }
-        issues.push_back(std::move(issue));
+    auto add_issue = [&](ValidationIssue issue) { append_issue(issues, std::move(issue)); };
+    struct PathCandidate {
+        std::string value;
+        std::string access;
+        bool check_as_path = false;
     };
+    auto check_candidate = [&](const std::string& raw_token, const PathCandidate& candidate) {
+        if (candidate.value.empty()) return;
+        const ProviderKind provider = provider_kind(candidate.value);
+        if (provider == ProviderKind::environment) {
+            ValidationIssue issue;
+            issue.kind = "environment_access";
+            issue.message = "检测到读取环境变量 [" + raw_token + "]，需要确认";
+            add_issue(std::move(issue));
+            return;
+        }
+        if (provider == ProviderKind::other) {
+            ValidationIssue issue;
+            issue.kind = "provider_path";
+            issue.message = "检测到 PowerShell Provider 路径 [" + raw_token + "]，需要确认";
+            add_issue(std::move(issue));
+            return;
+        }
+        if (!candidate.check_as_path) return;
+        if (candidate.value.find("://") != std::string::npos) return;
+        const std::string expanded = expand_path_variables(candidate.value);
+        if (has_unresolved_dynamic_path(expanded)) {
+            ValidationIssue issue;
+            issue.kind = "dynamic_path";
+            issue.message = "无法静态确认动态路径 [" + raw_token + "]";
+            add_issue(std::move(issue));
+            return;
+        }
+        const std::string required = !candidate.access.empty()
+            ? candidate.access
+            : (write_commands().contains(executable) ? "write" : "read");
+        const fs::path resolved = workspace_.resolve(expanded, cwd);
+        const PathCheck check = workspace_.check_path(resolved, required, cwd);
+        if (check.allowed || permissions_.path_allowed(resolved, required)) return;
+        fs::path rule_dir;
+        if (check.root_denied && !check.matched_root.empty()) rule_dir = check.matched_root;
+        else if (fs::is_directory(resolved)) rule_dir = resolved;
+        else rule_dir = resolved.parent_path().empty() ? resolved : resolved.parent_path();
+        ValidationIssue issue;
+        issue.kind = "path";
+        issue.path = path_text(resolved);
+        issue.access = required;
+        issue.rule_dir = path_text(rule_dir);
+        issue.root_denied = check.root_denied;
+        issue.matched_root = check.root_denied ? path_text(check.matched_root) : "";
+        issue.message = check.root_denied
+            ? "工作区 [" + path_text(check.matched_root) + "] 不允许" + access_label(required) + "：" + path_text(resolved)
+            : "路径超出已授权工作区：" + path_text(resolved);
+        add_issue(std::move(issue));
+    };
+
     std::string redirection_access;
+    std::string pending_access;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const std::string& token = tokens[index];
         bool redirection_target = false;
@@ -478,36 +763,131 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
         }
         if (index == 0) continue;
         if (token.size() >= 2 && token.front() == '&' && std::all_of(token.begin() + 1, token.end(), [](unsigned char c) { return std::isdigit(c); })) continue;
-        if (!redirection_target && (token.starts_with("-") || token.starts_with("/"))) continue;
-        if (token.find("://") != std::string::npos) continue;
-        const std::string expanded = expand_path_variables(token);
-        if (!looks_like_path(expanded, executable, redirection_target)) continue;
-        if (has_unresolved_dynamic_path(expanded)) {
+
+        if (redirection_target) {
+            check_candidate(token, {token, access, true});
+            continue;
+        }
+        if (token.starts_with("-")) {
+            const std::size_t separator = token.find_first_of("=:");
+            if (separator != std::string::npos && separator + 1 < token.size()) {
+                const std::string flag = token.substr(0, separator);
+                std::string value = token.substr(separator + 1);
+                std::string hint = option_flag_access(executable, flag);
+                if (value.starts_with("@")) {
+                    value.erase(0, 1);
+                    if (hint.empty()) hint = "read";
+                }
+                const bool check_as_path = looks_like_path_shape(value) || option_suggests_path(flag) || !value.empty() && value.find("://") == std::string::npos && !value.empty() && token.find("=@") != std::string::npos;
+                check_candidate(token, {value, hint, check_as_path});
+            } else {
+                const std::string hint = option_flag_access(executable, token);
+                if (!hint.empty()) pending_access = hint;
+            }
+            continue;
+        }
+        if (token.starts_with("/")) continue;
+
+        std::string value = token;
+        std::string hint = pending_access;
+        const bool had_pending = !pending_access.empty();
+        pending_access.clear();
+        bool check_as_path = false;
+        bool force_path = had_pending;
+        const std::size_t equals = value.find('=');
+        if (equals != std::string::npos && equals > 0 && equals + 1 < value.size()) {
+            const std::string left = lower_ascii(value.substr(0, equals));
+            std::string right = value.substr(equals + 1);
+            const bool right_at = right.starts_with("@");
+            if (right_at) right.erase(0, 1);
+            const bool left_path_key = option_suggests_path(left) || left == "file" || left == "filename";
+            const bool right_shape = looks_like_path_shape(right);
+            if (left_path_key || right_at || right_shape) {
+                value = right;
+                check_as_path = true;
+                if (right_at || left_path_key) force_path = true;
+                if (right_at && hint.empty()) hint = "read";
+            } else {
+                check_as_path = looks_like_path(value, executable, false);
+            }
+        } else if (value.starts_with("@")) {
+            value.erase(0, 1);
+            check_as_path = true;
+            force_path = true;
+            if (hint.empty()) hint = "read";
+        } else {
+            check_as_path = looks_like_path(value, executable, false);
+        }
+        if (had_pending) check_as_path = true;
+        check_candidate(token, {value, hint, check_as_path || force_path});
+    }
+}
+
+void CommandValidator::validate_embedded_commands(const std::string& command, const fs::path& cwd, int depth, ValidationResult& result) const {
+    auto add_issue = [&](ValidationIssue issue) { append_issue(result.issues, std::move(issue)); };
+    if (depth > 4) {
+        ValidationIssue issue;
+        issue.kind = "subexpression";
+        issue.message = "检测到嵌套过深的 PowerShell 子表达式，需要确认";
+        add_issue(std::move(issue));
+        return;
+    }
+    const std::vector<EmbeddedGroup> groups = extract_powershell_embedded(command);
+    for (const EmbeddedGroup& group : groups) {
+        if (trim(group.body).empty()) continue;
+        std::vector<std::string> segments;
+        try {
+            segments = split_command_chains(group.body, "powershell");
+        } catch (const PermissionDenied&) {
             ValidationIssue issue;
-            issue.kind = "dynamic_path";
-            issue.message = "无法静态确认动态路径 [" + token + "]";
+            issue.kind = "subexpression";
+            issue.message = "无法解析 PowerShell 子表达式，需要确认";
             add_issue(std::move(issue));
             continue;
         }
-        const std::string required = !access.empty() ? access : (write_commands().contains(executable) ? "write" : "read");
-        const fs::path candidate = workspace_.resolve(expanded, cwd);
-        const PathCheck check = workspace_.check_path(candidate, required, cwd);
-        if (check.allowed || permissions_.path_allowed(candidate, required)) continue;
-        fs::path rule_dir;
-        if (check.root_denied && !check.matched_root.empty()) rule_dir = check.matched_root;
-        else if (fs::is_directory(candidate)) rule_dir = candidate;
-        else rule_dir = candidate.parent_path().empty() ? candidate : candidate.parent_path();
-        ValidationIssue issue;
-        issue.kind = "path";
-        issue.path = path_text(candidate);
-        issue.access = required;
-        issue.rule_dir = path_text(rule_dir);
-        issue.root_denied = check.root_denied;
-        issue.matched_root = check.root_denied ? path_text(check.matched_root) : "";
-        issue.message = check.root_denied
-            ? "工作区 [" + path_text(check.matched_root) + "] 不允许" + access_label(required) + "：" + path_text(candidate)
-            : "路径超出已授权工作区：" + path_text(candidate);
-        add_issue(std::move(issue));
+        for (const std::string& segment : segments) {
+            const std::string trimmed = trim(segment);
+            if (trimmed.empty()) continue;
+            const std::vector<std::string> tokens = tokenize(trimmed);
+            if (tokens.empty()) continue;
+            std::size_t head = 0;
+            if (tokens.size() >= 3 && tokens[1] == "=" && tokens[0].starts_with("$")) head = 2;
+            const std::string executable = canonical_executable(tokens[head]);
+            const unsigned char first = static_cast<unsigned char>(trimmed.front());
+            const bool command_like = head == 2 || std::isalpha(first) || first == '_' || first == '\\' || first == '/' || first == '.';
+            if (shell_executables().contains(executable) && !policy_.allow_nested_shell) {
+                ValidationIssue issue;
+                issue.kind = "nested_shell";
+                issue.message = "子表达式中检测到嵌套 Shell 调用 [" + tokens[head] + "]";
+                add_issue(std::move(issue));
+            }
+            if (blocked_.contains(executable)) {
+                ValidationIssue issue;
+                issue.kind = "blocked_executable";
+                issue.message = "子表达式中的命令 [" + tokens[head] + "] 在禁止列表中";
+                add_issue(std::move(issue));
+            } else if (group.strict && command_like && !allowed_.contains(executable)) {
+                ValidationIssue issue;
+                issue.kind = "not_allowed";
+                issue.message = "子表达式中的命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
+                add_issue(std::move(issue));
+            }
+            append_inline_code_issues(executable, tokens, policy_.allow_inline_code, result.issues);
+            const auto risks = classify_risks(executable, segment, tokens);
+            bool high_risk = false;
+            for (const Risk& risk : risks) {
+                if (!risk.routine) high_risk = true;
+                result.risks.push_back(risk);
+            }
+            if (high_risk) {
+                ValidationIssue issue;
+                issue.kind = "subexpression";
+                issue.message = "PowerShell 子表达式包含高风险操作 [" + tokens[head] + "]，需要确认";
+                add_issue(std::move(issue));
+            }
+            if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues);
+            if (depth < 4) validate_embedded_commands(segment, cwd, depth + 1, result);
+        }
     }
 }
 

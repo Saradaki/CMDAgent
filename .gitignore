@@ -10,12 +10,16 @@ dist/
 
 # Local configuration can contain API keys.
 config.json
+native-config.json
 .env
 
 # Runtime output and local assistant state
 *.log
 cmdagent-output/
 .workbuddy/
+Data/
+Temp/
+CMDAgent-src/
 
 # Native C++ toolchain and build products
 .tools/

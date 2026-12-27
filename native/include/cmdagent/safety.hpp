@@ -35,6 +35,7 @@ private:
     std::set<std::string> blocked_;
 
     void validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues) const;
+    void validate_embedded_commands(const std::string& command, const fs::path& cwd, int depth, ValidationResult& result) const;
 };
 
 std::string canonical_executable(const std::string& value);
