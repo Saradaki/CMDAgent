@@ -1,8 +1,8 @@
-# CMDAgent Native 0.3.4 完整 QA 测试文档
+# CMDAgent Native 0.4.0 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.3.4`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.4.0`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
-- 文档更新：2026-12-26
+- 文档更新：2026-12-27
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
 - QA 辅助工具：`native\qa\mock_server.py`（模型 API + HTTP MCP 模拟）、`native\qa\mock_mcp_stdio.py`（stdio MCP 模拟）
 
@@ -105,13 +105,13 @@ QA mock server 已启动：
 - 发送包含 **“cmd原生”** 的任务：模型调用 `run_command(shell="cmd")` 自动执行 `echo CMD-NATIVE-OK`，用于验证原生 CMD 自动编写并执行（预期输出 `CMD-NATIVE-OK`、退出码 0）。
 - 发送包含 **“ps原生”** 的任务：模型调用 `run_command(shell="powershell")` 自动执行 `Write-Output 'PS-NATIVE-OK'`，用于验证原生 Windows PowerShell 自动编写并执行（预期输出 `PS-NATIVE-OK`、退出码 0）。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
-- 所有 `/v1/chat/completions` 请求都会在 mock 窗口打印一行日志：`[模型] chat stream=True reasoning_effort='high' 用户消息='...'`；未发送该字段时显示 `reasoning_effort='(未发送)'`，用于核对 0.3.4 的思考强度请求负载。
+- 所有 `/v1/chat/completions` 请求都会在 mock 窗口打印一行日志：`[模型] chat stream=True reasoning_effort='high' 用户消息='...'`；未发送该字段时显示 `reasoning_effort='(未发送)'`，用于核对 0.4.0 的思考强度请求负载。
 
 ### 2.4 测试记录模板
 
 | 用例编号 | 测试项 | 测试环境/数据 | 步骤摘要 | 实际结果 | 结论（通过/失败/阻塞） | 缺陷编号/备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.3.4 | 通过 |  |
+| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.4.0 | 通过 |  |
 
 ---
 
@@ -121,7 +121,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.3.4`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.4.0`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
 | SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
 | SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradiki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
@@ -210,7 +210,7 @@ QA mock server 已启动：
 | PERM-18 | 默认配置下让模型 `write_file` 覆盖/追加工作区已有文件；再用 shell 执行 `echo x > out.txt`、`Set-Content -Path out.txt -Value y` | 均直接执行无需审批；`/undo` 可恢复被覆盖文件；写入工作区外路径仍触发越界授权 |
 | PERM-19 | ask 模式执行 `Get-ChildItem \| ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name`；再执行 `Get-ChildItem \| ForEach-Object { Remove-Item $_.FullName }` | 前两条直接执行不弹审批；含 `Remove-Item` 的脚本块弹出审批 |
 | PERM-20 | 删除工作区文件（`del /q x.txt` 或 `Remove-Item x.txt`）与执行 `git reset --hard` | 仍弹出高危审批；拒绝后文件/仓库未被修改 |
-| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.3.4（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
+| PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.4.0（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
 | PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
@@ -327,7 +327,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.3.4` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
+| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.4.0` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
 | LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradiki` |
 | LIC-03 | 在全新隔离目录首次启动，EULA 界面输入非同意内容（如 `no` 或直接回车） | 提示“未接受 EULA，已退出。”，退出码 3；不生成 `Data\eula.json`，不继续创建配置/进入会话 |
 | LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradiki`；随后正常进入欢迎横幅 |

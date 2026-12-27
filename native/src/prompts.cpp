@@ -1,4 +1,5 @@
 #include "cmdagent/prompts.hpp"
+#include "cmdagent/roles.hpp"
 
 namespace cmdagent {
 
@@ -57,7 +58,8 @@ std::string prompt_readme_text() {
         "- `system.md`：系统提示词模板。支持占位符：`{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 解释器路径与可用性说明）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`。\n"
         "- `smart_approval.md`：智能审批模型使用的判断提示词（permissions.mode = smart 时生效）。\n"
         "- `compact.md`：`/compact` 对话压缩提示词。支持 `{{INSTRUCTIONS}}`（用户附加要求）与 `{{TRANSCRIPT}}`（待压缩历史）。\n\n"
-        "修改 `system.md` 后在会话中输入 `/prompt reload` 即可刷新当前系统提示词；`smart_approval.md` 与 `compact.md` 在下一次调用时自动读取。\n"
+        "角色系统：`roles\\<角色名>\\system.md` 为该角色的系统提示词（追加到 system 消息）；`roles\\<角色名>\\tone.md` 为该角色的语气要求（随当前 user 消息一并发送，不写入会话历史）。用 `/role` 查看、切换或新建角色。\n\n"
+        "修改 `system.md` 后在会话中输入 `/prompt reload` 或 `/role reload` 即可刷新当前系统提示词；`smart_approval.md` 与 `compact.md` 在下一次调用时自动读取。\n"
         "删除某个文件后重启或执行 `/prompt` 会重新生成默认模板。\n";
 }
 
@@ -92,6 +94,7 @@ void ensure_prompt_files() {
     write_default_if_missing("smart_approval.md", default_smart_approval_prompt());
     write_default_if_missing("compact.md", default_compact_prompt_template());
     write_default_if_missing("README.md", prompt_readme_text());
+    ensure_role_files();
 }
 
 std::string render_prompt_variables(const std::string& text, const std::map<std::string, std::string>& variables) {

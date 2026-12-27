@@ -62,6 +62,9 @@ struct ModelSelection {
 std::string format_model_label(const std::string& provider, const std::string& model);
 // 从 base_url 推导默认供应商名（如 https://api.openai.com/v1 -> openai）。
 std::string derive_provider_name(const std::string& base_url);
+// 规范化 API Base URL：去除首尾空白与末尾斜杠；忘记写协议时自动补 https://（本机/内网地址补 http://）；
+// 非 http(s) 协议、空主机名或包含空白/控制字符时抛出 ConfigError。
+std::string normalize_base_url(const std::string& raw, const std::string& context = "base_url");
 
 struct AgentConfig {
     int max_iterations = 16;
@@ -128,6 +131,11 @@ struct SkillsConfig {
     int max_total_chars = 40000;
 };
 
+struct RolesConfig {
+    // 当前角色目录名；空字符串（或 default）表示使用默认系统提示词、不附加语气。
+    std::string active;
+};
+
 // 一个 MCP（Model Context Protocol）服务：
 // - stdio：通过子进程标准输入/输出交换换行分隔的 JSON-RPC 2.0；
 // - http：通过 Streamable HTTP（POST + JSON/SSE 流，支持 HTTPS、Mcp-Session-Id、MCP-Protocol-Version、自定义请求头）。
@@ -163,6 +171,7 @@ struct AppConfig {
     ContextConfig context;
     SessionConfig session;
     SkillsConfig skills;
+    RolesConfig roles;
     UiConfig ui;
     McpConfig mcp;
 

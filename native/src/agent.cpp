@@ -1,5 +1,6 @@
 #include "cmdagent/agent.hpp"
 #include "cmdagent/prompts.hpp"
+#include "cmdagent/roles.hpp"
 
 #include <regex>
 
@@ -270,8 +271,11 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
             }
         }
         messages_.push_back({{"role", "user"}, {"content", user_input}});
-        // 每轮开始时刷新系统提示（MCP 连接状态可能已变化）；保留已有对话历史。
+        // 每轮开始时刷新系统提示（MCP 连接状态与角色文件可能已变化）；保留已有对话历史。
         refresh_system_prompt();
+    // 语气文件只随请求中的最后一条 user 消息发出，不写回 messages_，避免污染会话历史与重复堆积。
+    const std::string active_role = config_.roles.active;
+    const std::string role_tone = load_role_tone(active_role);
     const int iteration_limit = max_iterations != 0 ? max_iterations : config_.agent.max_iterations;
     if (iteration_limit <= 0) throw ConfigError("最大迭代次数必须大于 0。");
     for (int iteration = 1; iteration <= iteration_limit; ++iteration) {
@@ -285,7 +289,17 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
             emit("assistant_delta", {{"text", text}});
         };
         callbacks.on_reasoning = [&](const std::string& text) { emit("reasoning_delta", {{"text", text}}); };
-        json message = client_->chat(messages_, tools, callbacks);
+        json request_messages = messages_;
+        if (!role_tone.empty()) {
+            for (auto it = request_messages.rbegin(); it != request_messages.rend(); ++it) {
+                if (!it->is_object() || it->value("role", std::string()) != "user") continue;
+                if (it->contains("content") && it->at("content").is_string()) {
+                    (*it)["content"] = compose_user_prompt_with_tone(it->at("content").get<std::string>(), active_role, role_tone);
+                }
+                break;
+            }
+        }
+        json message = client_->chat(request_messages, tools, callbacks);
         ++usage_.requests;
         record_usage(message);
         message.erase("_usage");
@@ -814,20 +828,25 @@ std::string Agent::system_prompt() const {
     std::string python_text = bundled_python_available()
             ? path_text(bundled_python_executable()) + "（随软件内置，已加入命令 PATH）"
             : std::string("未检测到内置 Python（请勿假设系统已安装 python；如必须使用，先用 run_command 检查 python --version）");
-        std::string prompt = load_prompt_template(
-            "system.md", default_system_prompt_template(),
-            {{"DATE", local_time_string("%Y-%m-%d")},
-             {"WORKDIR", path_text(workspace_.primary_root().path)},
-             {"DEFAULT_SHELL", config_.commands.default_shell},
-             {"PERMISSION_MODE", mode_rule},
-             {"PYTHON", python_text},
-             {"TOOLS", tools_text},
-             {"ALLOWED_COMMANDS", allowed_text},
-             {"WORKSPACE", workspace_.describe()}});
+        std::map<std::string, std::string> prompt_variables = {
+            {"DATE", local_time_string("%Y-%m-%d")},
+            {"WORKDIR", path_text(workspace_.primary_root().path)},
+            {"DEFAULT_SHELL", config_.commands.default_shell},
+            {"PERMISSION_MODE", mode_rule},
+            {"PYTHON", python_text},
+            {"TOOLS", tools_text},
+            {"ALLOWED_COMMANDS", allowed_text},
+            {"WORKSPACE", workspace_.describe()}};
+        std::string prompt = load_prompt_template("system.md", default_system_prompt_template(), prompt_variables);
     const std::string& context = project_context();
     if (!context.empty()) prompt += "\n项目说明（" + project_context_source_ + "）：\n" + context + "\n";
     prompt += mcp_context;
     prompt += "\nSkill 能力上下文：\n" + skills_.prompt_context();
+    const std::string active_role = resolve_role_name(config_.roles.active);
+    if (!active_role.empty() && !is_default_role(active_role)) {
+        const std::string role_system = load_role_system_prompt(active_role, prompt_variables);
+        if (!role_system.empty()) prompt += "\n角色设定（" + active_role + "）：\n" + role_system + "\n";
+    }
     return prompt;
 }
 

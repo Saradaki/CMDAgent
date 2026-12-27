@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CMDAgentNative VERSION 0.3.4 LANGUAGES CXX)
+project(CMDAgentNative VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ set(CMDAGENT_SOURCES
     src/cli.cpp
     src/bootstrap.cpp
     src/prompts.cpp
+    src/roles.cpp
     src/mcp.cpp
     src/http.cpp
 )

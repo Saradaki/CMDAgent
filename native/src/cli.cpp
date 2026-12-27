@@ -13,6 +13,7 @@
 #include "cmdagent/mcp.hpp"
 #include "cmdagent/prompts.hpp"
 #include "cmdagent/reasoning.hpp"
+#include "cmdagent/roles.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -26,7 +27,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.3.4";
+const char* kVersion = "0.4.0";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -638,7 +639,7 @@ const std::vector<std::string>& slash_completions() {
         "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode",
         "/effort", "/dealful", "/default", "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
         "/history", "/context", "/compact", "/export", "/copy", "/undo", "/init", "/doctor",
-        "/skills", "/skill", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
+        "/skills", "/skill", "/role", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
         "/clear-data", "/exit", "/quit"
     };
     return commands;
@@ -1249,6 +1250,30 @@ AppConfig heal_workspace_paths(AppConfig config) {
         fixed.push_back({path_text(replacement), root.read, root.write});
         changed = true;
     }
+    // 加载时自愈：旧配置里缺少协议的 Base URL、非法角色名等已在 from_json 中规范化，这里把修复结果写回磁盘。
+    if (config.data.contains("providers") && config.data.at("providers").is_array()) {
+        for (json& item : config.data["providers"]) {
+            if (!item.is_object()) continue;
+            const ProviderConfig* provider = config.find_provider(item.value("name", std::string()));
+            if (!provider) continue;
+            if (item.value("base_url", std::string()) != provider->base_url) {
+                item["base_url"] = provider->base_url;
+                changed = true;
+            }
+        }
+    }
+    if (config.data.contains("api") && config.data.at("api").is_object()) {
+        if (config.data["api"].value("base_url", std::string()) != config.api.base_url) {
+            config.data["api"]["base_url"] = config.api.base_url;
+            changed = true;
+        }
+    }
+    if (config.data.contains("roles") && config.data.at("roles").is_object()) {
+        if (config.data["roles"].value("active", std::string()) != config.roles.active) {
+            config.data["roles"]["active"] = config.roles.active;
+            changed = true;
+        }
+    }
     if (changed) {
         config.workspaces = fixed;
         json array = json::array();
@@ -1827,9 +1852,14 @@ void interactive_setup(AppConfig& config) {
         if (prompt_line("API Base URL [" + provider->base_url + "]：", value)) {
             value = trim(value);
             if (!value.empty()) {
-                while (value.ends_with('/')) value.pop_back();
-                provider->base_url = value;
-                config.api.base_url = value;
+                try {
+                    const std::string normalized = normalize_base_url(value, "API Base URL");
+                    provider->base_url = normalized;
+                    config.api.base_url = normalized;
+                    if (!iequals(normalized, value)) out_line(dim("已自动规范化 API Base URL：" + normalized));
+                } catch (const std::exception& error) {
+                    out_line(red("API Base URL 未修改：") + error.what());
+                }
             }
         }
         std::string key_prompt = "API Key（输入可见；留空";
@@ -1850,8 +1880,13 @@ void interactive_setup(AppConfig& config) {
         if (prompt_line("API Base URL [" + config.api.base_url + "]：", value)) {
             value = trim(value);
             if (!value.empty()) {
-                config.api.base_url = value;
-                while (config.api.base_url.ends_with('/')) config.api.base_url.pop_back();
+                try {
+                    const std::string normalized = normalize_base_url(value, "API Base URL");
+                    config.api.base_url = normalized;
+                    if (!iequals(normalized, value)) out_line(dim("已自动规范化 API Base URL：" + normalized));
+                } catch (const std::exception& error) {
+                    out_line(red("API Base URL 未修改：") + error.what());
+                }
             }
         }
         if (prompt_line("API Key（输入可见；留空保留当前值）：", value)) {
@@ -1898,6 +1933,14 @@ bool add_provider_interactive(AppConfig& config) {
     if (!prompt_line("API Base URL（如 https://api.deepseek.com/v1）：", base_url)) return false;
     base_url = trim(base_url);
     if (base_url.empty()) { out_line(red("Base URL 不能为空，已取消。")); return false; }
+    try {
+        const std::string normalized = normalize_base_url(base_url, "API Base URL");
+        if (!iequals(normalized, base_url)) out_line(dim("已自动规范化 API Base URL：" + normalized));
+        base_url = normalized;
+    } catch (const std::exception& error) {
+        out_line(red("Base URL 无效，已取消：") + error.what());
+        return false;
+    }
     if (!prompt_line("API Key（输入可见；留空则改用环境变量）：", api_key)) return false;
     api_key = trim(api_key);
     std::string default_env;
@@ -2087,6 +2130,7 @@ const char* repl_help() {
            "  /skill new [名称]            在 Data\\skills 新建 SKILL.md 模板\n"
            "  /skill remove <名称>         删除用户 Skill\n"
            "  /skill path                  查看用户 Skill 目录（Data\\skills）\n"
+           "  /role [名称|add|remove|reload] 查看/切换角色；add 新建角色、remove 删除、reload 刷新（system.md 进系统提示，tone.md 随用户消息发送）\n"
            "  /prompt [reload]             查看/重新加载可编辑提示词目录 Promot（system.md 等）\n"
            "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（stdio 或 HTTP/HTTPS 流式；/mcp help 查看详情）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
@@ -2109,7 +2153,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.3.4 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+    return "CMDAgent Native 0.4.0 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -2648,6 +2692,7 @@ void reload_config_values(AppConfig& config, bool preserve_show_reasoning) {
         config.context = fresh.context;
         config.session = fresh.session;
         config.skills = fresh.skills;
+        config.roles = fresh.roles;
         config.mcp = fresh.mcp;
         const bool reasoning = preserve_show_reasoning ? config.ui.show_reasoning : fresh.ui.show_reasoning;
         config.ui = fresh.ui;
@@ -2755,6 +2800,11 @@ int repl(AppConfig& config, const ReplOptions& options) {
         else out_line(yellow("没有可继续的历史会话，已开始新会话。"));
     }
     sync_reasoning_effort();
+    if (!config.roles.active.empty() && !role_exists(config.roles.active)) {
+        out_line(yellow("提示：") + "当前角色目录不存在，已回退为默认角色：" + config.roles.active);
+        config.roles.active.clear();
+        config.persist();
+    }
 
     // 辅助面板新窗口：/model、/models、/sessions、/skills、/help、/setup、/doctor 在独立控制台窗口打开，
     // 关闭后回到当前会话并同步模型等配置；非控制台（管道/重定向）或关闭开关时自动回退为内联输出。
@@ -2801,7 +2851,9 @@ int repl(AppConfig& config, const ReplOptions& options) {
             dim("（可用 " + reasoning_effort_choices_text() + (session_effort_active ? " · 会话覆盖" : "") + "）") + "\n");
         out("  " + dim("内核  ") + dim("原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速") + "\n");
         out("  " + dim("权限  ") + mode_badge + dim("  ·  ") + dim("工作区  ") + path_text(workspace.primary_root().path) + "\n");
-        out("  " + dim("会话  ") + cyan(session_id) + (resumed ? green("  （已恢复）") : "") + dim("  ·  Skill " + std::to_string(skills.skills().size()) +
+        out("  " + dim("会话  ") + cyan(session_id) + (resumed ? green("  （已恢复）") : "") + dim("  ·  角色 ") +
+            (config.roles.active.empty() ? std::string("默认") : bold(config.roles.active)) +
+            dim("  ·  Skill " + std::to_string(skills.skills().size()) +
             " 个  ·  MCP " + std::to_string(mcp.running_count()) + "/" + std::to_string(config.mcp.servers.size()) + " 服务、" +
             std::to_string(mcp.tool_count()) + " 工具") + "\n");
         out("  " + dim("能力  ") + dim("思考过程 ") + (renderer.show_reasoning ? green("展示") : dim("不展示")) + dim("  ·  Python ") +
@@ -2883,6 +2935,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             out_line("工作区：");
             out_line(workspace.describe());
             out_line(std::string("项目上下文：") + (agent.project_context_source().empty() ? dim("未找到") : green(agent.project_context_source() + " 已加载")));
+            out_line("角色：" + bold(config.roles.active.empty() ? std::string("default（默认）") : config.roles.active) +
+                     dim(" · /role 查看或切换 · 角色目录 " + path_text(roles_directory())));
             out_line("Skill：" + std::to_string(skills.skills().size()) + " 个");
             out_line("MCP：" + std::to_string(mcp.running_count()) + " 个服务运行中 / 共 " + std::to_string(mcp.tool_count()) + " 个工具" +
                      dim(" · 用 /mcp 管理"));
@@ -3385,6 +3439,118 @@ int repl(AppConfig& config, const ReplOptions& options) {
                            "内容简洁实用（不超过 80 行），使用简体中文，供后续 AI 助手快速了解本项目；写完后简要总结。";
             return true;
         }
+        if (command == "/role" || command == "/roles") {
+            ensure_prompt_files();
+            auto current_role_label = [&]() { return config.roles.active.empty() ? std::string("default（默认）") : config.roles.active; };
+            auto role_usage = [&]() {
+                out_line(bold("角色命令") + dim("（角色目录：" + path_text(roles_directory()) + "）"));
+                out_line("  /role                               查看全部角色与当前角色");
+                out_line("  /role <名称>                        切换角色（/role default 回到默认角色）");
+                out_line("  /role add <名称>                    新建角色模板并立即切换");
+                out_line("  /role remove <名称>                 删除用户角色（默认角色不可删除）");
+                out_line("  /role reload                        修改角色文件后立即刷新系统提示词");
+                out_line("  /role path                          显示角色目录");
+                out_line(dim("  每个角色：system.md 为系统提示词（追加到 system 消息）；tone.md 为语气要求（随当前 user 消息发送，不写入会话历史）。"));
+            };
+            auto first_rest = [&](const std::string& text) -> std::string {
+                const std::size_t separator = text.find_first_of(" \t");
+                if (separator == std::string::npos) return "";
+                return strip_outer_quotes(trim(text.substr(separator + 1)));
+            };
+            auto switch_role = [&](const std::string& raw_target) {
+                const std::string target = strip_outer_quotes(trim(raw_target));
+                if (target.empty()) { out_line(red("请指定角色名称；/role 查看已存在的角色。")); return; }
+                const std::string canonical = resolve_role_name(target);
+                if (canonical.empty()) {
+                    out_line(red("未找到角色：") + target + dim("；/role 查看全部角色，或 /role add <名称> 新建。"));
+                    return;
+                }
+                if (is_default_role(canonical)) config.roles.active.clear();
+                else config.roles.active = canonical;
+                const bool saved = config.persist();
+                agent.refresh_system_prompt();
+                out_line(green("✓ ") + "已切换角色：" + bold(current_role_label()) +
+                         dim(saved ? "" : "（配置保存失败，本次会话仍生效）"));
+                if (!config.roles.active.empty()) {
+                    out_line(dim("系统提示词：" + path_text(roles_directory() / wide_from_utf8(config.roles.active) / L"system.md") +
+                                 " · 语气：" + path_text(roles_directory() / wide_from_utf8(config.roles.active) / L"tone.md")));
+                }
+            };
+            const std::vector<std::string> tokens = split_shell_words(argument);
+            const std::string action = tokens.empty() ? "list" : lower_ascii(tokens[0]);
+            if (argument.empty() || action == "list" || action == "ls") {
+                out_line(bold("角色") + dim("（当前：" + current_role_label() + "）"));
+                for (const RoleInfo& role : list_roles()) {
+                    const bool active = role.is_default ? config.roles.active.empty() : iequals(role.name, config.roles.active);
+                    std::string row = (active ? green("● ") : dim("○ ")) + (active ? bold(role.name) : role.name);
+                    if (role.is_default) {
+                        row += dim("  使用 Promot\\system.md，无附加语气");
+                    } else {
+                        row += dim("  系统提示词 ") + (role.has_system ? green("✓") : dim("—")) +
+                               dim(" · 语气 ") + (role.has_tone ? green("✓") : dim("—")) +
+                               dim(" · " + path_text(role.directory));
+                    }
+                    out_line(row);
+                }
+                out_line(dim("用法：/role <名称> 切换 · /role add <名称> 新建并切换 · /role remove <名称> 删除 · /role help 查看全部命令"));
+                return true;
+            }
+            if (action == "help" || action == "?" || action == "h") { role_usage(); return true; }
+            if (action == "path" || action == "dir" || action == "folder") {
+                out_line("角色目录：" + path_text(roles_directory()));
+                out_line(dim("每个子目录放 system.md（系统提示词）与 tone.md（语气文件）；创建文件夹后 /role <名称> 即可切换。"));
+                return true;
+            }
+            if (action == "add" || action == "new" || action == "create") {
+                std::string name = first_rest(argument);
+                if (name.empty()) {
+                    if (!prompt_line(cyan("角色名称："), name) || trim(name).empty()) { out_line("已取消。"); return true; }
+                }
+                try {
+                    const fs::path directory = create_role_template(name);
+                    const std::string canonical = path_text(directory.filename());
+                    config.roles.active = canonical;
+                    const bool saved = config.persist();
+                    agent.refresh_system_prompt();
+                    out_line(green("✓ ") + "已创建角色：" + bold(canonical) + dim("（" + path_text(directory) + "）") + "，并切换为当前角色" +
+                             dim(saved ? "" : "（配置保存失败，本次会话仍生效）"));
+                    out_line(dim("编辑 system.md 写角色系统提示词，编辑 tone.md 写语气；保存后 /role reload 或下一轮对话自动生效。"));
+                } catch (const std::exception& error) {
+                    out_line(red("创建角色失败：") + error.what());
+                }
+                return true;
+            }
+            if (action == "remove" || action == "delete" || action == "rm") {
+                std::string target = first_rest(argument);
+                if (target.empty()) { out_line("用法：/role remove <名称>；/role 查看全部角色。"); return true; }
+                const std::string canonical = resolve_role_name(target);
+                if (canonical.empty()) { out_line(red("未找到角色：") + target); return true; }
+                try {
+                    const bool was_active = !config.roles.active.empty() && iequals(config.roles.active, canonical);
+                    remove_role(canonical);
+                    if (was_active) config.roles.active.clear();
+                    const bool saved = config.persist();
+                    agent.refresh_system_prompt();
+                    out_line(green("✓ ") + "已删除角色：" + bold(canonical) +
+                             (was_active ? dim("；已回退为默认角色") : std::string()) +
+                             dim(saved ? "" : "（配置保存失败，本次会话仍生效）"));
+                } catch (const std::exception& error) {
+                    out_line(red("删除角色失败：") + error.what());
+                }
+                return true;
+            }
+            if (action == "reload") {
+                agent.refresh_system_prompt();
+                out_line(green("✓ ") + "已重新读取系统提示词与角色文件（当前角色：" + current_role_label() + "）。");
+                return true;
+            }
+            if (action == "switch" || action == "use") {
+                switch_role(first_rest(argument));
+                return true;
+            }
+            switch_role(argument);
+            return true;
+        }
         if (command == "/prompt" || command == "/prompts") {
             ensure_prompt_files();
             if (iequals(argument, "reload")) {
@@ -3774,7 +3940,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         }
         if (command == "/reload") {
             agent.reload_skills();
-            out_line(green("✓ ") + "已重新加载 Skill 与项目上下文（" + std::to_string(skills.skills().size()) + " 个 Skill）。");
+            out_line(green("✓ ") + "已重新加载 Skill、角色与项目上下文（" + std::to_string(skills.skills().size()) + " 个 Skill）。");
             return true;
         }
         if (command == "/setup") {

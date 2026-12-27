@@ -1,5 +1,6 @@
 #include "cmdagent/config.hpp"
 #include "cmdagent/reasoning.hpp"
+#include "cmdagent/roles.hpp"
 #include <ctime>
 
 namespace cmdagent {
@@ -81,11 +82,7 @@ ProviderConfig parse_provider_json(const json& item, const std::string& fallback
     if (!base_url_value || !base_url_value->is_string() || trim(base_url_value->get<std::string>()).empty()) {
         throw ConfigError("供应商 " + provider.name + " 缺少 base_url。");
     }
-    provider.base_url = trim(base_url_value->get<std::string>());
-    while (provider.base_url.ends_with('/')) provider.base_url.pop_back();
-    if (!provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://")) {
-        throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
-    }
+    provider.base_url = normalize_base_url(base_url_value->get<std::string>(), "供应商 " + provider.name + " 的 base_url");
     if (const json* value = pick({"api_key", "apiKey"})) {
         if (!value->is_string()) throw ConfigError("供应商 " + provider.name + " 的 api_key 必须是字符串。");
         provider.api_key = value->get<std::string>();
@@ -230,6 +227,82 @@ std::string derive_provider_name(const std::string& base_url) {
         if (std::isalnum(ch) || c == '-' || c == '_') result.push_back(c);
     }
     return result.empty() ? "default" : result;
+}
+
+namespace {
+
+bool is_loopback_or_private_host(const std::string& raw_host) {
+    std::string host = lower_ascii(raw_host);
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host == "localhost" || host == "::1" || host == "[::1]" || host == "0.0.0.0" || host.ends_with(".localhost")) return true;
+    if (host.find_first_not_of("0123456789.") != std::string::npos) return false;
+    unsigned int octets[4] = {999, 999, 999, 999};
+    int count = 0;
+    std::size_t start = 0;
+    while (start <= host.size() && count < 4) {
+        const std::size_t dot = host.find('.', start);
+        const std::string part = host.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (part.empty() || part.size() > 3) return false;
+        for (unsigned char c : part) if (!std::isdigit(c)) return false;
+        const unsigned int value = static_cast<unsigned int>(std::stoul(part));
+        if (value > 255) return false;
+        octets[count++] = value;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    if (count != 4) return false;
+    return octets[0] == 10 || octets[0] == 127 || (octets[0] == 192 && octets[1] == 168) || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31);
+}
+
+std::string authority_host(std::string authority) {
+    authority = lower_ascii(authority);
+    const std::size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    if (!authority.empty() && authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        return close != std::string::npos ? authority.substr(0, close + 1) : authority;
+    }
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string::npos) authority = authority.substr(0, colon);
+    return authority;
+}
+
+} // namespace
+
+std::string normalize_base_url(const std::string& raw, const std::string& context) {
+    std::string value = trim(raw);
+    if (value.empty()) throw ConfigError(context + " 不能为空。");
+    for (unsigned char c : value) {
+        if (c <= 0x20 || c == 0x7F) throw ConfigError(context + " 不能包含空白或控制字符。");
+    }
+    const std::string lower = lower_ascii(value);
+    const std::size_t scheme_pos = value.find("://");
+    if (scheme_pos == std::string::npos) {
+        if ((lower.starts_with("http:/") && !lower.starts_with("http://")) ||
+            (lower.starts_with("https:/") && !lower.starts_with("https://"))) {
+            throw ConfigError(context + " 格式不正确，应为 http:// 或 https:// URL。");
+        }
+        if (lower.starts_with("//")) {
+            value = "https:" + value;
+        } else {
+            const std::size_t slash = value.find_first_of("/?#");
+            const std::string authority = value.substr(0, slash == std::string::npos ? value.size() : slash);
+            const std::string host = authority_host(authority);
+            value = (is_loopback_or_private_host(host) ? "http://" : "https://") + value;
+        }
+    } else {
+        const std::string scheme = lower.substr(0, scheme_pos);
+        if (scheme != "http" && scheme != "https") throw ConfigError(context + " 仅支持 http:// 或 https:// URL。");
+        value = scheme + value.substr(scheme_pos);
+    }
+    while (!value.empty() && value.back() == '/') value.pop_back();
+    const std::size_t sep = value.find("://");
+    if (sep == std::string::npos) throw ConfigError(context + " 格式不正确，应为 http:// 或 https:// URL。");
+    const std::string rest = value.substr(sep + 3);
+    const std::size_t end = rest.find_first_of("/?#");
+    const std::string authority = rest.substr(0, end == std::string::npos ? rest.size() : end);
+    if (authority.empty() || authority.front() == ':') throw ConfigError(context + " 缺少主机名。");
+    return value;
 }
 
 const char* permission_mode_name(PermissionMode mode) {
@@ -498,12 +571,7 @@ void AppConfig::switch_provider(const std::string& name) {
 
 void AppConfig::add_provider(ProviderConfig provider, bool make_active) {
     provider.name = normalize_provider_name(provider.name, "供应商名称");
-    provider.base_url = trim(provider.base_url);
-    while (provider.base_url.ends_with('/')) provider.base_url.pop_back();
-    if (provider.base_url.empty()) throw ConfigError("供应商 " + provider.name + " 缺少 base_url。");
-    if (!provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://")) {
-        throw ConfigError("供应商 " + provider.name + " 的 base_url 必须是 http:// 或 https:// URL。");
-    }
+    provider.base_url = normalize_base_url(provider.base_url, "供应商 " + provider.name + " 的 base_url");
     if (find_provider(provider.name)) throw ConfigError("供应商名称已存在：" + provider.name + "（大小写不敏感）。");
     provider.api_key = trim(provider.api_key);
     provider.api_key_env = trim(provider.api_key_env);
@@ -599,6 +667,15 @@ bool AppConfig::save() const {
 }
 
 bool AppConfig::persist() {
+    // 写盘前再校验一次 Base URL：任何一步都不允许把无协议/非法地址写进配置文件。
+    try {
+        api.base_url = normalize_base_url(api.base_url, "api.base_url");
+        for (ProviderConfig& provider : providers) {
+            provider.base_url = normalize_base_url(provider.base_url, "供应商 " + provider.name + " 的 base_url");
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
     if (!data.contains("api") || !data.at("api").is_object()) data["api"] = json::object();
     data["api"]["provider"] = api.provider;
     data["api"]["base_url"] = api.base_url;
@@ -634,6 +711,8 @@ bool AppConfig::persist() {
     data["mcp"]["servers"] = std::move(servers_json);
     if (!data.contains("skills") || !data.at("skills").is_object()) data["skills"] = json::object();
     data["skills"]["paths"] = skills.paths;
+    if (!data.contains("roles") || !data.at("roles").is_object()) data["roles"] = json::object();
+    data["roles"]["active"] = roles.active;
     try {
         return save();
     } catch (const std::exception&) {
@@ -650,7 +729,13 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.api.api_key = api.value("api_key", "");
     result.api.api_key_env = api.value("api_key_env", "CMDAGENT_API_KEY");
     result.api.base_url = api.value("base_url", "https://api.openai.com/v1");
-    while (result.api.base_url.ends_with('/')) result.api.base_url.pop_back();
+    try {
+        result.api.base_url = normalize_base_url(result.api.base_url, "api.base_url");
+    } catch (const ConfigError&) {
+        // 顶层 api.base_url 在显式 providers 配置中只是旧版快照，稍后会被当前供应商覆盖；
+        // 这里不因为它无效就让整个配置启动失败（没有 providers 时下面会严格校验）。
+        result.api.base_url = trim(result.api.base_url);
+    }
     result.api.model = api.value("model", "gpt-4o-mini");
     result.api.timeout = positive_int(api, "timeout", 120, "api.timeout");
     result.api.max_tokens = positive_int(api, "max_tokens", 4096, "api.max_tokens");
@@ -720,9 +805,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                 if (ProviderConfig* existing = result.find_provider(legacy_name)) {
                     active = existing;
                 } else {
-                    if (!result.api.base_url.starts_with("http://") && !result.api.base_url.starts_with("https://")) {
-                        throw ConfigError("api.base_url 必须是 http:// 或 https:// URL。");
-                    }
+                    result.api.base_url = normalize_base_url(result.api.base_url, "api.base_url");
                     if (trim(result.api.model).empty()) throw ConfigError("api.model 不能为空。");
                     ProviderConfig legacy;
                     legacy.name = legacy_name;
@@ -786,9 +869,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         active->last_model = active_model;
         result.api.recent_models = normalize_recent_models(result.api, result.providers, raw_recent);
     } else {
-        if (!result.api.base_url.starts_with("http://") && !result.api.base_url.starts_with("https://")) {
-            throw ConfigError("api.base_url 必须是 http:// 或 https:// URL。");
-        }
+        result.api.base_url = normalize_base_url(result.api.base_url, "api.base_url");
         if (trim(result.api.model).empty()) throw ConfigError("api.model 不能为空。");
         std::string legacy_name;
         if (api.contains("provider") && api.at("provider").is_string()) legacy_name = trim(api.at("provider").get<std::string>());
@@ -883,6 +964,20 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.skills.paths = skills.value("paths", std::vector<std::string>{"skills"});
     result.skills.max_chars_per_skill = positive_int(skills, "max_chars_per_skill", 16000, "skills.max_chars_per_skill");
     result.skills.max_total_chars = positive_int(skills, "max_total_chars", 40000, "skills.max_total_chars");
+
+    const auto& roles = section(input, "roles");
+    if (roles.contains("active") && !roles.at("active").is_null()) {
+        if (!roles.at("active").is_string()) throw ConfigError("roles.active 必须是字符串。");
+        const std::string raw_active = trim(roles.at("active").get<std::string>());
+        if (!raw_active.empty() && !iequals(raw_active, kDefaultRoleName)) {
+            try {
+                result.roles.active = normalize_role_name(raw_active);
+            } catch (const ConfigError&) {
+                // 角色名无效（例如手工改坏配置）时回退默认角色，不让整个配置无法加载。
+                result.roles.active.clear();
+            }
+        }
+    }
 
     const auto& ui = section(input, "ui");
     result.ui.show_reasoning = ui.value("show_reasoning", true);
@@ -1195,6 +1290,7 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
         {"session", {{"persist", true}, {"dir", "sessions"}}},
         {"ui", {{"show_reasoning", true}, {"command_window", true}}},
         {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}},
+        {"roles", {{"active", ""}}},
         {"mcp", {{"servers", json::array()}}}
     };
 }

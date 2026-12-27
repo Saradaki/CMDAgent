@@ -4,6 +4,18 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.4.0 更新（角色系统 + Base URL 自动修复与配置防损坏）
+
+- **角色系统**：新增 `Promot\roles\<角色名>\` 目录，每个角色包含两个独立文件：
+  - `system.md`：角色系统提示词，追加到发送给模型的 `system` 消息中（与基础系统规则合并，不破坏工具与环境约束）。
+  - `tone.md`：角色语气要求，**只在发请求时追加到当前 `user` 消息末尾**，不写入会话历史，避免多轮对话重复堆积。
+  - 新增 `/role` 命令：`/role` 查看角色（含文件状态）；`/role <名称>` 切换；`/role add <名称>` 创建模板并立即切换；`/role remove <名称>` 删除；`/role reload` 重新读取；`/role path` 显示目录。当前角色保存在配置 `roles.active`，`default` 为内置默认角色（对应 `Promot\system.md`，无附加语气）。`/status` 与欢迎横幅显示当前角色。
+- **修复忘记写 `http://` / `https://` 导致整个 Data 报废**：
+  - 新增 `normalize_base_url()`：自动去除首尾空白与末尾斜杠；**忘记写协议时自动补全**（公网地址补 `https://`，`localhost` / `127.x` / `10.x` / `192.168.x` / `172.16-31.x` 等本机与内网地址补 `http://`）；拒绝 `ftp://`、缺少主机名、空白/控制字符等非法地址。
+  - `/setup`、`/provider add`、`/provider` 面板输入时立即校验并提示自动规范化结果；非法地址会明确报错且**保留原配置**，不再“默认提交”。
+  - 加载旧配置时也会自动修复缺少协议的 `base_url`（不会再因为一个供应商地址让整个 Data 无法启动）；`persist()` 写盘前再次校验，非法地址直接拒绝保存、不覆盖原有可用配置。
+- **版本号**：统一更新为 `0.4.0`。
+
 ## 0.3.4 更新（思考强度 reasoning_effort：模型展示、默认分配与对话内切换）
 
 - **模型名后显示可用思考强度**：欢迎横幅、`/status`、`/model`、模型面板与模型切换提示统一显示 `可用思考强度: auto/minimal/low/medium/high/xhigh/max`；横幅同时显示当前生效强度及来源（模型默认 / 会话覆盖）；`/models` 与 `models` 列表会给配置过默认强度的模型标注 `默认思考强度 <档位>`。
@@ -63,7 +75,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **每轮用量明细**：每次任务结束（交互会话、`run` 子命令、`/compact`）都会显示本轮请求次数、输入 / 输出 token、合计、缓存命中、思考 token、耗时与上下文消息数；`/usage`（别名 `/cost`）查看本次运行累计与最近一轮明细，`/status` 同步显示。
 - **Skill 开箱可加**：`<Data>\skills\` 始终被扫描；`/skill add <SKILL.md 或目录> [--force]` 安装到 `Data\skills\<名称>\`，`/skill new [名称]` 生成模板，`/skill remove <名称>` 删除用户 Skill，`/skill path` 查看目录；安装后立即重载并注入系统提示。
 - **MCP 支持（stdio 与 Streamable HTTP/HTTPS）**：通过 `mcp.servers` 或会话内 `/mcp add|remove|enable|disable|restart|tools` 管理 MCP 服务；启动时自动建立 JSON-RPC 2.0 / Streamable HTTP 连接，把工具暴露为 `mcp__<服务>__<工具>` 交给模型调用；**默认直接调用，不逐次审批**（用户主动添加的服务默认受信任）；设置 `permissions.confirm_mcp_tools: true` 后恢复逐次/按规则审批，支持规则 `mcp:<服务>/<工具>` 或 `mcp:<服务>` 记住授权；`tools/call` 聚合文本内容并标记 `is_error`。
-- **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 路径与可用性）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。
+- **可自由编辑的提示词目录 `Promot\`**：软件目录下自动生成 `Promot\system.md`（系统提示词模板）、`smart_approval.md`（智能审批提示词）、`compact.md`（`/compact` 压缩提示词）与 `README.md`；支持 `{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 路径与可用性）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`（压缩模板支持 `{{INSTRUCTIONS}}`、`{{TRANSCRIPT}}`）占位符；修改 `system.md` 后 `/prompt reload` 立即生效，其余模板下次调用自动读取，不会覆盖用户改动。`Promot\roles\` 存放用户角色：`roles\<名称>\system.md` 追加到系统提示词，`roles\<名称>\tone.md` 随当前用户消息单独发送（可用 `/role` 管理）。
 
 ## 构建
 
@@ -80,7 +92,7 @@ ctest --test-dir native/build --output-on-failure
 ```powershell
 $zig = ".tools\zig-package\ziglang\zig.exe"
 $root = "native"
-$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","mcp","http")
+$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","roles","mcp","http")
 foreach ($name in $src) {
   & $zig c++ -std=c++20 -O2 -c "-I$root\include" "-I$root\third_party" "$root\src\$name.cpp" -o "$root\build\obj2\$name.obj"
 }
@@ -164,6 +176,11 @@ CMDAgent skills | check | window   其它子命令
 /skill remove <名称>       删除 Data\skills 下的用户 Skill
 /skill path                查看用户 Skill 目录（Data\skills）
 /skill reload              重新扫描 Skill
+/role                      查看全部角色与当前角色
+/role <名称>               切换角色（/role default 回到默认角色）
+/role add <名称>           新建角色模板（system.md + tone.md）并立即切换
+/role remove <名称>        删除用户角色
+/role reload               修改角色文件后立即刷新系统提示词
 /prompt [reload]           查看/重新加载可编辑提示词目录 Promot（system.md 等）
 /mcp [list]                查看 MCP 服务状态（显示 [HTTP] / [stdio] 徽标）
 /mcp tools [服务名]        列出已连接 MCP 工具
@@ -373,7 +390,7 @@ Promot\                可编辑提示词模板
 - 自检：`CMDAgent doctor` 会输出系统版本（`RtlGetVersion` 实测，不依赖 manifest；Build ≥ 22000 显示为 Windows 11，其余 Windows 10 显示为 Windows 10，低于 Windows 10 会明确告警）、终端 VT/纯文本状态、控制台代码页、程序位数、内置 Python 版本/位数、配置路径、工作区、Skill、会话/临时/提示词目录、MCP 与逐供应商 API 连通性。为适应离线或受限网络环境，未配置 API Key 的远程供应商会跳过连通性测试，实际测试每个供应商最多等待 10 秒且不重试。
 - 测试：`cmdagent_native_tests.exe` 覆盖配置/多供应商、权限/智能审批、工具循环与取消后的历史完整性、命令执行（含内置 Python PATH/PowerShell 探测）、会话/数据布局、`http_url_encode`、异步 WinHTTP GET/POST/chunked SSE/大小上限/取消（本地回环服务器实测取消在 ~0.3 秒返回）、MCP Streamable HTTP（初始化、会话头、自定义头、SSE、404 重连、DELETE 清理、配置校验）以及提示词与内置运行时路径检查。
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON（不继承顶层默认值）、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移、EULA 三项声明与 `Data\eula.json` 接受/清除、`clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON 不继承顶层默认值、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`、Base URL 缺少协议自动补全与非法地址拒绝写盘）、角色系统（`system.md` 追加到系统消息、`tone.md` 仅随 user 消息发送且不写入历史、变量渲染、创建/删除/非法角色名回退）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移、EULA 三项声明与 `Data\eula.json` 接受/清除、`clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
 
 ## 版权与许可
 

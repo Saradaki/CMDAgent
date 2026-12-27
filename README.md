@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#运行环境)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](native/CMakeLists.txt)
-[![Release](https://img.shields.io/badge/release-v0.3.4-orange.svg)](https://github.com/Saradaki/CMDAgent/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.0-orange.svg)](https://github.com/Saradaki/CMDAgent/releases)
 
 
 ## 一些必要的特殊说明
@@ -19,7 +19,7 @@ CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参�
 
 | 实现 | 位置 | 技术栈 | 状态 |
 | --- | --- | --- | --- |
-| **原生版（主推）** | [`native/`](native/) | C++20 / Win32 / WinHTTP，无第三方运行时依赖 | v0.3.4，持续更新，提供编译成品下载 |
+| **原生版（主推）** | [`native/`](native/) | C++20 / Win32 / WinHTTP，无第三方运行时依赖 | v0.4.0，持续更新，提供编译成品下载 |
 | **Python 版** | [`cmdagent/`](cmdagent/) | Python 3.10+，纯标准库 | v0.1.0，早期参考实现 |
 
 ## 特性（原生版）
@@ -31,12 +31,13 @@ CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参�
 - **多模型供应商**：每个供应商是独立配置对象（自己的 Base URL、API Key、模型列表、超时等），统一以 `[供应商名] 模型名` 展示，会话内可随时切换；支持 `reasoning_effort` 思考强度（`/effort`、`/dealful` 或消息末尾 `-high`）。
 - **会话与记忆**：会话自动保存，支持 `--continue` / `--resume`、`/sessions`、`/export`、`/compact`、`/undo`；自动读取项目根部的 `CMDAGENT.md` / `AGENTS.md` 作为项目记忆，`/init` 可让模型生成。
 - **Skill 与 MCP**：支持 `SKILL.md` 技能包（`/skill add`、`/skill new`）；MCP 客户端同时支持 stdio 与 Streamable HTTP/HTTPS（`/mcp add` 提供逐项向导）。
-- **可编辑提示词**：`Promot\` 目录下的 `system.md`、`smart_approval.md`、`compact.md` 可以直接修改，`/prompt reload` 立即生效。
+- **可编辑提示词与角色系统**：`Promot\` 目录下的 `system.md`、`smart_approval.md`、`compact.md` 可以直接修改，`/prompt reload` 立即生效；`Promot\roles\<角色名>\` 支持自定义角色，`system.md` 作为系统提示词、`tone.md` 作为独立语气文件随用户消息发送，用 `/role` 切换、`/role add <名称>` 新建。
+- **Base URL 防呆与配置自愈**：忘记写 `http://` / `https://` 时自动补全（公网默认 `https://`，本机/内网默认 `http://`）；非法地址会被明确拒绝并保留原配置，写盘前再次校验，旧配置里缺少协议的地址也会自动修复，不再因为一个地址写错导致整个 `Data` 无法使用。
 - **终端体验**：流式输出、思考过程展示、彩色界面（尊重 `NO_COLOR`）、输入历史与 Tab 补全、每轮 token 用量明细、`/doctor` 环境自检。
 
 ## 下载安装
 
-前往 **[Releases](https://github.com/Saradaki/CMDAgent/releases)** 下载最新版本 `CMDAgent-v0.3.4-win64.zip`，解压到任意目录后直接运行：
+前往 **[Releases](https://github.com/Saradaki/CMDAgent/releases)** 下载最新版本（当前源码版本 `v0.4.0`；源码仓库不包含编译成品，若该版本成品附件尚未上传，可按下方「从源码构建」自行生成），解压到任意目录后直接运行：
 
 ```powershell
 .\CMDAgent.exe
@@ -107,6 +108,7 @@ CMDAgent doctor                               # 环境、配置与 API 连通性
 | `/init` | 让模型分析项目并生成 `CMDAGENT.md` |
 | `/skill add <路径>`、`/skill new [名称]` | 管理 Skill |
 | `/mcp add` | 快速添加 MCP 服务（stdio 或 Streamable HTTP） |
+| `/role [名称]`、`/role add <名称>` | 查看 / 切换 / 新建角色（`system.md` 进系统提示词，`tone.md` 随用户消息发送） |
 | `/doctor` | 逐供应商检查 Key 与 API 连通性 |
 | `/prompt reload` | 重新加载 `Promot\` 下的提示词模板 |
 | `/exit` | 退出（自动保存会话） |
@@ -168,7 +170,7 @@ python -m unittest discover -s tests
 
 ```text
 .
-├── native/                 原生 C++20 / Win32 版（主推，v0.3.4）
+├── native/                 原生 C++20 / Win32 版（主推，v0.4.0）
 │   ├── include/cmdagent/   头文件（配置、权限、安全、MCP、HTTP 等）
 │   ├── src/                实现源码
 │   ├── tests/              原生单元测试（native_tests.cpp）

@@ -17,6 +17,7 @@
 #include "cmdagent/permissions.hpp"
 #include "cmdagent/prompts.hpp"
 #include "cmdagent/reasoning.hpp"
+#include "cmdagent/roles.hpp"
 #include "cmdagent/safety.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
@@ -111,6 +112,11 @@ bool has_risk(const ValidationResult& result, const std::string& category) {
     return std::any_of(result.risks.begin(), result.risks.end(), [&](const Risk& risk) { return risk.category == category; });
 }
 
+bool throws_config_error(const std::function<void()>& action) {
+    try { action(); } catch (const ConfigError&) { return true; } catch (...) { return false; }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 
 void test_config_defaults(const fs::path& base, const fs::path& workspace) {
@@ -144,6 +150,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     config.permissions.confirm_mcp_tools = true;
     config.ui.show_reasoning = false;
     config.ui.command_window = false;
+    config.roles.active = "code-reviewer";
     check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
     check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 3 &&
@@ -154,6 +161,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
     check(!reloaded.ui.command_window, "新窗口面板开关持久化");
+    check(reloaded.roles.active == "code-reviewer", "当前角色持久化");
 
     json legacy = default_config_data(workspace, workspace / L"skills");
     legacy.erase("permissions");
@@ -164,8 +172,8 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     legacy["api"].erase("recent_models");
     AppConfig parsed = AppConfig::from_json(base / L"legacy.json", legacy);
     check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
-          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && parsed.ui.command_window,
-          "不含新配置段的旧配置保持兼容");
+          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && parsed.ui.command_window &&
+          parsed.roles.active.empty(), "不含新配置段的旧配置保持兼容");
     check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == "[openai] " + parsed.api.model,
           "旧配置缺少 recent_models 时补入当前模型（[供应商] 模型 格式）");
     check(!parsed.permissions.confirm_overwrite && !parsed.permissions.confirm_mcp_tools, "旧配置缺省关闭新增确认开关");
@@ -1796,6 +1804,106 @@ void test_prompts_and_runtime() {
           "智能审批与压缩提示词模板内容完整");
 }
 
+void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace) {
+    check(normalize_base_url("openrouter.ai/api/v1/") == "https://openrouter.ai/api/v1", "缺少协议时自动补全 https:// 并去末尾斜杠");
+    check(normalize_base_url("HTTP://Example.COM/v1/") == "http://Example.COM/v1", "保留 http 协议并规范化协议大小写");
+    check(normalize_base_url("localhost:11434/v1") == "http://localhost:11434/v1", "本机地址缺少协议时自动补全 http://");
+    check(normalize_base_url("192.168.1.20:8080/v1") == "http://192.168.1.20:8080/v1", "内网地址缺少协议时自动补全 http://");
+    check(throws_config_error([]() { normalize_base_url("ftp://example.com"); }), "normalize_base_url 拒绝非 http(s) 协议");
+    check(throws_config_error([]() { normalize_base_url("https:/example.com"); }), "normalize_base_url 拒绝错误协议格式");
+    check(throws_config_error([]() { normalize_base_url("https://"); }), "normalize_base_url 拒绝空主机名");
+
+    // 旧版坏配置：供应商 base_url 忘记协议，不应再让整个配置加载失败，而是自动补全。
+    json data = default_config_data(workspace, workspace / L"skills");
+    data["providers"] = json::array({
+        json{{"name", "openrouter"}, {"base_url", "openrouter.ai/api/v1"}, {"api_key", "sk-or"}, {"models", {"openai/gpt-4o"}}},
+        json{{"name", "local"}, {"base_url", "127.0.0.1:11434/v1"}, {"models", {"qwen2.5"}}}
+    });
+    data["api"]["provider"] = "openrouter";
+    data["api"]["model"] = "openai/gpt-4o";
+    data["api"]["base_url"] = "openrouter.ai/api/v1";
+    AppConfig healed = AppConfig::from_json(base / L"missing-scheme.json", data);
+    check(healed.find_provider("openrouter") != nullptr && healed.find_provider("openrouter")->base_url == "https://openrouter.ai/api/v1" &&
+          healed.find_provider("local") != nullptr && healed.find_provider("local")->base_url == "http://127.0.0.1:11434/v1" &&
+          healed.api.base_url == "https://openrouter.ai/api/v1",
+          "缺少协议的旧配置自动修复并可正常加载（Data 不再报废）");
+    check(healed.persist(), "修复后的配置可正常保存");
+    AppConfig healed_reloaded = load_config(healed.path);
+    check(healed_reloaded.find_provider("openrouter")->base_url == "https://openrouter.ai/api/v1" &&
+          healed_reloaded.find_provider("local")->base_url == "http://127.0.0.1:11434/v1",
+          "修复后的 Base URL 已写回配置文件");
+
+    AppConfig invalid = test_config(base / L"invalid", workspace);
+    invalid.persist();
+    const std::string original_url = invalid.api.base_url;
+    invalid.api.base_url = "ftp://invalid.example";
+    invalid.providers[0].base_url = "not a url";
+    check(!invalid.persist(), "persist 拒绝把非法 Base URL 写入配置");
+    check(load_config(invalid.path).api.base_url == original_url, "非法 Base URL 保存失败时不会覆盖原有可用配置");
+
+    // 角色：文件、列表、切换持久化与提示词 / 语气注入。
+    ensure_prompt_files();
+    check(is_default_role("default") && role_exists("default") && resolve_role_name("default") == "default",
+          "内置 default 角色始终存在");
+    const fs::path role_dir = create_role_template("测试角色");
+    check(fs::is_regular_file(role_dir / L"system.md") && fs::is_regular_file(role_dir / L"tone.md"),
+          "create_role_template 创建 system.md 与 tone.md");
+    check(throws_config_error([]() { create_role_template("测试角色"); }), "create_role_template 拒绝重名角色");
+    check(throws_config_error([]() { create_role_template("../bad"); }), "create_role_template 拒绝路径穿越名称");
+    check(throws_config_error([]() { normalize_role_name("default"); }), "不能新建内置 default 角色");
+    check(throws_config_error([]() { remove_role("default"); }), "不能删除内置 default 角色");
+    write_text_file(role_dir / L"system.md", "你是测试角色，今天是 {{DATE}}。");
+    write_text_file(role_dir / L"tone.md", "说话简短直接，不用敬语。");
+    check(load_role_system_prompt("测试角色", {{"DATE", "2026-12-27"}}).find("2026-12-27") != std::string::npos,
+          "角色 system.md 支持提示词变量渲染");
+    check(load_role_tone("测试角色").find("说话简短直接") != std::string::npos, "可读取独立 tone.md 文件");
+    bool listed = false;
+    for (const RoleInfo& role : list_roles()) {
+        if (!role.is_default && role.name == "测试角色" && role.has_system && role.has_tone) listed = true;
+    }
+    check(listed, "list_roles 列出用户角色及文件状态");
+
+    AppConfig role_config = test_config(base / L"role-config", workspace);
+    role_config.roles.active = "测试角色";
+    check(role_config.persist(), "当前角色持久化成功");
+    AppConfig role_reloaded = load_config(role_config.path);
+    check(role_reloaded.roles.active == "测试角色", "重新加载配置后保留当前角色");
+
+    WorkspaceManager manager(role_config);
+    SkillManager skills(role_config);
+    ApprovalScript script;
+    PermissionManager permissions(role_config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    FakeClient* raw = client.get();
+    raw->responses.push_back(json{{"role", "assistant"}, {"content", "好的"}});
+    Agent agent(role_config, client, manager, skills, permissions);
+    check(agent.run("汇报进度", 2) == "好的", "带角色 Agent 可正常执行");
+    const std::string system_content = agent.messages().at(0).at("content").get<std::string>();
+    check(system_content.find("角色设定（测试角色）") != std::string::npos && system_content.find("你是测试角色") != std::string::npos &&
+          system_content.find("{{DATE}}") == std::string::npos,
+          "角色 system.md 追加到 system 消息并渲染变量");
+    const json sent = raw->last_messages;
+    const std::string sent_user = sent.at(1).at("content").get<std::string>();
+    check(sent_user.find("汇报进度") != std::string::npos && sent_user.find("说话简短直接") != std::string::npos &&
+          sent_user.find("[语气要求") != std::string::npos,
+          "tone.md 随 user 消息一并发送");
+    check(agent.messages().at(1).at("content").get<std::string>() == "汇报进度",
+          "tone.md 只随请求发送，不写入会话历史");
+
+    role_config.roles.active.clear();
+    agent.refresh_system_prompt();
+    check(agent.messages().at(0).at("content").get<std::string>().find("角色设定（测试角色）") == std::string::npos,
+          "切回默认角色后不再附加角色系统提示词");
+    remove_role("测试角色");
+    check(!role_exists("测试角色") && resolve_role_name("测试角色").empty(), "remove_role 删除用户角色");
+    check(throws_config_error([]() { remove_role("不存在的角色"); }), "remove_role 对不存在的角色报错");
+
+    json bad_role_data = default_config_data(workspace, workspace / L"skills");
+    bad_role_data["roles"]["active"] = "../evil";
+    AppConfig bad_role = AppConfig::from_json(base / L"bad-role.json", bad_role_data);
+    check(bad_role.roles.active.empty(), "配置中的非法角色名回退默认角色而不阻止启动");
+}
+
 TestEnv make_env() {
     TestEnv env;
     env.base = temporary_directory();
@@ -1931,6 +2039,10 @@ int main() {
     });
     cmdagent::run_test("prompts and runtime", [&] {
         cmdagent::test_prompts_and_runtime();
+    });
+    cmdagent::run_test("roles and url recovery", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_roles_and_url_recovery(env.base, env.workspace);
     });
     cmdagent::run_test("bootstrap window launch", [&] {
         cmdagent::test_bootstrap_window_launch();
