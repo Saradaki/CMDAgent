@@ -4,6 +4,15 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.4.2 更新（安全加固：修补静默高危命令审批 + 补全忽略规则）
+
+- **修补 PowerShell 子表达式 / 括号内命令的静默删除绕过**：`Write-Output $(Remove-Item ...)`、`(Remove-Item ...)` 等写法会递归检查括号内命令，同时触发 `subexpression` 与 `delete` 风险审批，不再借无害外层命令逃过确认；已授权程序规则也不再跳过风险分类。
+- **环境变量读取不再静默**：PowerShell 的 `$env:...`、`${env:...}`、`Env:`、`Environment:`、`.NET GetEnvironmentVariable`，以及 CMD 的 `%VAR%` 与 `set` 读取环境变量都会触发 `environment_access` 审批，避免 API Key 等敏感变量被无提示读取。
+- **越界路径检查补齐常见写法**：`-Path:C:\...`、`--output=...`、`--directory=...`、`-C ..`、`curl @..\file`、`$HOME`、`~`、`$env:TEMP` 等均纳入路径校验，并区分读写；`$PWD`、工作区内常规写入、重定向写、只读查找和 `Write-Output hello` 等安全操作仍免确认。
+- **加固 Python 无害内联代码白名单**：从直接放行白名单移除 `sys`、`operator`、`io`、`platform`、`string` 等模块，禁止下划线开头的标识符以及 `format` / `format_map`、`attrgetter`、`fileio` 等逃逸面，拦截 `sys.modules['os']`、`random._os`、`str.format` 等绕过方式。
+- **补全 `.gitignore`**：新增忽略 `native-config.json`、`Data/`、`Temp/`、`CMDAgent-src/`，降低将本机配置、密钥或运行期数据误提交到仓库的风险。
+- **测试与版本号**：新增 20 多条安全回归测试，全部原生测试通过；版本号统一更新为 `0.4.2`。旧版 Python 参考实现（`cmdagent/`）未作改动。
+
 ## 0.4.1 更新（供应商直接编辑 + 极简模式 + 提问与下载能力）
 
 - **供应商信息可编辑**：`/provider` 无参数进入交互面板时，用键盘 **↑/↓** 调整选择，当前选中项**红色高亮**；按 **Enter** 直接编辑该供应商（也可用 `/provider edit <名称|序号>`）。可修改名称、API Base URL、API Key（留空保留，`-` 清空）、API Key 环境变量、预置模型列表（逗号或空格分隔）；地址输入继续走 `normalize_base_url()` 校验，改当前供应商会自动同步运行时 `api` 快照并写盘，改错无需删除重建。面板仍支持 `s` 设为当前、`a` 新增、`d` 删除、`q`/Esc 退出；模拟终端下退回原文本面板。

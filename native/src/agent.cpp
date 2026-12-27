@@ -945,7 +945,7 @@ std::string Agent::download_file(const json& arguments) {
         options.url = current_url;
         options.timeout_seconds = timeout;
         options.max_body_bytes = max_bytes;
-        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.1")}};
+        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.2")}};
         result = http_request(options);
         if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消下载。");
         if (!result.ok) throw AgentError("下载失败：" + (result.error.empty() ? "网络错误" : result.error));

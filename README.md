@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#运行环境)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](native/CMakeLists.txt)
-[![Release](https://img.shields.io/badge/release-v0.4.1-orange.svg)](https://github.com/Saradaki/CMDAgent/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.2-orange.svg)](https://github.com/Saradaki/CMDAgent/releases)
 
 
 ## 一些必要的特殊说明
@@ -19,7 +19,7 @@ CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参�
 
 | 实现 | 位置 | 技术栈 | 状态 |
 | --- | --- | --- | --- |
-| **原生版（主推）** | [`native/`](native/) | C++20 / Win32 / WinHTTP，无第三方运行时依赖 | v0.4.1，持续更新，提供编译成品下载 |
+| **原生版（主推）** | [`native/`](native/) | C++20 / Win32 / WinHTTP，无第三方运行时依赖 | v0.4.2，持续更新，提供编译成品下载 |
 | **Python 版** | [`cmdagent/`](cmdagent/) | Python 3.10+，纯标准库 | v0.1.0，早期参考实现 |
 
 ## 特性（原生版）
@@ -37,7 +37,7 @@ CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参�
 
 ## 下载安装
 
-前往 **[Releases](https://github.com/Saradaki/CMDAgent/releases)** 下载最新版本（当前源码版本 `v0.4.1`；源码仓库不包含编译成品，编译成品只放在对应版本的 Release 附件中，若附件尚未上传可按下方「从源码构建」自行生成），解压到任意目录后直接运行：
+前往 **[Releases](https://github.com/Saradaki/CMDAgent/releases)** 下载最新版本（当前源码版本 `v0.4.2`；源码仓库不包含编译成品，编译成品只放在对应版本的 Release 附件中，若附件尚未上传可按下方「从源码构建」自行生成），解压到任意目录后直接运行：
 
 ```powershell
 .\CMDAgent.exe
@@ -170,7 +170,7 @@ python -m unittest discover -s tests
 
 ```text
 .
-├── native/                 原生 C++20 / Win32 版（主推，v0.4.1）
+├── native/                 原生 C++20 / Win32 版（主推，v0.4.2）
 │   ├── include/cmdagent/   头文件（配置、权限、安全、MCP、HTTP 等）
 │   ├── src/                实现源码
 │   ├── tests/              原生单元测试（native_tests.cpp）
