@@ -27,7 +27,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.4.0";
+const char* kVersion = "0.4.1";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -591,6 +591,33 @@ Approver console_approver(AppConfig& config, bool non_interactive) {
             if (lower == '\r' || lower == '\n') continue;
             out("\n  " + yellow("请输入 y / s / a / n") + "\n");
         }
+    };
+}
+
+bool prompt_line(const std::string& prompt, std::string& line);
+
+// Agent ask_user 工具的终端交互：显示问题与可选选项，支持输入序号选择或直接输入自定义回答，回车取消。
+QuestionHandler console_questioner(bool non_interactive) {
+    if (non_interactive) return {};
+    return [](const std::string& question, const std::vector<std::string>& options) -> std::optional<std::string> {
+        if (!stdin_is_console()) return std::nullopt;
+        out("\n" + cyan("╭────────────────────────────────────────────────────────────") + "\n");
+        out("  " + cyan("│ ") + bold("Agent 提问") + "\n");
+        out("  " + cyan("│ ") + bold(question) + "\n");
+        for (std::size_t index = 0; index < options.size(); ++index) {
+            out("  " + cyan("│ ") + green("[" + std::to_string(index + 1) + "] ") + options[index] + "\n");
+        }
+        out("  " + cyan("╰────────────────────────────────────────────────────────────") + "\n");
+        std::string answer;
+        const std::string prompt = options.empty() ? "你的回答（直接回车取消）> " : "输入选项序号或直接回答（直接回车取消）> ";
+        if (!prompt_line(cyan(prompt), answer)) return std::nullopt;
+        answer = trim(answer);
+        if (answer.empty()) return std::nullopt;
+        if (!options.empty() && is_digits(answer)) {
+            const std::size_t index = static_cast<std::size_t>(std::stoul(answer));
+            if (index >= 1 && index <= options.size()) return options[index - 1];
+        }
+        return answer;
     };
 }
 
@@ -2028,6 +2055,137 @@ std::string provider_display_model(const AppConfig& config, const ProviderConfig
     return "";
 }
 
+std::size_t display_cells(const std::string& text) {
+    std::size_t cells = 0;
+    for (wchar_t ch : wide_from_utf8(text)) cells += static_cast<std::size_t>(wchar_display_cells(ch));
+    return cells;
+}
+
+std::string fit_display_cells(const std::string& text, std::size_t max_cells) {
+    const std::wstring wide = wide_from_utf8(text);
+    std::wstring out_wide;
+    std::size_t cells = 0;
+    bool truncated = false;
+    for (wchar_t ch : wide) {
+        const std::size_t width = static_cast<std::size_t>(wchar_display_cells(ch));
+        if (cells + width > max_cells) { truncated = true; break; }
+        out_wide.push_back(ch);
+        cells += width;
+    }
+    return utf8_from_wide(out_wide) + (truncated ? "…" : "");
+}
+
+std::string pad_display_cells(const std::string& text, std::size_t target_cells) {
+    const std::size_t cells = display_cells(text);
+    return cells >= target_cells ? text : text + std::string(target_cells - cells, ' ');
+}
+
+std::string red_highlight(const std::string& text) { return paint("1;97;41", text); }
+
+// 编辑已有供应商：直接回车保留原值；API Key / 环境变量 / 预置模型输入 - 可清空。
+void edit_provider_interactive(AppConfig& config, const std::string& target_name) {
+    ProviderConfig* provider = config.find_provider(target_name);
+    if (!provider) { out_line(red("未知供应商：") + target_name); return; }
+    const std::string old_name = provider->name;
+    out_line(bold("编辑供应商") + dim(" [" + old_name + "]（直接回车保留原值）"));
+    std::string input;
+    std::string new_name;
+    std::string new_url;
+    std::string new_key;
+    std::string new_env;
+    std::string new_models;
+    if (!prompt_line("供应商名称 [" + provider->name + "]：", input)) return;
+    new_name = trim(input);
+    if (!prompt_line("API Base URL [" + provider->base_url + "]：", input)) return;
+    new_url = trim(input);
+    const std::string key_status = trim(provider->api_key).empty() ? "(未设置)" : "(已设置)";
+    if (!prompt_line("API Key " + key_status + "（留空保留，输入 - 清空）：", input)) return;
+    new_key = trim(input);
+    const std::string env_status = trim(provider->api_key_env).empty() ? "(无)" : "[" + provider->api_key_env + "]";
+    if (!prompt_line("API Key 环境变量 " + env_status + "（留空保留，输入 - 清空）：", input)) return;
+    new_env = trim(input);
+    std::string models_text;
+    for (std::size_t index = 0; index < provider->models.size(); ++index) {
+        if (index > 0) models_text += ", ";
+        models_text += provider->models[index];
+    }
+    if (!prompt_line("预置模型列表 [" + models_text + "]（留空保留，输入 - 清空，逗号或空格分隔）：", input)) return;
+    new_models = trim(input);
+
+    bool changed = false;
+    std::string working_name = old_name;
+    if (!new_name.empty() && !iequals(new_name, old_name)) {
+        try {
+            config.rename_provider(old_name, new_name);
+            const ProviderConfig* renamed = config.find_provider(new_name);
+            working_name = renamed ? renamed->name : new_name;
+            changed = true;
+        } catch (const std::exception& error) {
+            out_line(red("供应商名称未修改：") + error.what());
+        }
+    }
+    ProviderConfig* target = config.find_provider(working_name);
+    if (!target) { out_line(red("找不到供应商，编辑已取消。")); return; }
+    if (!new_url.empty()) {
+        try {
+            const std::string normalized = normalize_base_url(new_url, "API Base URL");
+            if (!iequals(normalized, new_url)) out_line(dim("已自动规范化 API Base URL：" + normalized));
+            if (target->base_url != normalized) { target->base_url = normalized; changed = true; }
+        } catch (const std::exception& error) {
+            out_line(red("API Base URL 未修改：") + error.what());
+        }
+    }
+    if (new_key == "-") {
+        if (!target->api_key.empty()) { target->api_key.clear(); changed = true; }
+    } else if (!new_key.empty()) {
+        target->api_key = new_key;
+        if (!target->api_key_env.empty()) target->api_key_env.clear();
+        changed = true;
+    }
+    if (new_env == "-") {
+        if (!target->api_key_env.empty()) { target->api_key_env.clear(); changed = true; }
+    } else if (!new_env.empty() && target->api_key_env != new_env) {
+        target->api_key_env = new_env;
+        changed = true;
+    }
+    if (new_models == "-") {
+        if (!target->models.empty()) { target->models.clear(); changed = true; }
+    } else if (!new_models.empty()) {
+        std::string cleaned = new_models;
+        for (const std::string& separator : {std::string("，"), std::string("；"), std::string(","), std::string(";")}) {
+            std::size_t pos = 0;
+            while ((pos = cleaned.find(separator, pos)) != std::string::npos) {
+                cleaned.replace(pos, separator.size(), " ");
+                pos += 1;
+            }
+        }
+        std::istringstream stream(cleaned);
+        std::vector<std::string> models;
+        std::string item;
+        while (stream >> item) {
+            item = trim(item);
+            if (item.empty()) continue;
+            bool duplicate = false;
+            for (const std::string& existing : models) if (iequals(existing, item)) { duplicate = true; break; }
+            if (!duplicate) models.push_back(item);
+        }
+        if (models != target->models) {
+            target->models = models;
+            if (target->last_model.empty() && !target->models.empty()) target->last_model = target->models.front();
+            changed = true;
+        }
+    }
+    if (iequals(config.api.provider, target->name)) {
+        config.api.base_url = target->base_url;
+        config.api.api_key = target->api_key;
+        config.api.api_key_env = target->api_key_env;
+    }
+    const bool saved = config.persist();
+    if (!changed) out_line(dim("未修改任何供应商信息。"));
+    else out_line(green("✓ ") + "已更新供应商 " + bold("[" + target->name + "]") + " · " + target->base_url +
+                   dim(saved ? " · 配置已保存" : " · 配置保存失败，本次运行仍生效"));
+}
+
 void print_provider_list(const AppConfig& config) {
     out_line(bold("模型供应商") + dim("（" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "] · 模型 " + config.active_model_label() + "）"));
     for (std::size_t index = 0; index < config.providers.size(); ++index) {
@@ -2039,12 +2197,98 @@ void print_provider_list(const AppConfig& config) {
         out_line(dim("     模型：") + (model.empty() ? dim("(未指定)") : format_model_label(provider.name, model)) +
                  dim(" · 预置模型 " + std::to_string(provider.models.size()) + " 个"));
     }
-    out_line(dim("操作：/provider <名称|序号> 切换 · /provider add 新增 · /provider remove <名称|序号> 删除 · /provider rename <旧名> <新名> 重命名"));
-    out_line(dim("也可以用 /models 浏览全部供应商模型；用 /setup 修改当前供应商的名称/地址/Key/模型。"));
+    out_line(dim("操作：/provider <名称|序号> 切换 · /provider edit <名称|序号> 编辑 · /provider add 新增 · /provider remove <名称|序号> 删除 · /provider rename <旧名> <新名> 重命名"));
+    out_line(dim("也可以用 /models 浏览全部供应商模型；/provider 无参数可在面板中按 ↑/↓ 选择后按 Enter 编辑。"));
 }
 
-// 供应商面板（独立窗口 / 内联共用）：展示所有已配置供应商并支持切换、新增与删除。
-void print_provider_panel(AppConfig& config) {
+// 交互式供应商面板：↑/↓ 调整选择，选中行红色高亮；Enter 编辑，s 切换，a 新增，d 删除，q 退出。
+void run_provider_panel_arrows(AppConfig& config) {
+    std::size_t selected = 0;
+    for (std::size_t index = 0; index < config.providers.size(); ++index) {
+        if (iequals(config.providers[index].name, config.api.provider)) { selected = index; break; }
+    }
+    out_line(bold("模型供应商") + dim("（" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "]）"));
+    out_line(dim("↑/↓ 调整选择（红色高亮） · Enter 编辑所选供应商 · s 设为当前 · a 新增 · d 删除 · q 退出"));
+    enum class PanelAction { None, Edit, Switch, Add, Remove, Quit };
+    PanelAction action = PanelAction::None;
+    std::size_t chosen = selected;
+    bool drawn = false;
+    {
+        ScopedRawConsoleInput raw(true);
+        auto draw = [&]() {
+            if (drawn) out("\x1b[" + std::to_string(config.providers.size()) + "A");
+            for (std::size_t index = 0; index < config.providers.size(); ++index) {
+                const ProviderConfig& provider = config.providers[index];
+                const bool active = iequals(provider.name, config.api.provider);
+                const std::string model = provider_display_model(config, provider);
+                std::string row = std::string(active ? "● " : "○ ") + "[" + provider.name + "]  " + provider.base_url + "  ·  模型 " +
+                                  (model.empty() ? std::string("(未指定)") : format_model_label(provider.name, model));
+                row = fit_display_cells(row, 74);
+                if (index == selected) row = red_highlight(" ▶ " + pad_display_cells(row, 78));
+                else row = "   " + row;
+                out("\r\x1b[2K" + row + "\n");
+            }
+            drawn = true;
+        };
+        draw();
+        while (true) {
+            const wint_t ch = _getwch();
+            if (ch == 0 || ch == 0xE0) {
+                const wint_t code = _getwch();
+                if (code == 72 || code == 141) { // Up
+                    if (!config.providers.empty()) selected = (selected + config.providers.size() - 1) % config.providers.size();
+                    draw();
+                } else if (code == 80 || code == 145) { // Down
+                    if (!config.providers.empty()) selected = (selected + 1) % config.providers.size();
+                    draw();
+                }
+                continue;
+            }
+            if (ch == 3 || ch == 27 || ch == 'q' || ch == 'Q') { action = PanelAction::Quit; chosen = selected; break; }
+            if (ch == 13 || ch == '\r' || ch == '\n' || ch == 'e' || ch == 'E') { action = PanelAction::Edit; chosen = selected; break; }
+            if (ch == 's' || ch == 'S') { action = PanelAction::Switch; chosen = selected; break; }
+            if (ch == 'a' || ch == 'A') { action = PanelAction::Add; break; }
+            if (ch == 'd' || ch == 'D') { action = PanelAction::Remove; chosen = selected; break; }
+        }
+    }
+    out("\n");
+    if (action == PanelAction::Edit && chosen < config.providers.size()) {
+        edit_provider_interactive(config, config.providers[chosen].name);
+        return;
+    }
+    if (action == PanelAction::Add) { add_provider_interactive(config); return; }
+    if (action == PanelAction::Quit || action == PanelAction::None) return;
+    if (chosen >= config.providers.size()) return;
+    const std::string target = config.providers[chosen].name;
+    if (action == PanelAction::Switch) {
+        try {
+            config.switch_provider(target);
+            const bool saved = config.persist();
+            out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
+                     dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+            if (config.api.model.empty()) out_line(dim("提示：该供应商尚未指定模型（不会沿用其他供应商的模型），请用 /models 或 /model 选择模型。"));
+        } catch (const std::exception& error) {
+            out_line(red("切换供应商失败：") + error.what());
+        }
+        return;
+    }
+    if (action == PanelAction::Remove) {
+        std::string confirm;
+        if (!prompt_line(yellow("确认删除供应商 [" + target + "]？输入 y 确认，其他取消："), confirm)) return;
+        if (!iequals(trim(confirm), "y") && !iequals(trim(confirm), "yes") && trim(confirm) != "是") { out_line(dim("已取消删除。")); return; }
+        try {
+            config.remove_provider(target);
+            const bool saved = config.persist();
+            out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
+                     bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+        } catch (const std::exception& error) {
+            out_line(red("删除供应商失败：") + error.what());
+        }
+    }
+}
+
+// 非交互环境下的文本供应商面板（保持管道/脚本兼容）。
+void print_provider_panel_text(AppConfig& config) {
     print_provider_list(config);
     out_line(dim("输入序号或供应商名称切换 · a 新增供应商 · d <序号|名称> 删除 · 回车退出。"));
     std::string answer;
@@ -2100,6 +2344,13 @@ void print_provider_panel(AppConfig& config) {
     }
 }
 
+// 供应商面板（独立窗口 / 内联共用）：交互终端下用 ↑/↓ + 红色高亮选择；非交互环境保留文本输入。
+void print_provider_panel(AppConfig& config) {
+    if (!stdin_is_console() || !stdout_is_console()) { print_provider_list(config); return; }
+    if (g_vt_enabled) { run_provider_panel_arrows(config); return; }
+    print_provider_panel_text(config);
+}
+
 const char* repl_help() {
     return "可用命令：\n"
            "  /help                        显示帮助（在新窗口打开）\n"
@@ -2107,7 +2358,7 @@ const char* repl_help() {
            "  /usage | /cost               查看本次运行与最近一轮的 token 用量明细\n"
            "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
-           "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；add 新增、remove 删除、rename 重命名\n"
+           "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；无参数面板支持 ↑/↓ 选择、Enter 编辑；add 新增、edit 编辑、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
            "  /effort [强度|auto]          查看或设置本对话思考强度（同消息末尾 -强度；auto 恢复模型默认）\n"
            "  /dealful <模型> <强度|auto>  调整某模型的默认思考强度（别名 /default；按供应商独立保存，例：/dealful [deepseek] deepseek-reasoner high）\n"
@@ -2153,7 +2404,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.4.0 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+    return "CMDAgent Native 0.4.1 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -2735,7 +2986,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
     McpManager mcp(config, workspace.primary_root().path);
     mcp.start_all();
     Agent agent(config, client, workspace, skills, permissions,
-                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp);
+                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp,
+                console_questioner(options.non_interactive || !stdin_is_console()));
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
     std::string session_id = unique_session_id(store);
@@ -3244,13 +3496,46 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (command == "/provider" || command == "/providers") {
             if (argument.empty()) {
                 if (launch_aux_panel({"provider"})) return true;
-                print_provider_list(config);
+                print_provider_panel(config);
+                agent.reload_skills();
+                sync_reasoning_effort();
                 return true;
             }
             const std::string action = lower_ascii(argument);
             if (action == "add" || action == "new") {
                 add_provider_interactive(config);
                 agent.reload_skills();
+                return true;
+            }
+            if (action == "edit" || action == "change" || action == "modify" || action.starts_with("edit ") || action.starts_with("change ") ||
+                action.starts_with("modify ")) {
+                std::string target = answer_argument(argument);
+                if (target.empty()) {
+                    if (stdin_is_console() && stdout_is_console() && g_vt_enabled) {
+                        print_provider_panel(config); // 交互面板：↑/↓ 选择后 Enter 直接进入编辑
+                        agent.reload_skills();
+                        sync_reasoning_effort();
+                    } else {
+                        out_line("用法：/provider edit <名称|序号>；交互终端下也可在 /provider 面板用 ↑/↓ 选择后按 Enter 编辑。");
+                    }
+                    return true;
+                }
+                if (is_digits(target)) {
+                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    if (index < 1 || index > config.providers.size()) {
+                        out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。"));
+                        return true;
+                    }
+                    target = config.providers[index - 1].name;
+                }
+                const ProviderConfig* existing = config.find_provider(target);
+                if (!existing) {
+                    out_line(red("未知供应商：") + target + dim("；输入 /provider 查看已配置的供应商。"));
+                    return true;
+                }
+                edit_provider_interactive(config, existing->name);
+                agent.reload_skills();
+                sync_reasoning_effort();
                 return true;
             }
             if (action == "remove" || action == "del" || action == "delete" || action.starts_with("remove ") ||
@@ -3444,7 +3729,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             auto current_role_label = [&]() { return config.roles.active.empty() ? std::string("default（默认）") : config.roles.active; };
             auto role_usage = [&]() {
                 out_line(bold("角色命令") + dim("（角色目录：" + path_text(roles_directory()) + "）"));
-                out_line("  /role                               查看全部角色与当前角色");
+                out_line("  /role list                          查看全部角色与当前角色（内置：default、极简模式）");
                 out_line("  /role <名称>                        切换角色（/role default 回到默认角色）");
                 out_line("  /role add <名称>                    新建角色模板并立即切换");
                 out_line("  /role remove <名称>                 删除用户角色（默认角色不可删除）");
@@ -3486,6 +3771,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     if (role.is_default) {
                         row += dim("  使用 Promot\\system.md，无附加语气");
                     } else {
+                        if (role.builtin) row += dim("  [内置]");
                         row += dim("  系统提示词 ") + (role.has_system ? green("✓") : dim("—")) +
                                dim(" · 语气 ") + (role.has_tone ? green("✓") : dim("—")) +
                                dim(" · " + path_text(role.directory));
@@ -4130,7 +4416,8 @@ int run_task_command(AppConfig& config, const Options& options) {
     McpManager mcp(config, workspace.primary_root().path);
     mcp.start_all();
     Agent agent(config, client, workspace, skills, permissions,
-                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp);
+                [&renderer](const std::string& event, const json& data) { renderer.handle(event, data); }, &mcp,
+                console_questioner(options.non_interactive || !stdin_is_console()));
     SessionStore store(config.base_dir() / wide_from_utf8(config.session.dir));
 
     std::string session_id = unique_session_id(store);

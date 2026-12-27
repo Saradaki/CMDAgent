@@ -1,4 +1,5 @@
 #include "cmdagent/agent.hpp"
+#include "cmdagent/http.hpp"
 #include "cmdagent/prompts.hpp"
 #include "cmdagent/roles.hpp"
 
@@ -113,6 +114,106 @@ void atomic_write_file(const fs::path& path, const std::string& content) {
     }
 }
 
+std::string validate_download_url(const std::string& raw) {
+    std::string value = trim(raw);
+    if (value.empty()) throw std::invalid_argument("下载 URL 不能为空。");
+    for (unsigned char c : value) {
+        if (c <= 0x20 || c == 0x7F) throw std::invalid_argument("下载 URL 不能包含空白或控制字符。");
+    }
+    std::string lower = lower_ascii(value);
+    std::size_t scheme_pos = value.find("://");
+    if (scheme_pos == std::string::npos) {
+        if ((lower.starts_with("http:/") && !lower.starts_with("http://")) ||
+            (lower.starts_with("https:/") && !lower.starts_with("https://"))) {
+            throw std::invalid_argument("下载 URL 格式不正确，应为 http:// 或 https://。");
+        }
+        value = std::string((lower.starts_with("localhost") || lower.starts_with("127.") || lower.starts_with("192.168.") ||
+                             lower.starts_with("10.") || lower.starts_with("[::1]")) ? "http://" : "https://") + value;
+        lower = lower_ascii(value);
+        scheme_pos = value.find("://");
+    }
+    const std::string scheme = lower.substr(0, scheme_pos);
+    if (scheme != "http" && scheme != "https") throw std::invalid_argument("下载 URL 仅支持 http:// 或 https://。");
+    value = scheme + value.substr(scheme_pos);
+    const std::size_t host_begin = scheme_pos + 3;
+    const std::size_t host_end = value.find_first_of("/?#", host_begin);
+    const std::string authority = value.substr(host_begin, (host_end == std::string::npos ? value.size() : host_end) - host_begin);
+    if (authority.empty() || authority.front() == ':') throw std::invalid_argument("下载 URL 缺少主机名。");
+    return value;
+}
+
+std::string resolve_redirect_url(const std::string& base, const std::string& raw_location) {
+    const std::string location = trim(raw_location);
+    if (location.empty()) throw AgentError("重定向响应缺少 Location 头。");
+    const std::string lower = lower_ascii(location);
+    if (lower.starts_with("http://") || lower.starts_with("https://")) return validate_download_url(location);
+    const std::size_t scheme_end = base.find("://");
+    if (scheme_end == std::string::npos) throw AgentError("无法解析重定向地址：" + base);
+    const std::string scheme = base.substr(0, scheme_end);
+    if (location.starts_with("//")) return validate_download_url(scheme + ":" + location);
+    const std::size_t authority_end = base.find_first_of("/?#", scheme_end + 3);
+    const std::string origin = authority_end == std::string::npos ? base : base.substr(0, authority_end);
+    if (location.starts_with("/")) return validate_download_url(origin + location);
+    std::string path_part = authority_end == std::string::npos ? "/" : base.substr(authority_end);
+    path_part = path_part.substr(0, path_part.find_first_of("?#"));
+    const std::size_t slash = path_part.rfind('/');
+    const std::string directory = slash == std::string::npos ? "/" : path_part.substr(0, slash + 1);
+    return validate_download_url(origin + directory + location);
+}
+
+std::string percent_decode_path(std::string value) {
+    std::string decoded;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        if (value[index] == '%' && index + 2 < value.size()) {
+            auto hex_value = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                return -1;
+            };
+            const int high = hex_value(value[index + 1]);
+            const int low = hex_value(value[index + 2]);
+            if (high >= 0 && low >= 0) {
+                decoded.push_back(static_cast<char>((high << 4) | low));
+                index += 2;
+                continue;
+            }
+        }
+        decoded.push_back(value[index]);
+    }
+    return decoded;
+}
+
+std::string download_filename_from_url(const std::string& url) {
+    std::string name = "download.bin";
+    const std::size_t scheme_end = url.find("://");
+    const std::size_t path_begin = scheme_end == std::string::npos ? 0 : scheme_end + 3;
+    const std::size_t slash = url.find('/', path_begin);
+    if (slash != std::string::npos) {
+        const std::size_t end = url.find_first_of("?#", slash);
+        std::string path = url.substr(slash, end == std::string::npos ? std::string::npos : end - slash);
+        const std::size_t last_slash = path.rfind('/');
+        std::string candidate = percent_decode_path(last_slash == std::string::npos ? path : path.substr(last_slash + 1));
+        std::string sanitized;
+        for (unsigned char c : candidate) {
+            if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') sanitized.push_back('_');
+            else sanitized.push_back(static_cast<char>(c));
+        }
+        while (!sanitized.empty() && (sanitized.back() == '.' || sanitized.back() == ' ')) sanitized.pop_back();
+        bool truncated = false;
+        sanitized = utf8_prefix(sanitized, 120, truncated);
+        if (!sanitized.empty() && sanitized != "." && sanitized != "..") name = sanitized;
+    }
+    return name;
+}
+
+void write_binary_file(const fs::path& path, const std::string& content) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    if (!stream) throw AgentError("无法写入文件：" + path_text(path));
+    stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!stream) throw AgentError("写入文件失败：" + path_text(path));
+}
+
 } // namespace
 
 const json& tool_schemas() {
@@ -180,14 +281,31 @@ const json& tool_schemas() {
                 {"max_results", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}, {"description", "最多返回的匹配行数，默认 100。"}}}
             }}, {"required", {"pattern"}}}}
         }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "ask_user"}, {"description", "向用户提出一个关键问题并等待回答（终端交互）。当需求有歧义、缺少必须由用户决定的信息或需要在多个方案中拍板时使用；简单确认优先一次只问一个最关键问题。非交互模式不可用。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"question", {{"type", "string"}, {"description", "要询问用户的问题，简明具体。"}}},
+                {"options", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "可选：2-8 个候选选项；用户也可直接输入自定义回答。"}}}
+            }}, {"required", {"question"}}}}
+        }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "download_file"}, {"description", "通过 HTTP/HTTPS 下载文件（模型、安装包、工具、文档、数据等）并直接保存到工作区，支持重定向。工作区内新文件直接下载；覆盖已有文件需 overwrite=true；工作区外路径需要授权。二进制安全，适合下载可执行文件/压缩包/模型等。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"url", {{"type", "string"}, {"description", "要下载的 http:// 或 https:// 地址（可省略协议，默认 https://）。"}}},
+                {"path", {{"type", "string"}, {"description", "可选：保存路径（相对主工作区或绝对路径）；省略则按 URL 文件名保存到主工作区根目录；传入已有目录则保存到该目录内。"}}},
+                {"overwrite", {{"type", "boolean"}, {"default", false}, {"description", "目标文件已存在时是否覆盖，默认 false（报错提示）。"}}},
+                {"timeout", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}, {"description", "单次请求超时秒数，默认 60，最大 600。"}}},
+                {"max_bytes", {{"type", "integer"}, {"minimum", 1}, {"maximum", 209715200}, {"description", "最大下载字节数，默认 50MB，上限 200MB。"}}}
+            }}, {"required", {"url"}}}}
+        }}},
     });
     return schemas;
 }
 
 Agent::Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
-             PermissionManager& permissions, EventHandler event_handler, McpManager* mcp)
+             PermissionManager& permissions, EventHandler event_handler, McpManager* mcp, QuestionHandler question_handler)
     : config_(config), client_(std::move(client)), workspace_(workspace), skills_(skills), permissions_(permissions),
-      mcp_(mcp), event_handler_(std::move(event_handler)), executor_(config, workspace, permissions) {
+      mcp_(mcp), question_handler_(std::move(question_handler)), event_handler_(std::move(event_handler)), executor_(config, workspace, permissions) {
     if (!client_) throw ConfigError("API 客户端不能为空。");
     reset();
 }
@@ -431,6 +549,8 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
         if (name == "make_directory") return make_directory(arguments);
         if (name == "glob") return glob_files(arguments);
         if (name == "grep") return grep_files(arguments);
+        if (name == "ask_user") return ask_user(arguments);
+        if (name == "download_file") return download_file(arguments);
         if (name.starts_with("mcp__") && mcp_) {
             const McpToolInfo* tool = mcp_->find_tool(name);
             if (!tool) return dump_json(json_error("未知或未连接的 MCP 工具：" + name + "（可用 /mcp tools 查看已连接工具）。", "unknown_tool"));
@@ -747,6 +867,122 @@ std::string Agent::grep_files(const json& arguments) {
     return dump_json({{"pattern", pattern}, {"path", path_text(root)}, {"matches", matches}, {"count", matches.size()}, {"truncated", truncated}});
 }
 
+std::string Agent::ask_user(const json& arguments) {
+    const std::string question = trim(arguments.at("question").get<std::string>());
+    if (question.empty()) throw std::invalid_argument("question 不能为空。");
+    std::vector<std::string> options;
+    if (arguments.contains("options") && arguments.at("options").is_array()) {
+        for (const json& item : arguments.at("options")) {
+            if (!item.is_string()) continue;
+            std::string option = trim(item.get<std::string>());
+            if (option.empty()) continue;
+            bool truncated = false;
+            option = utf8_prefix(option, 200, truncated);
+            options.push_back(option);
+            if (options.size() >= 8) break;
+        }
+    }
+    if (!question_handler_) {
+        return dump_json(json_error("当前环境无法向用户提问（非交互模式或 stdin 不是终端）。请根据已有信息继续，并在最终回答中说明需要用户补充什么。", "interaction_unavailable"));
+    }
+    if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
+    std::optional<std::string> answer = question_handler_(question, options);
+    if (!answer.has_value() || trim(*answer).empty()) {
+        return dump_json(json_error("用户未回答问题（已取消或留空）。请停止追问并说明当前进展。", "cancelled"));
+    }
+    return dump_json({{"answer", trim(*answer)}, {"answered", true}});
+}
+
+std::string Agent::download_file(const json& arguments) {
+    const std::string initial_url = validate_download_url(arguments.at("url").get<std::string>());
+    const int timeout = std::max(1, std::min(arguments.value("timeout", 60), 600));
+    const long long requested_max = static_cast<long long>(arguments.value("max_bytes", 50 * 1024 * 1024));
+    const std::size_t max_bytes = static_cast<std::size_t>(std::max(1LL, std::min(requested_max, 200LL * 1024 * 1024)));
+    const bool overwrite = arguments.value("overwrite", false);
+    const std::string default_name = download_filename_from_url(initial_url);
+    fs::path path;
+    const std::string raw_path = trim(arguments.value("path", ""));
+    if (raw_path.empty()) {
+        path = authorize_path(path_text(workspace_.primary_root().path / wide_from_utf8(default_name)), "write");
+    } else {
+        const fs::path candidate = authorize_path(raw_path, "write");
+        if (raw_path.ends_with("/") || raw_path.ends_with("\\") || fs::is_directory(candidate)) {
+            path = authorize_path(path_text(candidate / wide_from_utf8(default_name)), "write");
+        } else {
+            path = candidate;
+        }
+    }
+    if (fs::exists(path) && fs::is_directory(path)) throw AgentError("下载目标是目录：" + path_text(path));
+    const bool existed = fs::is_regular_file(path);
+    if (existed && !overwrite) {
+        throw AgentError("目标文件已存在：" + path_text(path) + "。如需覆盖请设置 overwrite=true，或通过 path 指定其他保存路径。");
+    }
+    if (existed && config_.permissions.confirm_overwrite && !permissions_.is_full() && !permissions_.overwrite_allowed(path)) {
+        PermissionRequest request;
+        request.kind = "overwrite";
+        request.title = "覆盖已有文件（下载）";
+        request.detail = "URL：" + initial_url + "\n目标：" + path_text(path);
+        request.reasons = {"目标文件已存在"};
+        request.risks = {Risk{"overwrite", "覆盖已有文件", "目标已存在：" + path_text(path)}};
+        const std::string rule = "overwrite:" + path_text(path);
+        request.session_rules = {rule};
+        request.always_rules = {rule};
+        request.remember_label = "允许覆盖该文件：" + path_text(path);
+        request.judge_context = "当前工作区：\n" + workspace_.describe();
+        const PermissionResult result = permissions_.request(request);
+        if (!result.allowed) {
+            throw OperationCancelled(result.comment.empty() ? "用户拒绝了下载覆盖；文件未修改。" : "用户拒绝了下载覆盖：" + result.comment + "；文件未修改。");
+        }
+    }
+
+    std::string current_url = initial_url;
+    HttpResult result;
+    int redirects = 0;
+    while (true) {
+        if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
+        HttpRequestOptions options;
+        options.method = "GET";
+        options.url = current_url;
+        options.timeout_seconds = timeout;
+        options.max_body_bytes = max_bytes;
+        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.1")}};
+        result = http_request(options);
+        if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消下载。");
+        if (!result.ok) throw AgentError("下载失败：" + (result.error.empty() ? "网络错误" : result.error));
+        const bool redirect_status = result.status == 301 || result.status == 302 || result.status == 303 || result.status == 307 || result.status == 308;
+        if (!redirect_status) break;
+        const std::string location = result.header("location");
+        if (location.empty()) throw AgentError("下载失败：服务器返回重定向（HTTP " + std::to_string(result.status) + "）但缺少 Location。");
+        if (++redirects > 5) throw AgentError("下载失败：重定向次数过多（超过 5 次）。");
+        current_url = resolve_redirect_url(current_url, location);
+    }
+    if (result.status < 200 || result.status >= 300) {
+        std::string snippet = trim(result.body.substr(0, 300));
+        for (char& ch : snippet) if (ch == '\r' || ch == '\n') ch = ' ';
+        throw AgentError("下载失败：HTTP " + std::to_string(result.status) + (snippet.empty() ? "" : " · " + snippet));
+    }
+    if (result.body.size() > max_bytes) throw AgentError("下载失败：响应超过 max_bytes 限制。");
+    std::error_code dir_error;
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), dir_error);
+    if (dir_error) throw AgentError("无法创建目标目录：" + path_text(path.parent_path()) + "：" + dir_error.message());
+    const fs::path temporary = create_temp_file(L"dl");
+    try {
+        write_binary_file(temporary, result.body);
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED)) {
+            throw AgentError("无法保存下载文件：" + windows_last_error("MoveFileExW 失败"));
+        }
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        throw;
+    }
+    return dump_json({
+        {"ok", true}, {"path", path_text(path)}, {"size_bytes", result.body.size()}, {"status", result.status},
+        {"url", initial_url}, {"final_url", current_url}, {"content_type", result.header("content-type")},
+        {"overwritten", existed}, {"redirects", redirects}
+    });
+}
+
 void Agent::trim_history() {
     const int limit = config_.agent.max_history_chars;
     if (limit <= 0 || messages_.size() <= 3) return;
@@ -817,7 +1053,7 @@ std::string Agent::system_prompt() const {
         default:
             mode_rule = "询问授权（ask）——常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除、系统级修改、未知命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
     }
-    std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep";
+    std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep、ask_user、download_file";
     std::string mcp_context;
     if (mcp_ && !mcp_->statuses().empty()) {
         if (mcp_->tool_count() > 0) {

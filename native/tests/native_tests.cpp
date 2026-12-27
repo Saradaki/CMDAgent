@@ -1845,6 +1845,19 @@ void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace
     ensure_prompt_files();
     check(is_default_role("default") && role_exists("default") && resolve_role_name("default") == "default",
           "内置 default 角色始终存在");
+    check(is_minimal_role("极简模式") && role_exists("极简模式") && resolve_role_name("极简模式") == "极简模式",
+          "内置角色「极简模式」自动生成");
+    const std::string minimal_system_original = load_role_system_prompt("极简模式", {});
+    check(minimal_system_original.find("极简模式") != std::string::npos && minimal_system_original.find("小参数") != std::string::npos &&
+          load_role_tone("极简模式").find("极简") != std::string::npos,
+          "极简模式自带面向本地/小参数 LLM 的系统提示词与语气");
+    const fs::path minimal_dir = roles_directory() / wide_from_utf8(kMinimalRoleName);
+    write_text_file(minimal_dir / L"system.md", "用户自定义的极简提示词");
+    ensure_role_files();
+    check(load_role_system_prompt("极简模式", {}) == "用户自定义的极简提示词", "ensure_role_files 不覆盖用户修改过的内置极简模式");
+    write_text_file(minimal_dir / L"system.md", minimal_system_original);
+    check(throws_config_error([]() { remove_role("极简模式"); }), "不能删除内置角色「极简模式」");
+    check(throws_config_error([]() { create_role_template("极简模式"); }), "不能新建同名内置角色");
     const fs::path role_dir = create_role_template("测试角色");
     check(fs::is_regular_file(role_dir / L"system.md") && fs::is_regular_file(role_dir / L"tone.md"),
           "create_role_template 创建 system.md 与 tone.md");
@@ -1902,6 +1915,71 @@ void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace
     bad_role_data["roles"]["active"] = "../evil";
     AppConfig bad_role = AppConfig::from_json(base / L"bad-role.json", bad_role_data);
     check(bad_role.roles.active.empty(), "配置中的非法角色名回退默认角色而不阻止启动");
+}
+
+void test_agent_question_and_download(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base / L"agent-tools", workspace);
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent no_handler(config, client, manager, skills, permissions);
+    json result = json::parse(no_handler.call_tool("ask_user", {{"question", "选哪个？"}}));
+    check(result.value("type", "") == "interaction_unavailable", "非交互环境 ask_user 返回 interaction_unavailable");
+
+    std::string asked;
+    std::vector<std::string> asked_options;
+    Agent with_handler(config, client, manager, skills, permissions, {}, nullptr,
+                       [&](const std::string& question, const std::vector<std::string>& options) -> std::optional<std::string> {
+                           asked = question;
+                           asked_options = options;
+                           return "B 方案";
+                       });
+    result = json::parse(with_handler.call_tool("ask_user", {{"question", "选哪个？"}, {"options", {"A 方案", "B 方案"}}}));
+    check(asked == "选哪个？" && asked_options.size() == 2 && result.value("answer", "") == "B 方案" && result.value("answered", false),
+          "ask_user 通过交互回调返回用户回答与选项");
+    Agent cancelled_handler(config, client, manager, skills, permissions, {}, nullptr,
+                            [](const std::string&, const std::vector<std::string>&) -> std::optional<std::string> { return std::nullopt; });
+    result = json::parse(cancelled_handler.call_tool("ask_user", {{"question", "继续吗？"}}));
+    check(result.value("type", "") == "cancelled", "ask_user 用户取消时返回 cancelled");
+
+    result = json::parse(no_handler.call_tool("download_file", {{"url", "ftp://example.com/a.bin"}}));
+    check(result.contains("error") && result.value("type", "") == "tool_error", "download_file 拒绝非 http(s) URL");
+    write_text_file(workspace / L"exists.bin", "old");
+    result = json::parse(no_handler.call_tool("download_file", {{"url", "https://example.invalid/file.bin"}, {"path", "exists.bin"}}));
+    check(result.value("type", "") == "tool_error" && result.value("error", "").find("已存在") != std::string::npos,
+          "download_file 默认不覆盖已有文件");
+
+    const std::string binary_payload = std::string("\x00\x01\x02PK\xFF\xFE", 7);
+    std::atomic<int> hits{0};
+    LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET socket) {
+        ++hits;
+        if (request.target == "/redirect") {
+            LocalHttpServer::send_response(socket, 302, "", "", {{"Location", "/bin/payload.bin"}});
+        } else if (request.target == "/bin/payload.bin") {
+            LocalHttpServer::send_response(socket, 200, "application/octet-stream", binary_payload);
+        } else {
+            LocalHttpServer::send_response(socket, 404, "text/plain", "not found");
+        }
+    });
+    check(server.start(), "启动本地 HTTP 测试服务器");
+    result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/redirect"}, {"path", "downloads/payload.bin"}}));
+    check(result.value("ok", false) && result.value("size_bytes", 0) == 7 && result.value("status", 0) == 200,
+          "download_file 支持重定向并返回文件信息");
+    check(fs::is_regular_file(workspace / L"downloads" / L"payload.bin") &&
+          read_text_file(workspace / L"downloads" / L"payload.bin") == binary_payload,
+          "download_file 二进制安全地保存到工作区指定路径");
+    result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/bin/payload.bin"}, {"path", "downloads/payload.bin"}, {"overwrite", true}}));
+    check(result.value("ok", false) && result.value("overwritten", false), "download_file overwrite=true 可覆盖已有文件");
+    const int hits_before = hits.load();
+    result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/missing.bin"}, {"path", "missing.bin"}}));
+    check(result.value("type", "") == "tool_error" && result.value("error", "").find("404") != std::string::npos && !fs::exists(workspace / L"missing.bin"),
+          "download_file 对非 2xx 返回错误且不留下文件");
+    result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/bin/payload.bin"}}));
+    check(result.value("ok", false) && fs::is_regular_file(workspace / L"payload.bin") && hits.load() == hits_before + 2,
+          "download_file 省略 path 时按 URL 文件名保存到主工作区根目录");
+    server.stop();
 }
 
 TestEnv make_env() {
@@ -2043,6 +2121,10 @@ int main() {
     cmdagent::run_test("roles and url recovery", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_roles_and_url_recovery(env.base, env.workspace);
+    });
+    cmdagent::run_test("agent ask_user and download_file", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_agent_question_and_download(env.base, env.workspace);
     });
     cmdagent::run_test("bootstrap window launch", [&] {
         cmdagent::test_bootstrap_window_launch();

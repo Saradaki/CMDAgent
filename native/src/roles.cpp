@@ -34,6 +34,22 @@ std::string minimal_role_tone_template(const std::string& name) {
     return "请使用自然、清晰、符合「" + name + "」身份的中文语气回复；保持简洁，不要堆砌口头禅。\n";
 }
 
+std::string builtin_minimal_system_prompt() {
+    return
+        "你正在使用「极简模式」——为本地部署或小参数模型优化的执行方式。请严格遵守：\n"
+        "1. 先给结论或直接执行下一步，再给最少必要的说明；回答尽量不超过 5 行短句，不重复用户的问题。\n"
+        "2. 不寒暄、不输出长篇解释、不主动扩展话题、不列多套备选方案；除非用户明确要求，否则不写总结。\n"
+        "3. 工具调用保持最少：一次只做一个最必要的动作；读取文件先用 offset/limit 小范围读取；不要把整篇大文件、日志或网页内容复制进回复。\n"
+        "4. 需要用户决定且信息不足时，调用 ask_user 只问一个最关键的问题，不要连续追问；能合理默认就先用默认值继续。\n"
+        "5. 下载资料优先用 download_file 直接保存到工作区，再按需读取，避免把大段内容塞进上下文。\n"
+        "6. 回复使用纯文本短句；代码只展示改动的最小片段，避免复杂 Markdown 表格和装饰。\n"
+        "7. 任务较长时用一句话说明当前进度并直接继续；不要重复已完成的步骤。\n";
+}
+
+std::string builtin_minimal_tone_prompt() {
+    return "极简、直接、低废话。短句，先结论后必要细节；不复述问题，不寒暄，不主动扩展。\n";
+}
+
 void write_if_missing(const fs::path& file, const std::string& content) {
     std::error_code error;
     if (fs::exists(file, error)) return;
@@ -51,6 +67,14 @@ fs::path roles_directory() {
 bool is_default_role(const std::string& raw) {
     const std::string value = trim(raw);
     return value.empty() || iequals(value, kDefaultRoleName);
+}
+
+bool is_minimal_role(const std::string& raw) {
+    return iequals(trim(raw), kMinimalRoleName);
+}
+
+bool is_builtin_role(const std::string& raw) {
+    return is_default_role(raw) || is_minimal_role(raw);
 }
 
 std::string normalize_role_name(const std::string& raw) {
@@ -76,6 +100,13 @@ void ensure_role_files() {
     if (error) return;
     try {
         write_if_missing(roles_directory() / L"README.md", role_readme_text());
+        const fs::path minimal_directory = roles_directory() / wide_from_utf8(kMinimalRoleName);
+        std::error_code mkdir_error;
+        fs::create_directories(minimal_directory, mkdir_error);
+        if (!mkdir_error) {
+            write_if_missing(minimal_directory / L"system.md", builtin_minimal_system_prompt());
+            write_if_missing(minimal_directory / L"tone.md", builtin_minimal_tone_prompt());
+        }
     } catch (const std::exception&) {
         // 只读目录等情况下不影响运行，角色功能按为空处理。
     }
@@ -87,6 +118,7 @@ std::vector<RoleInfo> list_roles() {
     RoleInfo builtin;
     builtin.name = kDefaultRoleName;
     builtin.is_default = true;
+    builtin.builtin = true;
     builtin.directory = roles_directory();
     roles.push_back(builtin);
     std::error_code error;
@@ -101,6 +133,7 @@ std::vector<RoleInfo> list_roles() {
     for (const std::string& name : names) {
         RoleInfo info;
         info.name = name;
+        info.builtin = is_minimal_role(name);
         info.directory = roles_directory() / wide_from_utf8(name);
         std::error_code file_error;
         info.has_system = fs::is_regular_file(info.directory / L"system.md", file_error);
@@ -149,6 +182,7 @@ fs::path create_role_template(const std::string& raw_name) {
 void remove_role(const std::string& raw_name) {
     const std::string name = trim(raw_name);
     if (is_default_role(name)) throw ConfigError("内置默认角色不可删除。");
+    if (is_minimal_role(name)) throw ConfigError("内置角色「极简模式」不可删除（可以编辑其中的 system.md / tone.md）。");
     const std::string canonical = resolve_role_name(name);
     if (canonical.empty() || is_default_role(canonical)) throw ConfigError("未找到角色：" + name);
     const fs::path directory = roles_directory() / wide_from_utf8(canonical);
@@ -200,7 +234,8 @@ std::string role_readme_text() {
         "- `/role remove <名称>`：删除角色；\n"
         "- `/role reload`：修改角色文件后立即刷新系统提示词（下一轮对话也会自动重新读取）。\n\n"
         "也可以手动在 `Promot\\roles\\<名称>\\` 下创建 `system.md` 与 `tone.md`，再执行 `/role <名称>` 切换。\n"
-        "`default` 是内置默认角色，对应 `Promot\\system.md`，不能新建或删除。\n";
+        "`default` 是内置默认角色，对应 `Promot\\system.md`，不能新建或删除。\n"
+        "`极简模式` 是内置角色，默认内容面向本地部署 / 小参数 LLM 优化（短回答、少工具调用、小范围读取），可编辑但不可删除。\n";
 }
 
 } // namespace cmdagent

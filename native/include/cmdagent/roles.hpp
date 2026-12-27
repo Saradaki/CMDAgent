@@ -7,6 +7,8 @@ namespace cmdagent {
 // - system.md：角色的系统提示词，追加到 system 角色的消息中；
 // - tone.md：角色的语气要求，仅在请求时随最后一条 user 消息一并发送（不写入会话历史）。
 constexpr const char* kDefaultRoleName = "default";
+// 内置角色：面向本地/小参数 LLM 的极简模式，首次运行自动生成，可编辑但不可删除。
+constexpr const char* kMinimalRoleName = "极简模式";
 
 fs::path roles_directory();
 std::string default_role_name();
@@ -15,10 +17,13 @@ std::string normalize_role_name(const std::string& raw);
 std::string resolve_role_name(const std::string& raw);
 bool role_exists(const std::string& raw);
 bool is_default_role(const std::string& raw);
+bool is_minimal_role(const std::string& raw);
+bool is_builtin_role(const std::string& raw);
 
 struct RoleInfo {
     std::string name;
     bool is_default = false;
+    bool builtin = false;
     bool has_system = false;
     bool has_tone = false;
     fs::path directory;

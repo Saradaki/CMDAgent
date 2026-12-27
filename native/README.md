@@ -4,6 +4,14 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.4.1 更新（供应商直接编辑 + 极简模式 + 提问与下载能力）
+
+- **供应商信息可编辑**：`/provider` 无参数进入交互面板时，用键盘 **↑/↓** 调整选择，当前选中项**红色高亮**；按 **Enter** 直接编辑该供应商（也可用 `/provider edit <名称|序号>`）。可修改名称、API Base URL、API Key（留空保留，`-` 清空）、API Key 环境变量、预置模型列表（逗号或空格分隔）；地址输入继续走 `normalize_base_url()` 校验，改当前供应商会自动同步运行时 `api` 快照并写盘，改错无需删除重建。面板仍支持 `s` 设为当前、`a` 新增、`d` 删除、`q`/Esc 退出；模拟终端下退回原文本面板。
+- **内置角色「极简模式」**：首次运行自动生成 `Promot\roles\极简模式\system.md` 与 `tone.md`，面向本地部署 / 小参数 LLM 优化——先给结论、短句少废话、不寒暄不复述、工具调用克制、大文件小范围读取、优先用 `ask_user` 只问一个关键问题、下载用 `download_file` 存工作区避免塞上下文。可用 `/role 极简模式` 切换；文件可自行编辑，后续启动不会覆盖用户改动；内置角色不可删除。
+- **新增 `ask_user` 提问工具**：Agent 遇到需求歧义、缺少关键信息或需要用户拍板时，可向用户提问并等待回答；支持附带 2–8 个编号选项（输入序号选择或直接输入自定义回答，直接回车取消）。非交互环境（`--non-interactive`、管道/重定向 stdin 非控制台）返回 `interaction_unavailable`，不会挂起；用户取消返回 `cancelled`。
+- **新增 `download_file` 下载工具**：Agent 可直接通过 HTTP/HTTPS 下载模型、安装包、工具、文档、数据等并保存到工作区，基于可取消的 WinHTTP 请求层、二进制安全（先写 Temp 临时文件再原子替换），自动跟随/处理重定向（最多 5 跳），默认上限 50MB（可调，最高 200MB），支持超时与 `overwrite`（默认不覆盖已有文件，覆盖遵守 `permissions.confirm_overwrite` 与 `/undo` 之外的二进制安全策略）。`path` 省略时按 URL 文件名保存到主工作区根目录；传入目录则保存到目录内。下载的文件不记录 `/undo` 文本检查点，建议覆盖前自行备份。
+- **系统提示与版本号**：默认系统提示词加入上述工具的使用规则与 `{{TOOLS}}` 列表；版本号统一更新为 `0.4.1`。
+
 ## 0.4.0 更新（角色系统 + Base URL 自动修复与配置防损坏）
 
 - **角色系统**：新增 `Promot\roles\<角色名>\` 目录，每个角色包含两个独立文件：
@@ -152,7 +160,7 @@ CMDAgent skills | check | window   其它子命令
 /usage | /cost             本次运行与最近一轮 token 用量明细
 /models [关键词]           分页浏览全部供应商模型并切换（新窗口打开）
 /model [序号|模型]         查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）
-/provider [名称|序号]      查看/切换模型供应商；add 新增、remove 删除、rename 重命名（无参数时新窗口打开）
+/provider [名称|序号]      查看/切换模型供应商；无参数面板 ↑/↓ 选择（红色高亮）、Enter 编辑；add 新增、edit 编辑、remove 删除、rename 重命名（无参数时新窗口打开）
 /mode [ask|smart|full]     查看/切换权限模式
 /effort [强度|auto]        查看或设置本对话思考强度（同消息末尾 -强度；auto 恢复模型默认）
 /dealful <模型> <强度|auto> 调整模型默认思考强度（别名 /default；按供应商独立保存；省略模型则作用当前模型）
@@ -176,7 +184,7 @@ CMDAgent skills | check | window   其它子命令
 /skill remove <名称>       删除 Data\skills 下的用户 Skill
 /skill path                查看用户 Skill 目录（Data\skills）
 /skill reload              重新扫描 Skill
-/role                      查看全部角色与当前角色
+/role                      查看全部角色与当前角色（内置 default、极简模式）
 /role <名称>               切换角色（/role default 回到默认角色）
 /role add <名称>           新建角色模板（system.md + tone.md）并立即切换
 /role remove <名称>        删除用户角色
@@ -269,6 +277,7 @@ CMDAgent skills | check | window   其它子命令
   - `/provider add` 交互式新增供应商（名称、Base URL、API Key、预置模型、是否设为当前），立即写入配置；供应商面板里输入 `a` 等价于 `/provider add`。**输入了 API Key 就直接保存并跳过环境变量提问**；只有 API Key 留空时才会询问 Key 环境变量名（默认 `<名称>_API_KEY`）。预置模型可以留空，此时即使设为当前供应商也会显示 `(未指定模型)`，不会沿用上一个供应商的模型。
   - `/provider remove <名称|序号>` 删除供应商（至少保留一个；删除当前供应商会自动切换到剩余第一个并恢复其上次模型；同时清理 `api.recent_models` 中该供应商的 `[名称] ...` 条目）；面板里输入 `d <名称|序号>` 等价。
   - `/provider rename <旧名> <新名>` 重命名供应商（校验重名与方括号，同步当前供应商名与最近模型列表里的 `[旧名]` 前缀）；`/setup` 里修改名称也走同一逻辑。
+  - `/provider edit <名称|序号>` 直接编辑已有供应商；交互终端下的 `/provider` 面板用键盘 ↑/↓ 移动选择（选中行红色高亮），按 Enter 编辑所选供应商：可改名称、Base URL、API Key（留空保留、`-` 清空）、API Key 环境变量、预置模型列表（留空保留、`-` 清空）。修改当前供应商会同步 `api` 运行时快照并写盘；非当前供应商不影响当前连接。
   - `/provider <名称|序号>` 切换当前供应商；`--provider <名称>` 等价。切换后同一会话的下一次对话请求立即发往该供应商的 `base_url`，携带它自己的 `api_key` / `api_key_env` 与模型。
 - `/setup` 可修改当前供应商的名称（同步更新最近模型列表里的 `[旧名]` 前缀，重名或包含方括号会被拒绝）、Base URL、API Key 与模型；在 `/setup` 中新输入 API Key 会同时清除该供应商旧的环境变量绑定，确保使用刚填写的 Key。`doctor` 会逐个供应商检查 Key 来源（配置文件优先，其次各自的环境变量）与 `/models` 连通性。
 
@@ -390,7 +399,7 @@ Promot\                可编辑提示词模板
 - 自检：`CMDAgent doctor` 会输出系统版本（`RtlGetVersion` 实测，不依赖 manifest；Build ≥ 22000 显示为 Windows 11，其余 Windows 10 显示为 Windows 10，低于 Windows 10 会明确告警）、终端 VT/纯文本状态、控制台代码页、程序位数、内置 Python 版本/位数、配置路径、工作区、Skill、会话/临时/提示词目录、MCP 与逐供应商 API 连通性。为适应离线或受限网络环境，未配置 API Key 的远程供应商会跳过连通性测试，实际测试每个供应商最多等待 10 秒且不重试。
 - 测试：`cmdagent_native_tests.exe` 覆盖配置/多供应商、权限/智能审批、工具循环与取消后的历史完整性、命令执行（含内置 Python PATH/PowerShell 探测）、会话/数据布局、`http_url_encode`、异步 WinHTTP GET/POST/chunked SSE/大小上限/取消（本地回环服务器实测取消在 ~0.3 秒返回）、MCP Streamable HTTP（初始化、会话头、自定义头、SSE、404 重连、DELETE 清理、配置校验）以及提示词与内置运行时路径检查。
 
-`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON 不继承顶层默认值、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`、Base URL 缺少协议自动补全与非法地址拒绝写盘）、角色系统（`system.md` 追加到系统消息、`tone.md` 仅随 user 消息发送且不写入历史、变量渲染、创建/删除/非法角色名回退）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移、EULA 三项声明与 `Data\eula.json` 接受/清除、`clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
+`native/tests/native_tests.cpp` 覆盖配置与旧配置兼容（含 `recent_models` 规范化、多供应商解析/切换/持久化/校验、旧版顶层 `api` 与 `providers` 混写共存合并、单对象/camelCase/`model_providers` 别名、`add_provider` / `remove_provider` / `rename_provider` 管理与 recent 清理、供应商独立 JSON 不继承顶层默认值、API Key 优先于同名环境变量、未填模型时保持空模型不借用其他供应商模型、`ui.command_window`、Base URL 缺少协议自动补全与非法地址拒绝写盘）、角色系统（`system.md` 追加到系统消息、`tone.md` 仅随 user 消息发送且不写入历史、变量渲染、创建/删除/非法角色名回退、内置「极简模式」自动生成/不覆盖用户修改/不可删除）、`ask_user` 提问（非交互返回不可用、回调回答与选项、取消）与 `download_file` 下载（URL 校验、重定向、二进制保存、不覆盖已有文件、404 不留文件、默认文件名）、工作区与命令校验、权限规则与持久化、智能审批（允许 / 拒绝 / 回退）、Agent 工具循环与流式回调、取消流程、文件工具分页与编辑、`/undo` 文件回退、glob/grep、历史裁剪与 `/compact`、命令执行（CMD / PowerShell / 完全权限 / 越界 cwd / `skip_approval` 直通 / 内置 Python PATH）、会话存储、便携的软件目录 Data/Temp 布局、旧布局迁移、EULA 三项声明与 `Data\eula.json` 接受/清除、`clear_user_data` 全量清空、异步 HTTP 与取消、MCP Streamable HTTP 全部流程、提示词与运行时路径。
 
 ## 版权与许可
 

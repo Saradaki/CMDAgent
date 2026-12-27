@@ -8,6 +8,8 @@
 namespace cmdagent {
 
 using EventHandler = std::function<void(const std::string& event, const json& data)>;
+// ask_user 工具的交互回调：传入问题与可选选项，返回用户回答；返回 std::nullopt 表示取消/不可用。
+using QuestionHandler = std::function<std::optional<std::string>(const std::string& question, const std::vector<std::string>& options)>;
 
 struct UsageStats {
     long long prompt_tokens = 0;
@@ -20,7 +22,8 @@ struct UsageStats {
 class Agent {
 public:
     Agent(AppConfig& config, std::shared_ptr<IApiClient> client, WorkspaceManager& workspace, SkillManager& skills,
-          PermissionManager& permissions, EventHandler event_handler = {}, McpManager* mcp = nullptr);
+          PermissionManager& permissions, EventHandler event_handler = {}, McpManager* mcp = nullptr,
+          QuestionHandler question_handler = {});
     void reset();
     void reload_skills();
     // 只刷新系统提示（例如 MCP 连接或权限变化后），不重新扫描 Skill。
@@ -58,6 +61,7 @@ private:
     SkillManager& skills_;
     PermissionManager& permissions_;
     McpManager* mcp_ = nullptr;
+    QuestionHandler question_handler_;
     EventHandler event_handler_;
     CommandExecutor executor_;
     json messages_;
@@ -76,6 +80,8 @@ private:
     std::string make_directory(const json& arguments);
     std::string glob_files(const json& arguments);
     std::string grep_files(const json& arguments);
+    std::string ask_user(const json& arguments);
+    std::string download_file(const json& arguments);
     void trim_history();
     void record_usage(const json& message);
     void emit(const std::string& event, const json& data) const;
