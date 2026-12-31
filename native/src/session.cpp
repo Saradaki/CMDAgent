@@ -1,20 +1,37 @@
 #include "cmdagent/session.hpp"
 
+#include <atomic>
 #include <cctype>
+#include <random>
 
 namespace cmdagent {
 namespace {
 
 std::string now_text() { return local_time_string("%Y-%m-%d %H:%M:%S"); }
 
+// 会话 id 只允许字母/数字/-_.，禁止路径分隔符与 ..，防止 load/save 拼路径时穿越目录。
+bool valid_session_id(const std::string& id) {
+    if (id.empty() || id.size() > 128 || id == "." || id == "..") return false;
+    if (id.find("..") != std::string::npos) return false;
+    for (unsigned char c : id) {
+        if (!(std::isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
+    }
+    return true;
+}
+
+// 容错读取字符串字段：字段缺失或类型不符（数字/null/对象）时返回空串，避免 save 抛异常中断。
+std::string json_str(const json& obj, const char* key) {
+    return obj.contains(key) && obj.at(key).is_string() ? obj.at(key).get<std::string>() : "";
+}
+
 SessionInfo info_from_record(const json& record, const fs::path& file) {
     SessionInfo info;
-    info.id = record.value("id", path_text(file.stem()));
-    info.title = record.value("title", "未命名会话");
-    info.created_at = record.value("created_at", "");
-    info.updated_at = record.value("updated_at", "");
-    info.cwd = record.value("cwd", "");
-    info.model = record.value("model", "");
+    info.id = record.contains("id") && record.at("id").is_string() ? record.at("id").get<std::string>() : path_text(file.stem());
+    info.title = json_str(record, "title").empty() ? "未命名会话" : json_str(record, "title");
+    info.created_at = json_str(record, "created_at");
+    info.updated_at = json_str(record, "updated_at");
+    info.cwd = json_str(record, "cwd");
+    info.model = json_str(record, "model");
     if (record.contains("messages") && record.at("messages").is_array()) info.message_count = static_cast<int>(record.at("messages").size());
     info.file = file;
     return info;
@@ -23,14 +40,21 @@ SessionInfo info_from_record(const json& record, const fs::path& file) {
 } // namespace
 
 std::string SessionStore::new_id() {
-    return local_time_string("%Y%m%d-%H%M%S");
+    static const char* hex = "0123456789abcdef";
+    // 进程内单调序号保证同一秒内大量创建也不碰撞；8 位随机 hex + 时间戳降低跨进程碰撞概率。
+    static std::atomic<unsigned long long> sequence{0};
+    std::random_device rd;
+    std::string suffix;
+    for (int i = 0; i < 8; ++i) suffix.push_back(hex[rd() & 0xF]);
+    const unsigned long long seq = sequence.fetch_add(1, std::memory_order_relaxed);
+    return local_time_string("%Y%m%d-%H%M%S") + "-" + suffix + "-" + std::to_string(seq);
 }
 
 std::string SessionStore::title_from_messages(const json& messages) {
     if (!messages.is_array()) return "空会话";
     for (const json& message : messages) {
         if (!message.is_object()) continue;
-        if (message.value("role", "") != "user") continue;
+        if (json_str(message, "role") != "user") continue;
         if (!message.contains("content") || !message.at("content").is_string()) continue;
         std::string text = message.at("content").get<std::string>();
         std::string collapsed;
@@ -73,6 +97,7 @@ std::vector<SessionInfo> SessionStore::list() const {
 }
 
 std::optional<json> SessionStore::load(const std::string& id) const {
+    if (!valid_session_id(id)) return std::nullopt;
     const fs::path file = directory_ / (wide_from_utf8(id) + L".json");
     std::error_code error;
     if (!fs::is_regular_file(file, error)) return std::nullopt;
@@ -121,7 +146,7 @@ std::optional<SessionInfo> SessionStore::latest(const fs::path& cwd) const {
 
 bool SessionStore::save(const std::string& id, const json& messages, const std::string& model, const fs::path& cwd,
                         const json& workspaces, const std::string& reasoning_effort) const {
-    if (id.empty() || !messages.is_array()) return false;
+    if (id.empty() || !valid_session_id(id) || !messages.is_array()) return false;
     std::error_code error;
     fs::create_directories(directory_, error);
     if (error) return false;
@@ -135,8 +160,8 @@ bool SessionStore::save(const std::string& id, const json& messages, const std::
         }
     }
     record["id"] = id;
-    if (!record.contains("title") || record.at("title").get<std::string>().empty()) record["title"] = title_from_messages(messages);
-    if (!record.contains("created_at") || record.at("created_at").get<std::string>().empty()) record["created_at"] = now_text();
+    if (json_str(record, "title").empty()) record["title"] = title_from_messages(messages);
+    if (json_str(record, "created_at").empty()) record["created_at"] = now_text();
     record["updated_at"] = now_text();
     record["cwd"] = path_text(cwd);
     record["model"] = model;

@@ -7,6 +7,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from . import __version__
 from .config import APIConfig
 from .errors import OpenAIError
 
@@ -99,7 +100,7 @@ class OpenAIClient:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "CMDAgent/0.1",
+            "User-Agent": f"CMDAgent/{__version__}",
         }
         api_key = self.config.resolved_api_key()
         if api_key:

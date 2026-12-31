@@ -920,6 +920,8 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     result.commands.allow_inline_code = commands.value("allow_inline_code", false);
     result.commands.allow_script_blocks = commands.value("allow_script_blocks", false);
     result.commands.environment = string_map(commands.value("environment", json::object()), "commands.environment");
+    result.commands.restrict_environment = commands.value("restrict_environment", false);
+    result.commands.environment_allowlist = commands.value("environment_allowlist", std::vector<std::string>{});
     if (result.commands.default_shell != "cmd" && result.commands.default_shell != "powershell") {
         throw ConfigError("commands.default_shell 仅支持 cmd 或 powershell。");
     }
@@ -973,7 +975,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
 
     const auto& ui = section(input, "ui");
     result.ui.show_reasoning = ui.value("show_reasoning", true);
-    result.ui.command_window = ui.value("command_window", true);
+    result.ui.command_window = ui.value("command_window", false);
 
     // MCP 服务：支持 servers 数组或 { "名称": {...} } 映射。
     if (input.contains("mcp") && input.at("mcp").is_object()) {
@@ -1112,13 +1114,13 @@ fs::path eula_record_path() {
 }
 
 std::string copyright_notice() {
-    return "Copyright (c) 2026 Saradiki 版权所有 · MIT License";
+    return "Copyright (c) 2026 Saradaki 版权所有 · MIT License";
 }
 
 std::string eula_text() {
     return
         "CMDAgent 最终用户许可协议（EULA 1.0）\n"
-        "Copyright (c) 2026 Saradiki 版权所有。本软件以 MIT License 开源发布。\n"
+        "Copyright (c) 2026 Saradaki 版权所有。本软件以 MIT License 开源发布。\n"
         "\n"
         "欢迎使用 CMDAgent。首次使用前，请完整阅读并确认以下三项声明：\n"
         "\n"
@@ -1128,7 +1130,7 @@ std::string eula_text() {
         "不能替代成熟的 CLI Agent，作者不对其生产环境适用性、稳定性、准确性或特定用途作任何担保。\n"
         "3. 责任自负：我知道并理解，因我自身不当操作（包括但不限于错误指令、选择完全权限模式、"
         "文件覆盖或删除等）导致的误操作或数据损失，以及因我保管不当或第三方原因造成的 API Key 泄露、"
-        "账号损失或 API 费用，均与作者 Saradiki 无关，由我自行承担责任。\n"
+        "账号损失或 API 费用，均与作者 Saradaki 无关，由我自行承担责任。\n"
         "\n"
         "本软件按 MIT License “按现状（AS IS）”提供，不附带任何明示或暗示担保；完整条款见软件目录 LICENSE 文件。\n"
         "输入“同意”或“AGREE”即表示我已阅读、理解并接受上述全部条款；输入其他内容将退出。\n";
@@ -1160,7 +1162,7 @@ bool record_eula_accepted() {
             {"accepted", true},
             {"accepted_at", buffer},
             {"license", "MIT"},
-            {"copyright", "Copyright (c) 2026 Saradiki"}
+            {"copyright", "Copyright (c) 2026 Saradaki"}
         };
         write_text_file(eula_record_path(), record.dump(2) + "\n");
         return true;
@@ -1280,7 +1282,7 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
                          {"confirm_overwrite", false}, {"confirm_mcp_tools", false}}},
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},
         {"session", {{"persist", true}, {"dir", "sessions"}}},
-        {"ui", {{"show_reasoning", true}, {"command_window", true}}},
+        {"ui", {{"show_reasoning", true}, {"command_window", false}}},
         {"skills", {{"paths", json::array({path_text(skill_path)})}, {"max_chars_per_skill", 16000}, {"max_total_chars", 40000}}},
         {"roles", {{"active", ""}}},
         {"mcp", {{"servers", json::array()}}}

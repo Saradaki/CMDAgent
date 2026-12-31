@@ -61,6 +61,31 @@ class PermissionAndSafetyTests(unittest.TestCase):
             [],
         )
 
+    def test_v043_safety_regressions(self) -> None:
+        v = self.validator
+        v.allowed.update({"git", "robocopy"})
+        # S7：git config --global/--system 持久化修改全局配置，标记 system 风险。
+        self.assertIn(
+            "system",
+            [r.category for r in v.validate("git config --global user.name tester", "cmd").risks],
+        )
+        # S15：robocopy /MIR|/PURGE 会删除目标多余文件，标记 delete 风险。
+        self.assertIn(
+            "delete",
+            [r.category for r in v.validate("robocopy src dst /MIR", "cmd").risks],
+        )
+        # P-S1：读取敏感环境变量直接拒绝。
+        with self.assertRaises(PermissionDenied):
+            v.validate("echo %OPENROUTER_API_KEY%", "cmd")
+        with self.assertRaises(PermissionDenied):
+            v.validate("Write-Output $env:OPENROUTER_API_KEY", "powershell")
+        # P-S2：未加引号的 PowerShell 子表达式直接拒绝。
+        with self.assertRaises(PermissionDenied):
+            v.validate("Write-Output $(Remove-Item victim.txt)", "powershell")
+        # cmd 单引号不是引号：合法 echo 不被误判，直接放行。
+        self.assertEqual(v.validate("echo it's fine", "cmd").risks, [])
+        self.assertEqual(v.validate("echo it's a 'test'", "cmd").risks, [])
+
     def test_high_risk_categories_are_detected(self) -> None:
         cases = [
             ("del /q sample.txt", "cmd", "delete"),

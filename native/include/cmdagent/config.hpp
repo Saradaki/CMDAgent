@@ -91,6 +91,10 @@ struct CommandPolicy {
     bool allow_inline_code = false;
     bool allow_script_blocks = false;
     std::map<std::string, std::string> environment;
+    // 子进程环境变量最小化（默认关闭，避免破坏依赖完整环境的开发工具）：
+    // 开启后仅继承 environment_allowlist 列出的变量 + 运行必需项（PATH/SystemRoot/ComSpec/TEMP/TMP 等）。
+    bool restrict_environment = false;
+    std::vector<std::string> environment_allowlist;
 };
 
 struct SafetyConfig {
@@ -122,7 +126,7 @@ struct UiConfig {
     // 是否在终端展示模型的思考过程（CoT / reasoning）。
     bool show_reasoning = true;
     // /model、/models 等辅助面板命令是否在独立的新窗口中打开。
-    bool command_window = true;
+    bool command_window = false;
 };
 
 struct SkillsConfig {

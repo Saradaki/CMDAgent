@@ -138,7 +138,16 @@ std::string utf8_prefix(std::string_view value, std::size_t max_characters, bool
 std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& truncated) {
     truncated = value.size() > max_bytes;
     if (!truncated) return std::string(value);
-    return std::string(value.substr(0, max_bytes)) + "\n...[输出已截断，原始字节数 " + std::to_string(value.size()) + "]";
+    // 按完整 UTF-8 字符累计，避免把多字节字符切成半个（产生乱码/丢字）。
+    std::size_t index = 0;
+    while (index < value.size()) {
+        const unsigned char c = static_cast<unsigned char>(value[index]);
+        std::size_t length = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (index + length > value.size()) length = value.size() - index;
+        if (index + length > max_bytes) break;
+        index += length;
+    }
+    return std::string(value.substr(0, index)) + "\n...[输出已截断，原始字节数 " + std::to_string(value.size()) + "]";
 }
 
 std::string path_text(const fs::path& path) { return utf8_from_wide(path.wstring()); }

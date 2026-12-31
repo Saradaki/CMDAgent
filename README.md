@@ -47,7 +47,7 @@ CMDAgent 是运行在 Windows 终端里的命令行 AI Agent，交互体验参�
 发行包为便携布局，解压后的目录结构：
 
 ```text
-CMDAgent.exe      主程序（32 位 x86，可在 32/64 位 Windows 10/11 上运行）
+CMDAgent.exe      主程序（64 位 x64，仅可在 64 位 Windows 10/11 上运行；已彻底舍弃 32 位）
 LICENSE           MIT License
 Python\           内置 Python 3.15.3（32 位，含 pip 与标准库）
 Prompt\           可编辑的提示词模板
@@ -61,7 +61,7 @@ Temp\             运行期临时文件
 
 ### 运行环境
 
-- Windows 10（x86 / x64）或 Windows 11（含 ARM64 的 x86 仿真）
+- Windows 10 / 11（仅 x64；Windows 11 ARM64 通过系统 x64 仿真运行）。已彻底舍弃 32 位，不再支持 32 位 Windows。
 - 推荐安装 [Windows Terminal](https://aka.ms/terminal)（未安装时回退到 Windows PowerShell 窗口）
 - 可访问模型供应商 API 的网络环境
 
@@ -142,7 +142,7 @@ cmake --build native/build --config Release
 ctest --test-dir native/build --output-on-failure
 ```
 
-构建产物位于 `native/build/bin/CMDAgent.exe`。没有 MSVC 时可用 zig（0.13+）自带的 clang 编译，具体命令、x86 交叉编译与测试程序构建方法见 [`native/README.md`](native/README.md#构建)。
+构建产物位于 `native/build/bin/CMDAgent.exe`（64 位 x64）。没有 MSVC 时可用 zig（0.13+）自带的 clang 编译，具体命令、x64 构建与测试程序构建方法见 [`native/README.md`](native/README.md#构建)。
 
 第三方依赖仅包含随仓库提供的头文件库 `nlohmann/json`（`native/third_party/`），其余均使用 Windows 系统库。
 

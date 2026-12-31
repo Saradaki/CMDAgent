@@ -83,7 +83,7 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 - **输出更适合 Windows 终端**：系统提示词要求除 Markdown 管道表格外全部使用纯文本加换行（不输出 `#` 标题、`**加粗**`、代码围栏、反引号、Markdown 列表），因为 PowerShell / cmd 不渲染 Markdown。
 - **更有质感的终端 UI**：欢迎横幅、带边框的授权面板、橙/青/绿/红分区强调、思考/工具/用量配色、等待动画附带“Ctrl+C 取消”提示；Windows 10 1511+ 启用虚拟终端彩色输出，旧版控制台或精简环境自动回退到纯文本 + 传统控制台 API（不会显示乱码转义序列），仍尊重 `NO_COLOR` 与 `--no-color`。
 - **易用性升级**：控制台输入行支持历史记录（`Data\history.txt`，↑/↓ 或 Ctrl+P/N）、Tab 补全斜杠命令、左右/Home/End/Delete、Ctrl+A/E/U/K/W、Ctrl+L 清屏；授权界面在原始输入模式下响应单键与 `Ctrl+C`；`doctor` 增加“运行环境”检查（系统版本、VT/纯文本模式、代码页、程序位数、内置 Python 探测）。
-- **最低运行环境**：Windows 10（x86/x64；Win11 ARM64 通过系统仿真运行），自带 Python 32 位可同时运行在 32/64 位 Windows 上；当前机器已在 Windows 11（Build 26200）实测。Windows 7/8 不属于支持范围（系统 WinHTTP 异步关闭与部分控制台 API 无法保证行为一致），遇到不支持的环境会回退纯文本且 `doctor` 会给出明确提示。
+- **最低运行环境**：Windows 10 / 11（仅 x64；Win11 ARM64 通过系统 x64 仿真运行）。主程序为 64 位，已彻底舍弃 32 位，不再支持 32 位 Windows；内置 Python 仍为 32 位（可被 x64 主程序正常调用）。当前机器已在 Windows 11（Build 26200）实测。Windows 7/8 不属于支持范围（系统 WinHTTP 异步关闭与部分控制台 API 无法保证行为一致），遇到不支持的环境会回退纯文本且 `doctor` 会给出明确提示。
 
 ## 相比 0.1.0 的改进
 
@@ -109,34 +109,37 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 已安装 CMake + MSVC 时：
 
 ```powershell
-cmake -S native -B native/build
+cmake -S native -B native/build -A x64
 cmake --build native/build --config Release
 ctest --test-dir native/build --output-on-failure
 ```
+
+> 仅支持 64 位（x64）：CMake 与源码（`static_assert(sizeof(void*)==8)`）都会在 32 位工具链下直接报错，已彻底舍弃 32 位。
 
 无 MSVC 时可用 zig 自带 clang（仓库根目录的 `.tools/zig-package/ziglang/zig.exe`，0.13+）：
 
 ```powershell
 $zig = ".tools\zig-package\ziglang\zig.exe"
 $root = "native"
-$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","roles","mcp","http")
+$target = "x86_64-windows-gnu"
+$src = @("common","config","skills","permissions","safety","executor","client","agent","session","cli","bootstrap","main","prompts","roles","mcp","http","reasoning")
 foreach ($name in $src) {
-  & $zig c++ -std=c++20 -O2 -c "-I$root\include" "-I$root\third_party" "$root\src\$name.cpp" -o "$root\build\obj2\$name.obj"
+  & $zig c++ -std=c++20 -O2 -target $target -c "-I$root\include" "-I$root\third_party" "$root\src\$name.cpp" -o "$root\build\obj2\$name.obj"
 }
 Push-Location "$root\build\obj2"
-& $zig c++ -o ..\..\bin\CMDAgent.exe @($src | ForEach-Object { "$_.obj" }) -lwinhttp -luser32 -municode
+& $zig c++ -target $target -o ..\..\bin\CMDAgent.exe @($src | ForEach-Object { "$_.obj" }) -lwinhttp -luser32 -lws2_32 -municode
 Pop-Location
 ```
 
-如需生成与内置 32 位 Python 一致的 x86 可执行文件，在所有 `zig c++` 命令前加 `-target x86-windows-gnu` 即可（测试程序还需额外链接 `-lws2_32`）。
+本项目仅构建 64 位（x64）可执行文件：所有 `zig c++` 命令使用 `-target x86_64-windows-gnu`（已彻底舍弃 32 位 x86）。x64 主程序仍可调用同目录的内置 Python（见下文）。
 
 测试程序：`native/tests/native_tests.cpp` 使用与库源码相同的源码列表（不含 `main.cpp` 与 `-municode`）并额外链接 `-lws2_32`，例如：
 
 ```powershell
-& $zig c++ -std=c++20 -O2 -c "-Inative\include" "-Inative\third_party" native\tests\native_tests.cpp -o native\build\obj2\native_tests.obj
+& $zig c++ -std=c++20 -O2 -target $target -c "-Inative\include" "-Inative\third_party" native\tests\native_tests.cpp -o native\build\obj2\native_tests.obj
 Push-Location native\build\obj2
 $lib = $src | Where-Object { $_ -ne "main" }
-& $zig c++ -o ..\..\bin\cmdagent_native_tests.exe @($lib | ForEach-Object { "$_.obj" }) native_tests.obj -lwinhttp -luser32 -lws2_32
+& $zig c++ -target $target -o ..\..\bin\cmdagent_native_tests.exe @($lib | ForEach-Object { "$_.obj" }) native_tests.obj -lwinhttp -luser32 -lws2_32
 Pop-Location
 ```
 
@@ -415,8 +418,8 @@ Prompt\                可编辑提示词模板
 
 - 命令执行环境：启动子进程时，`PATH` 最前面自动加入 `<软件目录>\Python` 与 `<软件目录>\Python\Scripts`，并设置 `CMDAGENT_PYTHON=<软件目录>\Python\python.exe`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`；缺少 `SystemRoot` / `ComSpec` 的精简环境也会补齐。命令优先使用系统 `powershell.exe` 绝对路径（`%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe`）。
 - 内置 Python 缺失时（例如只拷贝了 exe 未拷贝 `Python\` 目录）程序仍可运行：系统提示词会明确告知模型“未检测到内置 Python，不要假设系统已安装”，`doctor` 会标出问题；用户可自行安装 Python 3.x 或补回 `Python\` 目录。
-- 最低运行环境：**Windows 10（x86 / x64）**，建议 Windows 10 1809 或更高；Windows 11 全部版本与 Windows 11 ARM64（系统自带 x86/x64 仿真）可用。终端不支持虚拟终端序列时自动切换纯文本输出；非交互/重定向输出自动使用纯文本和行缓冲输入，不会尝试弹出新窗口。Windows 7/8、无控制台服务环境不作为正式支持对象。
-- 发布架构：`native\bin\CMDAgent.exe` 当前发布为 **32 位 x86 构建**，与其同级的 `Python\` 为 32 位 Python 3.15.3；x86 版本可在 32/64 位 Windows 10/11 以及 Windows 11 ARM64 的 x86 仿真上运行，也可用 CMake/zig 另行构建 x64 版本（x64 exe 仅能运行在 64 位 Windows 上，但仍可调用同目录的 32 位内置 Python）。可执行文件只依赖 Windows 自带的 `KERNEL32`、`USER32`、`WINHTTP` 与系统 UCRT，不需要额外安装 Visual C++ 运行库。
+- 最低运行环境：**Windows 10 / 11（仅 x64）**，建议 Windows 10 1809 或更高；Windows 11 ARM64（系统自带 x64 仿真）可用。已彻底舍弃 32 位，不再支持 32 位 Windows。终端不支持虚拟终端序列时自动切换纯文本输出；非交互/重定向输出自动使用纯文本和行缓冲输入，不会尝试弹出新窗口。Windows 7/8、无控制台服务环境不作为正式支持对象。
+- 发布架构：`native\bin\CMDAgent.exe` 当前发布为 **64 位 x64 构建**（已彻底舍弃 32 位 x86），仅能运行在 64 位 Windows 10/11 以及 Windows 11 ARM64 的 x64 仿真上；与其同级的 `Python\` 为 32 位 Python 3.15.3，可被 x64 主程序正常调用。可执行文件只依赖 Windows 自带的 `KERNEL32`、`USER32`、`WINHTTP` 与系统 UCRT，不需要额外安装 Visual C++ 运行库。
 - 自检：`CMDAgent doctor` 会输出系统版本（`RtlGetVersion` 实测，不依赖 manifest；Build ≥ 22000 显示为 Windows 11，其余 Windows 10 显示为 Windows 10，低于 Windows 10 会明确告警）、终端 VT/纯文本状态、控制台代码页、程序位数、内置 Python 版本/位数、配置路径、工作区、Skill、会话/临时/提示词目录、MCP 与逐供应商 API 连通性。为适应离线或受限网络环境，未配置 API Key 的远程供应商会跳过连通性测试，实际测试每个供应商最多等待 10 秒且不重试。
 - 测试：`cmdagent_native_tests.exe` 覆盖配置/多供应商、权限/智能审批、工具循环与取消后的历史完整性、命令执行（含内置 Python PATH/PowerShell 探测）、会话/数据布局、`http_url_encode`、异步 WinHTTP GET/POST/chunked SSE/大小上限/取消（本地回环服务器实测取消在 ~0.3 秒返回）、MCP Streamable HTTP（初始化、会话头、自定义头、SSE、404 重连、DELETE 清理、配置校验）以及提示词与内置运行时路径检查。
 

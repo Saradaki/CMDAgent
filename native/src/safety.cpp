@@ -64,7 +64,12 @@ bool contains_risky_script_block(const std::string& command) {
         "delete", "deletefile", "removedirectory", "movedirectory", "copy", "copydirectory",
         "writealltext", "writeallbytes", "appendalltext", "createtext", "openwrite", "openread",
         "start", "stop", "kill", "invoke", "downloadfile", "uploadfile", "iex", "cmd", "powershell",
-        "pwsh", "python", "python3", "node"
+        "pwsh", "python", "python3", "node",
+        "move", "moveto", "appendtext", "copyfile", "deletedirectory", "readalltext", "readallbytes",
+        "readalllines", "write", "writeline", "getresponse", "getresponsestream", "getrequeststream",
+        "readtoend", "downloadstring", "downloaddata", "uploaddata", "uploadstring", "createinstance",
+        "getmethod", "getfield", "getproperty", "loadfrom", "loadfile", "begininvoke", "dynamicinvoke",
+        "setattributes", "setcreationtime", "setlastwritetime", "encrypt", "decrypt", "open", "create"
     };
     char quote = 0;
     bool escaped = false;
@@ -125,6 +130,17 @@ bool contains_risky_script_block(const std::string& command) {
         // `=` 赋值在脚本块内一律谨慎处理；比较运算符是 -eq/-ne/-gt 等，不包含 `=`。
         if (code.find('=') != std::string::npos) return true;
         const std::string lower = lower_ascii(code);
+        // 危险 .NET 类型的静态方法调用（[IO.File]::Move、[IO.Directory]::Move、[Net.WebRequest]::Create 等）一律审批；
+        // 仅匹配具体危险类型，保留 [Math]::Abs、[IO.Path]::Combine、[Convert]:: 等安全用法。
+        static const std::vector<std::string> risky_static_types = {
+            "io.file]::", "io.directory]::", "io.filestream]::", "io.streamreader]::", "io.streamwriter]::",
+            "net.webclient]::", "net.webrequest]::", "net.httpwebrequest]::", "net.sockets.",
+            "diagnostics.process]::", "reflection.assembly]::", "activator]::", "environment]::",
+            "io.compression.zipfile]::", "net.mail.smtpclient"
+        };
+        for (const std::string& type : risky_static_types) {
+            if (lower.find(type) != std::string::npos) return true;
+        }
         // 标识符/命令名检查（同时识别带连字符的 cmdlet，例如 remove-item）。
         for (std::size_t pos = 0; pos < lower.size();) {
             const unsigned char ch = static_cast<unsigned char>(lower[pos]);
@@ -418,8 +434,22 @@ void append_inline_code_issues(const std::string& executable, const std::vector<
         harmless_python = is_harmless_python_inline(extract_inline_code(tokens, python_options));
     }
     if (harmless_python) return;
+    // python -m 可执行任意模块（如 http.server 暴露工作区、pip install 触发安装脚本），默认要求审批。
+    if (is_python_executable(executable)) {
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            if (iequals(tokens[index], "-m")) {
+                ValidationIssue issue;
+                issue.kind = "inline_code";
+                issue.message = "检测到 [" + executable + "] -m 模块执行参数，可能运行任意模块代码";
+                append_issue(issues, std::move(issue));
+                return;
+            }
+        }
+    }
     static const std::map<std::string, std::set<std::string>> inline_options = {
         {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
+        {"py.exe", {"-c", "--command"}}, {"python3", {"-c", "--command"}}, {"python3.exe", {"-c", "--command"}},
+        {"pythonw", {"-c", "--command"}}, {"pythonw.exe", {"-c", "--command"}},
         {"node", {"-e", "--eval", "-p", "--print"}}, {"node.exe", {"-e", "--eval", "-p", "--print"}}
     };
     const auto found = inline_options.find(executable);
@@ -626,7 +656,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
     auto add_issue = [&](ValidationIssue issue) { append_issue(result.issues, std::move(issue)); };
     bool first_segment = true;
     for (const std::string& segment : segments) {
-        const std::vector<std::string> tokens = tokenize(segment);
+        const std::vector<std::string> tokens = tokenize(segment, shell);
         if (tokens.empty()) throw PermissionDenied("命令包含无法解析的片段。");
         // PowerShell 常见写法：$files = Get-ChildItem ...；按赋值右侧的命令检查（$x = Remove-Item ... 仍会命中风险规则）。
         std::size_t head = 0;
@@ -678,7 +708,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
         }
         const auto command_risks = classify_risks(executable, segment, tokens);
         result.risks.insert(result.risks.end(), command_risks.begin(), command_risks.end());
-        if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues);
+        if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues, shell);
     }
     if (shell == "powershell") validate_embedded_commands(command, cwd, 1, result);
     std::vector<Risk> unique;
@@ -691,14 +721,15 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
     return result;
 }
 
-void CommandValidator::validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues) const {
+void CommandValidator::validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues, const std::string& shell) const {
     auto add_issue = [&](ValidationIssue issue) { append_issue(issues, std::move(issue)); };
     struct PathCandidate {
         std::string value;
         std::string access;
         bool check_as_path = false;
     };
-    auto check_candidate = [&](const std::string& raw_token, const PathCandidate& candidate) {
+    auto check_candidate = [&](const std::string& raw_token, const PathCandidate& candidate_in) {
+        PathCandidate candidate = candidate_in;
         if (candidate.value.empty()) return;
         const ProviderKind provider = provider_kind(candidate.value);
         if (provider == ProviderKind::environment) {
@@ -716,7 +747,31 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
             return;
         }
         if (!candidate.check_as_path) return;
-        if (candidate.value.find("://") != std::string::npos) return;
+        const std::size_t scheme_pos = candidate.value.find("://");
+        if (scheme_pos != std::string::npos) {
+            const std::string scheme = lower_ascii(candidate.value.substr(0, scheme_pos));
+            if (scheme == "http" || scheme == "https") return;
+            if (scheme == "file") {
+                // file:// 指向本地文件，转成真实路径后走工作区边界检查（curl/git 等默认允许程序借此读任意文件）。
+                std::string local = candidate.value.substr(scheme_pos + 3);
+                if (local.size() >= 3 && local[0] == '/' && std::isalpha(static_cast<unsigned char>(local[1])) && local[2] == ':') {
+                    local.erase(0, 1); // file:///C:/path → C:/path
+                } else {
+                    while (!local.empty() && local.front() == '/') local.erase(0, 1);
+                    local = "\\\\" + local; // file://server/share → \\server\share
+                }
+                std::replace(local.begin(), local.end(), '/', '\\');
+                candidate.value = local;
+                candidate.check_as_path = true;
+                if (candidate.access.empty()) candidate.access = "read";
+            } else {
+                ValidationIssue issue;
+                issue.kind = "url_protocol";
+                issue.message = "检测到非 HTTP(S) 协议 URL [" + scheme + "://]，可能读取本地文件或探测内网，需要确认";
+                add_issue(std::move(issue));
+                return;
+            }
+        }
         const std::string expanded = expand_path_variables(candidate.value);
         if (has_unresolved_dynamic_path(expanded)) {
             ValidationIssue issue;
@@ -786,7 +841,13 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
             }
             continue;
         }
-        if (token.starts_with("/")) continue;
+        if (token.starts_with("/")) {
+            // PowerShell 用 '-' 作开关，'/xxx' 是当前盘根相对路径，必须按路径检查。
+            // CMD 中 '/s' '/MIR' 这类短开关跳过；但 '/Windows/win.ini' '/Windows' 等根相对路径仍要检查。
+            const bool cmd_switch = shell == "cmd" && token.size() <= 4 &&
+                std::all_of(token.begin() + 1, token.end(), [](unsigned char c) { return std::isalnum(c) || c == '?'; });
+            if (cmd_switch) continue;
+        }
 
         std::string value = token;
         std::string hint = pending_access;
@@ -885,7 +946,7 @@ void CommandValidator::validate_embedded_commands(const std::string& command, co
                 issue.message = "PowerShell 子表达式包含高风险操作 [" + tokens[head] + "]，需要确认";
                 add_issue(std::move(issue));
             }
-            if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues);
+            if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues, "powershell");
             if (depth < 4) validate_embedded_commands(segment, cwd, depth + 1, result);
         }
     }
@@ -915,7 +976,8 @@ std::vector<std::string> split_command_chains(const std::string& command, const 
             ++index;
             continue;
         }
-        if (c == '"' || c == '\'') {
+        // CMD 中单引号是普通字符（不是引号）；只有 PowerShell 把 ' 当字符串引号。
+        if (c == '"' || (shell != "cmd" && c == '\'')) {
             quote = c;
             current.push_back(c);
             ++index;
@@ -954,7 +1016,7 @@ std::vector<std::string> split_command_chains(const std::string& command, const 
     return segments;
 }
 
-std::vector<std::string> tokenize(const std::string& segment) {
+std::vector<std::string> tokenize(const std::string& segment, const std::string& shell) {
     std::vector<std::string> tokens;
     std::string current;
     char quote = 0;
@@ -969,8 +1031,8 @@ std::vector<std::string> tokenize(const std::string& segment) {
             ++index;
             continue;
         }
-        if (c == '"' || c == '\'') { quote = c; ++index; continue; }
-        if (c == '^' || c == '`') {
+        if (c == '"' || (shell != "cmd" && c == '\'')) { quote = c; ++index; continue; }
+        if ((shell == "cmd" && c == '^') || (shell != "cmd" && c == '`')) {
             if (following) current.push_back(following);
             index += following ? 2 : 1;
             continue;
@@ -1008,6 +1070,10 @@ std::vector<Risk> classify_risks(const std::string& executable, const std::strin
         if (lowered.find("clean") != std::string::npos && lowered.find("-f") != std::string::npos) add_risk(risks, "delete", "Git 清理", "git clean -f 可能删除未跟踪文件。");
         if ((lowered.find("checkout") != std::string::npos || lowered.find("restore") != std::string::npos) && std::find(tokens.begin(), tokens.end(), "--") != tokens.end()) add_risk(risks, "overwrite", "Git 恢复", "该命令可能丢弃工作区修改。");
         if (lowered.find("push") != std::string::npos && (lowered.find("--force") != std::string::npos || lowered.find(" -f") != std::string::npos)) add_risk(risks, "system", "Git 强制推送", "强制推送可能重写远程历史。");
+        if (lowered.find("config") != std::string::npos && (lowered.find("--global") != std::string::npos || lowered.find("--system") != std::string::npos)) add_risk(risks, "system", "Git 全局配置", "git config --global/--system 会修改用户或系统级 Git 配置，可能影响后续所有仓库（如 core.sshCommand 可致代码执行）。");
+    }
+    if (executable == "robocopy" && std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) { return iequals(token, "/mir"); })) {
+        add_risk(risks, "delete", "镜像同步删除", "robocopy /MIR 会删除目标目录中源不存在的文件，等同于破坏性同步。");
     }
     return risks;
 }

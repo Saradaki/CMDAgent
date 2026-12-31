@@ -31,6 +31,12 @@ namespace cmdagent {
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
+// 仅支持 64 位：彻底舍弃 32 位构建（无论用何种构建系统都在编译期强制）。
+static_assert(sizeof(void*) == 8, "CMDAgent 仅支持 64 位（x64）构建，已彻底舍弃 32 位。");
+
+// 全局版本号：HTTP User-Agent、MCP clientInfo、CLI 横幅等统一引用，避免多处硬编码不一致。
+inline constexpr const char* kAppVersion = "0.4.3";
+
 class AgentError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;

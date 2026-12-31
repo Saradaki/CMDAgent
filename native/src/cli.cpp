@@ -27,7 +27,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.4.3";
+const char* kVersion = kAppVersion;
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -193,7 +193,7 @@ public:
             active_ = false;
         }
     }
-    void set_label(const std::string& label) { label_ = label; }
+    void set_label(const std::string& label) { std::lock_guard<std::mutex> lock(g_output_mutex); label_ = label; }
 
 private:
     void run() {
@@ -311,10 +311,13 @@ void render_tool_result(const std::string& name, const std::string& raw_result) 
         result_line(summary);
         const std::string stdout_text = json_string(payload, "stdout");
         const std::string stderr_text = json_string(payload, "stderr");
-        const std::string body = trim(stdout_text).empty() ? stderr_text : stdout_text;
-        if (!trim(body).empty()) {
-            const std::string preview = first_lines(body, 6, 600);
+        if (!trim(stdout_text).empty()) {
+            const std::string preview = first_lines(stdout_text, 6, 600);
             if (!preview.empty()) out(preview + "\n");
+        }
+        if (!trim(stderr_text).empty()) {
+            const std::string preview = first_lines(stderr_text, 4, 400);
+            if (!preview.empty()) out(dim("[stderr] ") + preview + "\n");
         }
         return;
     }
@@ -596,6 +599,25 @@ Approver console_approver(AppConfig& config, bool non_interactive) {
 
 bool prompt_line(const std::string& prompt, std::string& line);
 
+// 把纯数字字符串安全转为 1..max 的序号；非法/超范围/超长返回 0，避免 std::stoul 溢出抛异常。
+std::size_t selection_index(const std::string& text, std::size_t max) {
+    if (text.empty() || text.size() > 18 || !is_digits(text)) return 0;
+    std::size_t value = 0;
+    for (char c : text) value = value * 10 + static_cast<std::size_t>(c - '0');
+    return (value >= 1 && value <= max) ? value : 0;
+}
+
+// 安全解析无符号整数：超长/非数字返回 0，不抛 out_of_range（配合调用方范围检查给出友好提示）。
+std::size_t safe_stoul(const std::string& text) {
+    if (text.empty() || text.size() > 18) return 0;
+    std::size_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return 0;
+        value = value * 10 + static_cast<std::size_t>(c - '0');
+    }
+    return value;
+}
+
 // Agent ask_user 工具的终端交互：显示问题与可选选项，支持输入序号选择或直接输入自定义回答，回车取消。
 QuestionHandler console_questioner(bool non_interactive) {
     if (non_interactive) return {};
@@ -613,9 +635,9 @@ QuestionHandler console_questioner(bool non_interactive) {
         if (!prompt_line(cyan(prompt), answer)) return std::nullopt;
         answer = trim(answer);
         if (answer.empty()) return std::nullopt;
-        if (!options.empty() && is_digits(answer)) {
-            const std::size_t index = static_cast<std::size_t>(std::stoul(answer));
-            if (index >= 1 && index <= options.size()) return options[index - 1];
+        if (!options.empty()) {
+            const std::size_t index = selection_index(answer, options.size());
+            if (index) return options[index - 1];
         }
         return answer;
     };
@@ -629,6 +651,18 @@ bool prompt_line(const std::string& prompt, std::string& line) {
     out(prompt);
     if (!std::getline(std::cin, line)) return false;
     return true;
+}
+
+// 掩码输入（用于 API Key 等敏感信息）：临时关闭控制台回显，避免肩窥明文。
+bool prompt_secret(const std::string& prompt, std::string& line) {
+    out(prompt);
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD old_mode = 0;
+    const bool console = input && input != INVALID_HANDLE_VALUE && GetConsoleMode(input, &old_mode) != 0;
+    if (console) SetConsoleMode(input, old_mode & ~ENABLE_ECHO_INPUT);
+    const bool ok = static_cast<bool>(std::getline(std::cin, line));
+    if (console) { SetConsoleMode(input, old_mode); out("\n"); }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -652,13 +686,24 @@ std::vector<std::string> load_input_history() {
 }
 
 void save_input_history(const std::string& line) {
-    const std::string cleaned = trim(line);
-    if (cleaned.empty() || cleaned.find('\n') != std::string::npos) return;
+    std::string cleaned = trim(line);
+    if (cleaned.empty()) return;
+    for (char& c : cleaned) if (c == '\n' || c == '\r' || c == '\t') c = ' '; // 多行输入折叠为单行也入历史
     std::error_code error;
     fs::create_directories(app_data_directory(), error);
-    std::ofstream stream(history_file_path(), std::ios::binary | std::ios::app);
+    const fs::path file = history_file_path();
+    std::vector<std::string> lines;
+    {
+        std::ifstream input(file, std::ios::binary);
+        std::string item;
+        while (std::getline(input, item)) if (!item.empty()) lines.push_back(item);
+    }
+    if (lines.empty() || lines.back() != cleaned) lines.push_back(cleaned);
+    constexpr std::size_t kMaxHistory = 1000; // 保存时裁剪，避免历史文件无限增长
+    if (lines.size() > kMaxHistory) lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(lines.size() - kMaxHistory));
+    std::ofstream stream(file, std::ios::binary | std::ios::trunc);
     if (!stream) return;
-    stream << cleaned << "\n";
+    for (const std::string& item : lines) stream << item << "\n";
 }
 
 const std::vector<std::string>& slash_completions() {
@@ -674,7 +719,13 @@ const std::vector<std::string>& slash_completions() {
 
 int wchar_display_cells(wchar_t ch) {
     if (ch < 0x20 || ch == 0x7f) return 0;
+    // 组合字符/零宽字符不占列，避免光标错位。
+    if (ch >= 0x0300 && ch <= 0x036f) return 0;
+    if (ch >= 0x200b && ch <= 0x200f) return 0;
+    if (ch >= 0xfe00 && ch <= 0xfe0f) return 0;
     if (ch >= 0x1100 && ch <= 0x115f) return 2;
+    if (ch >= 0x2300 && ch <= 0x23ff) return 2;
+    if (ch >= 0x2600 && ch <= 0x27bf) return 2;
     if (ch >= 0x2e80 && ch <= 0xa4cf) return 2;
     if (ch >= 0xac00 && ch <= 0xd7a3) return 2;
     if (ch >= 0xf900 && ch <= 0xfaff) return 2;
@@ -1233,7 +1284,7 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
             page = 0;
         } else if (is_digits(choice)) {
             std::size_t index = 0;
-            try { index = static_cast<std::size_t>(std::stoul(choice)); } catch (const std::exception&) { index = 0; }
+            try { index = safe_stoul(choice); } catch (const std::exception&) { index = 0; }
             if (index >= 1 && index <= matched.size()) return select_model(config, matched[index - 1].provider, matched[index - 1].id);
             out_line(yellow("无效序号，请输入当前筛选结果中的编号（1-" + std::to_string(matched.size()) + "）。"));
         } else {
@@ -1284,7 +1335,7 @@ void print_models_plain(AppConfig& config, const std::string& query, int limit, 
     answer = trim(answer);
     if (answer.empty()) { out_line("已取消，配置未修改。"); return; }
     if (!is_digits(answer)) throw ConfigError("无效的模型序号。");
-    const std::size_t selected = static_cast<std::size_t>(std::stoul(answer));
+    const std::size_t selected = safe_stoul(answer);
     if (selected < 1 || selected > models.size()) throw ConfigError("无效的模型序号。");
     select_model(config, models[selected - 1].provider, models[selected - 1].id);
 }
@@ -1312,6 +1363,7 @@ fs::path discover_skill_path(const fs::path& workspace) {
 
 AppConfig heal_workspace_paths(AppConfig config) {
     bool changed = false;
+    bool workspace_replaced = false;
     std::vector<WorkspaceRoot> fixed;
     for (const WorkspaceRoot& root : config.workspaces) {
         const fs::path path = config.resolve_path(root.path);
@@ -1321,9 +1373,9 @@ AppConfig heal_workspace_paths(AppConfig config) {
             continue;
         }
         const fs::path replacement = detect_project_root(fs::current_path());
-        out(yellow("提示：") + "配置中的工作区不存在，已临时改用 " + path_text(replacement) + dim("（原路径：" + root.path + "）") + "\n");
+        out(yellow("提示：") + "配置中的工作区暂不可用，本次会话临时改用 " + path_text(replacement) + dim("（原路径：" + root.path + "，未写入配置；盘符恢复后自动生效）") + "\n");
         fixed.push_back({path_text(replacement), root.read, root.write});
-        changed = true;
+        workspace_replaced = true;
     }
     // 加载时自愈：旧配置里缺少协议的 Base URL、非法角色名等已在 from_json 中规范化，这里把修复结果写回磁盘。
     if (config.data.contains("providers") && config.data.at("providers").is_array()) {
@@ -1349,11 +1401,14 @@ AppConfig heal_workspace_paths(AppConfig config) {
             changed = true;
         }
     }
+    config.workspaces = fixed; // 内存中临时使用（含替换路径）
     if (changed) {
-        config.workspaces = fixed;
-        json array = json::array();
-        for (const WorkspaceRoot& root : fixed) array.push_back({{"path", root.path}, {"read", root.read}, {"write", root.write}});
-        config.data["workspaces"] = array;
+        // 仅在没有发生临时工作区替换时才把工作区写回磁盘，避免把 U 盘/网络盘暂不可用固化成永久改写。
+        if (!workspace_replaced) {
+            json array = json::array();
+            for (const WorkspaceRoot& root : fixed) array.push_back({{"path", root.path}, {"read", root.read}, {"write", root.write}});
+            config.data["workspaces"] = array;
+        }
         config.persist();
     }
     return config;
@@ -1741,6 +1796,20 @@ MentionExpansion expand_file_mentions(const WorkspaceManager& workspace, const s
         while (position < input.size() && !std::isspace(static_cast<unsigned char>(input[position]))) ++position;
     }
     if (names.empty()) return result;
+    // 仅当名字呈路径形状或带常见文件扩展名时才报告“未找到”，避免 user@domain.com、@人名 等误报。
+    auto looks_like_path = [](const std::string& n) {
+        if (n.find_first_of("/\\:") != std::string::npos) return true;
+        if (!n.empty() && (n.front() == '.' || n.front() == '~')) return true;
+        static const std::set<std::string> exts = {
+            ".md", ".txt", ".cpp", ".c", ".h", ".hpp", ".cc", ".py", ".js", ".ts", ".tsx", ".jsx",
+            ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".log", ".csv", ".html", ".htm", ".css",
+            ".rs", ".go", ".java", ".sh", ".bat", ".ps1", ".xml", ".pdf", ".png", ".jpg", ".jpeg",
+            ".gif", ".svg", ".zip", ".rar", ".7z", ".exe", ".dll", ".lib", ".obj", ".sql", ".rb", ".php"
+        };
+        const std::string lower = lower_ascii(n);
+        const std::size_t dot = lower.rfind('.');
+        return dot != std::string::npos && exts.contains(lower.substr(dot));
+    };
     std::string block;
     for (const std::string& name : names) {
         fs::path candidate = fs::path(wide_from_utf8(name));
@@ -1765,7 +1834,7 @@ MentionExpansion expand_file_mentions(const WorkspaceManager& workspace, const s
             block += "--- 引用结束 ---\n";
             result.attached.push_back(name + "/");
         } else {
-            result.missing.push_back(name);
+            if (looks_like_path(name)) result.missing.push_back(name);
         }
     }
     if (!block.empty()) result.text = "[用户引用了以下工作区内容，请在回答时参考]\n" + block + "\n" + input;
@@ -1971,7 +2040,7 @@ void print_model_panel(AppConfig& config) {
             pick = trim(pick);
             if (pick.empty()) return;
             if (is_digits(pick)) {
-                const std::size_t index = static_cast<std::size_t>(std::stoul(pick));
+                const std::size_t index = safe_stoul(pick);
                 if (index >= 1 && index <= models.size()) { select_model(config, models[index - 1].provider, models[index - 1].id); return; }
                 out_line(red("无效序号。"));
                 return;
@@ -1983,7 +2052,7 @@ void print_model_panel(AppConfig& config) {
         return;
     }
     if (is_digits(answer)) {
-        const std::size_t index = static_cast<std::size_t>(std::stoul(answer));
+        const std::size_t index = safe_stoul(answer);
         if (index >= 1 && index <= recent.size()) { select_model(config, recent[index - 1]); return; }
         out_line(red("无效序号，请输入 1-" + std::to_string(recent.size()) + "，或直接输入模型 ID。"));
         return;
@@ -2021,11 +2090,11 @@ void interactive_setup(AppConfig& config) {
                 }
             }
         }
-        std::string key_prompt = "API Key（输入可见；留空";
+        std::string key_prompt = "API Key（输入隐藏；留空";
         if (trim(provider->api_key).empty() && !provider->api_key_env.empty()) key_prompt += "继续使用环境变量 " + provider->api_key_env;
         else key_prompt += "保留当前值";
         key_prompt += "）：";
-        if (prompt_line(key_prompt, value)) {
+        if (prompt_secret(key_prompt, value)) {
             value = trim(value);
             if (!value.empty()) {
                 // 用户重新输入了 API Key：使用这份 Key，并清掉旧的环境变量绑定，避免被环境变量覆盖或误导。
@@ -2048,7 +2117,7 @@ void interactive_setup(AppConfig& config) {
                 }
             }
         }
-        if (prompt_line("API Key（输入可见；留空保留当前值）：", value)) {
+        if (prompt_secret("API Key（输入隐藏；留空保留当前值）：", value)) {
             value = trim(value);
             if (!value.empty()) {
                 config.api.api_key = value;
@@ -2100,7 +2169,7 @@ bool add_provider_interactive(AppConfig& config) {
         out_line(red("Base URL 无效，已取消：") + error.what());
         return false;
     }
-    if (!prompt_line("API Key（输入可见；留空则改用环境变量）：", api_key)) return false;
+    if (!prompt_secret("API Key（输入隐藏；留空则改用环境变量）：", api_key)) return false;
     api_key = trim(api_key);
     std::string default_env;
     for (unsigned char c : name) {
@@ -2231,7 +2300,7 @@ void edit_provider_interactive(AppConfig& config, const std::string& target_name
     if (!prompt_line("API Base URL [" + provider->base_url + "]：", input)) return;
     new_url = trim(input);
     const std::string key_status = trim(provider->api_key).empty() ? "(未设置)" : "(已设置)";
-    if (!prompt_line("API Key " + key_status + "（留空保留，输入 - 清空）：", input)) return;
+    if (!prompt_secret("API Key " + key_status + "（输入隐藏；留空保留，输入 - 清空）：", input)) return;
     new_key = trim(input);
     const std::string env_status = trim(provider->api_key_env).empty() ? "(无)" : "[" + provider->api_key_env + "]";
     if (!prompt_line("API Key 环境变量 " + env_status + "（留空保留，输入 - 清空）：", input)) return;
@@ -2443,7 +2512,7 @@ void print_provider_panel_text(AppConfig& config) {
         }
         if (target.empty()) { out_line(dim("已取消删除。")); return; }
         if (is_digits(target)) {
-            const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+            const std::size_t index = safe_stoul(target);
             if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
             target = config.providers[index - 1].name;
         }
@@ -2459,7 +2528,7 @@ void print_provider_panel_text(AppConfig& config) {
     }
     std::string target = answer;
     if (is_digits(target)) {
-        const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+        const std::size_t index = safe_stoul(target);
         if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
         target = config.providers[index - 1].name;
     }
@@ -2499,7 +2568,6 @@ void run_settings_menu(AppConfig& config, PermissionManager& permissions, std::s
     int selected = 0; // 0 = 分类行，1..N = 当前分类的设置项
     int drawn_lines = 0;
     std::string status = "修改后立即保存到配置文件";
-    const std::size_t item_count = 6;
     auto cycle_index = [](int current, int delta, std::size_t size) -> std::size_t {
         if (size == 0) return 0;
         if (current < 0) current = 0;
@@ -2647,9 +2715,8 @@ void run_settings_menu(AppConfig& config, PermissionManager& permissions, std::s
             category = fit_display_cells(category, 74);
             if (selected == 0) lines.push_back(red_highlight(" ▶ " + pad_display_cells(category, 74)));
             else lines.push_back("   " + category);
-            for (std::size_t i = 0; i < item_count; ++i) {
-                std::string row;
-                if (i < items.size()) row = " " + items[i].first + "：" + items[i].second;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                std::string row = " " + items[i].first + "：" + items[i].second;
                 row = fit_display_cells(row, 74);
                 if (selected == static_cast<int>(i + 1)) lines.push_back(red_highlight(" ▶ " + pad_display_cells(row, 74)));
                 else lines.push_back("   " + row);
@@ -2719,7 +2786,7 @@ const char* repl_help() {
            "  /compact [要求]              把当前对话压缩成摘要，释放上下文长度\n"
            "  /export [文件]               把当前会话导出为 Markdown（默认保存到工作区）\n"
            "  /copy                        复制最后一条助手回复到剪贴板\n"
-           "  /undo                        撤销最近一轮对话对文件做的创建/覆盖/编辑\n"
+           "  /undo                        撤销最近一轮对话对文件做的创建/覆盖/编辑（不含 run_command 等命令的副作用）\n"
            "  /init                        让模型分析项目并生成 CMDAGENT.md 项目说明\n"
            "  /doctor                      环境自检：配置、工作区、目录与 API 连通性（在新窗口打开）\n"
            "  /skills                      列出已加载的 Skill（在新窗口打开）\n"
@@ -2741,16 +2808,16 @@ const char* repl_help() {
            "  #<文字>                      写入项目记忆（CMDAGENT.md 的“用户记忆”）并重新加载\n"
            "  @文件 或 @目录               在消息中引用工作区文件/目录，发送时自动附带内容（支持 @\"带 空格 的路径\"）\n"
            "  -<思考强度>                  消息末尾追加（如 帮我检查代码 -high），从这条起本对话持续使用该强度；-auto 恢复模型默认\n    （可用：auto/minimal/low/medium/high/xhigh/max；/effort 等价，/dealful 设置模型默认）\n\n"
-           "新窗口面板：/help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 默认在独立窗口打开，\n"
-           "关闭窗口后自动回到当前会话并同步模型等配置；可用 /aux-window off 改为在当前窗口执行。\n"
+           "辅助面板：/help、/model（无参数）、/models、/provider、/sessions、/skills、/setup、/doctor 默认在当前窗口内联显示，\n"
+           "可用 /aux-window on 改为在独立新窗口打开（关闭窗口后自动回到当前会话并同步模型等配置）。\n"
            "模型显示格式：[供应商名] 模型名（例如 [openai] gpt-4o-mini），模型名后同时显示当前与可用思考强度。\n"
            "输入行快捷键：↑/↓ 历史记录（保存在 Data\\history.txt） · Tab 补全斜杠命令 · Ctrl+A/E 行首行尾 · Ctrl+U/K/W 删除 · Ctrl+L 清屏。\n"
            "随时打断：任务/工具执行中按 Ctrl+C 取消当前任务（HTTP 请求、命令与 MCP 调用会立即中止）；空输入行按 Ctrl+C 退出。\n"
            "内置运行时：软件目录下 Python\\ 为随软件分发的 Python 3.15（已加入命令 PATH，命令里直接运行 python 即可）。\n";
 }
 
-const char* usage_text() {
-    return "CMDAgent Native 0.4.3 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+std::string usage_text() {
+    return "CMDAgent Native " + std::string(kVersion) + " — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -2779,7 +2846,7 @@ const char* usage_text() {
            "  -V, --version          显示版本\n\n"
            "init 选项：--workspace <目录> --base-url <URL> --provider <名称> --model <模型> --api-key <Key> --force\n"
            "models 选项：--limit <N>（非交互列出数量） --select（手动选择）\n\n"
-           "Copyright (c) 2026 Saradiki 版权所有 · MIT License\n";
+           "Copyright (c) 2026 Saradaki 版权所有 · MIT License\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -2860,6 +2927,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
         else if (item == "--api-key") options.api_key = next(index, "--api-key");
         else if (item == "--limit") options.limit = std::stoi(next(index, "--limit"));
         else if (item == "--max-iterations") options.max_iterations = std::stoi(next(index, "--max-iterations"));
+        else if (item.size() > 2 && item[0] == '-' && item[1] == '-') throw ConfigError("未知选项：" + item + "（用 --help 查看可用选项）。");
         else options.positional.push_back(item);
         ++index;
     }
@@ -3457,7 +3525,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         out("  " + dim("能力  ") + dim("思考过程 ") + (renderer.show_reasoning ? green("展示") : dim("不展示")) + dim("  ·  Python ") +
             (bundled_python_available() ? green("内置 " + path_text(bundled_python_directory())) : yellow("未内置")) + "\n");
         out(paint("36", "──────────────────────────────────────────────────────────────────────") + "\n");
-        out("  " + dim("© 2026 Saradiki 版权所有 · MIT License") + "\n");
+        out("  " + dim("© 2026 Saradaki 版权所有 · MIT License") + "\n");
         if (config.api.resolved_api_key().empty()) {
             std::string hint = "提示：尚未配置 API Key，输入 /setup 快速设置";
             if (!config.api.api_key_env.empty()) hint += "（或设置环境变量 " + config.api.api_key_env + "）";
@@ -3834,7 +3902,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 return true;
             }
             if (is_digits(argument)) {
-                const std::size_t index = static_cast<std::size_t>(std::stoul(argument));
+                const std::size_t index = safe_stoul(argument);
                 if (index >= 1 && index <= config.api.recent_models.size()) {
                     if (select_model(config, config.api.recent_models[index - 1])) sync_reasoning_effort();
                     return true;
@@ -3873,7 +3941,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     return true;
                 }
                 if (is_digits(target)) {
-                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    const std::size_t index = safe_stoul(target);
                     if (index < 1 || index > config.providers.size()) {
                         out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。"));
                         return true;
@@ -3898,7 +3966,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     return true;
                 }
                 if (is_digits(target)) {
-                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    const std::size_t index = safe_stoul(target);
                     if (index < 1 || index > config.providers.size()) {
                         out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。"));
                         return true;
@@ -3932,8 +4000,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 try {
                     config.rename_provider(old_name, new_name);
                     const bool saved = config.persist();
-                    out_line(green("✓ ") + "供应商已重命名：" + old_name + " → " + bold("[" + config.api.provider + "]") +
-                             dim(" · 当前模型 ") + bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+                    out_line(green("✓ ") + "供应商已重命名：" + old_name + " → " + bold("[" + new_name + "]") +
+                             dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
                 } catch (const std::exception& error) {
                     out_line(red("重命名供应商失败：") + error.what());
                 }
@@ -3941,8 +4009,8 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             std::string target = argument;
             if (is_digits(target)) {
-                const std::size_t index = static_cast<std::size_t>(std::stoul(target));
-                if (index < 1 || index > config.providers.size()) {
+                const std::size_t index = selection_index(target, config.providers.size());
+                if (!index) {
                     out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "；/provider 查看列表。"));
                     return true;
                 }
@@ -4004,7 +4072,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (argument.starts_with("remove ")) {
                 const std::string number = trim(argument.substr(7));
                 if (is_digits(number)) {
-                    const std::size_t index = static_cast<std::size_t>(std::stoul(number));
+                    const std::size_t index = safe_stoul(number);
                     if (index >= 1 && index <= permissions.always_rules().size()) {
                         permissions.remove_always_rule(index - 1);
                         out_line(green("✓ ") + "已删除永久规则 #" + std::to_string(index));
@@ -4775,6 +4843,26 @@ int run_task_command(AppConfig& config, const Options& options) {
 
     std::string session_id = unique_session_id(store);
     std::string session_reasoning_effort;
+    // 与交互式会话一致：恢复会话保存的工作区（/add-dir 等），避免 run --resume 丢失附加目录。
+    auto restore_ws = [&](const json& record) {
+        std::vector<WorkspaceRoot> saved;
+        if (record.contains("workspaces") && record.at("workspaces").is_array()) {
+            for (const json& item : record.at("workspaces")) {
+                if (!item.is_object()) continue;
+                WorkspaceRoot root;
+                root.path = item.value("path", "");
+                if (trim(root.path).empty()) continue;
+                root.read = item.value("read", true);
+                root.write = item.value("write", false);
+                saved.push_back(std::move(root));
+            }
+        }
+        if (saved.empty()) return;
+        const std::size_t total = saved.size();
+        const std::vector<fs::path> missing = workspace.restore_roots(saved);
+        for (const fs::path& path : missing) out_line(yellow("提示：该对话保存的工作区已不存在，已跳过：") + path_text(path));
+        if (missing.size() >= total) workspace.reset_to_config();
+    };
     if (!options.resume_id.empty()) {
         const auto info = store.find(options.resume_id);
         if (info.has_value()) {
@@ -4782,6 +4870,7 @@ int run_task_command(AppConfig& config, const Options& options) {
             if (record.has_value()) {
                 json messages = record->contains("messages") ? record->at("messages") : json::array();
                 agent.set_messages(std::move(messages));
+                restore_ws(*record);
                 session_id = info->id;
                 if (record->contains("reasoning_effort") && record->at("reasoning_effort").is_string()) {
                     const std::optional<std::string> saved = parse_reasoning_effort(record->at("reasoning_effort").get<std::string>(), false);
@@ -4796,6 +4885,7 @@ int run_task_command(AppConfig& config, const Options& options) {
             if (record.has_value()) {
                 json messages = record->contains("messages") ? record->at("messages") : json::array();
                 agent.set_messages(std::move(messages));
+                restore_ws(*record);
                 session_id = info->id;
                 if (record->contains("reasoning_effort") && record->at("reasoning_effort").is_string()) {
                     const std::optional<std::string> saved = parse_reasoning_effort(record->at("reasoning_effort").get<std::string>(), false);
@@ -5093,7 +5183,7 @@ int run_cli(const std::vector<std::string>& arguments) {
             if (options.provider_explicit) {
                 std::string target = trim(options.provider);
                 if (is_digits(target)) {
-                    const std::size_t index = static_cast<std::size_t>(std::stoul(target));
+                    const std::size_t index = safe_stoul(target);
                     if (index < 1 || index > config.providers.size()) throw ConfigError("无效的供应商序号：" + options.provider);
                     target = config.providers[index - 1].name;
                 }

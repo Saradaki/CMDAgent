@@ -27,12 +27,33 @@ Pipe make_pipe() {
     return pipe;
 }
 
-void read_pipe(HANDLE handle, std::string& output) {
+// 轮询式读取管道：用 PeekNamedPipe 避免同步 ReadFile 在子进程被杀后仍永久阻塞 join；
+// cap 限制累计字节数防止 OOM（超出部分仍持续排空管道，避免子进程因管道写满而卡死）。
+void read_pipe(HANDLE handle, std::string& output, std::size_t cap, bool& truncated, const std::atomic<bool>& stop) {
     char buffer[8192];
-    DWORD read = 0;
-    while (ReadFile(handle, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
-        output.append(buffer, read);
-    }
+    auto drain = [&](bool respect_stop) {
+        while (!respect_stop || !stop.load()) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)) return;
+            if (available == 0) {
+                if (respect_stop) return;
+                Sleep(10);
+                continue;
+            }
+            const DWORD to_read = std::min<DWORD>(available, static_cast<DWORD>(sizeof(buffer)));
+            DWORD read = 0;
+            if (!ReadFile(handle, buffer, to_read, &read, nullptr) || read == 0) return;
+            if (output.size() < cap) {
+                const std::size_t take = std::min<std::size_t>(read, cap - output.size());
+                output.append(buffer, take);
+                if (take < read) truncated = true;
+            } else {
+                truncated = true;
+            }
+        }
+    };
+    drain(true);
+    drain(false); // 停止后再排空残留数据
 }
 
 std::wstring quote_windows_argument(const std::wstring& value) {
@@ -50,7 +71,7 @@ std::wstring quote_windows_argument(const std::wstring& value) {
         }
         result.push_back(c);
     }
-    if (backslashes > 0) result.append(backslashes, L'\\');
+    if (backslashes > 0) result.append(backslashes * 2, L'\\'); // 闭合引号前的尾部反斜杠加倍，防止转义引号
     result.push_back(L'"');
     return result;
 }
@@ -120,6 +141,25 @@ std::wstring build_environment(const CommandPolicy& policy, const fs::path& work
         }
         FreeEnvironmentStringsW(block);
     }
+    // 可选环境变量最小化：默认关闭（完整继承）；开启后仅保留运行必需项 + 显式白名单，避免把密钥等传给子进程。
+    if (policy.restrict_environment) {
+        static const std::set<std::wstring> essential = {
+            L"path", L"systemroot", L"windir", L"comspec", L"temp", L"tmp", L"systemdrive",
+            L"programfiles", L"programfiles(x86)", L"programw6432", L"programdata", L"appdata",
+            L"localappdata", L"userprofile", L"homedrive", L"homepath", L"username", L"computername",
+            L"os", L"processor_architecture", L"number_of_processors", L"psmodulepath", L"pathext", L"public"
+        };
+        std::set<std::wstring> allowed = essential;
+        for (const std::string& name : policy.environment_allowlist) {
+            std::wstring lower = wide_from_utf8(name);
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+            allowed.insert(lower);
+        }
+        for (auto it = variables.begin(); it != variables.end();) {
+            if (allowed.contains(it->first)) ++it;
+            else it = variables.erase(it);
+        }
+    }
     for (const auto& [key, value] : policy.environment) {
         std::wstring lower = wide_from_utf8(key);
         std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
@@ -170,8 +210,6 @@ std::wstring build_environment(const CommandPolicy& policy, const fs::path& work
     result.push_back(L'\0');
     return result;
 }
-
-void terminate_job(HANDLE job) { if (job) TerminateJobObject(job, 1); }
 
 } // namespace
 
@@ -273,21 +311,29 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
     UniqueHandle process_handle(process.hProcess);
     UniqueHandle thread_handle(process.hThread);
     UniqueHandle job_handle(CreateJobObjectW(nullptr, nullptr));
+    bool job_assigned = false;
     if (job_handle) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION information{};
         information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         SetInformationJobObject(job_handle.get(), JobObjectExtendedLimitInformation, &information, sizeof(information));
-        if (!AssignProcessToJobObject(job_handle.get(), process_handle.get())) {
-            std::error_code ignored;
-        }
+        job_assigned = AssignProcessToJobObject(job_handle.get(), process_handle.get()) != 0;
     }
+    // 终止进程树：优先用 Job（可杀子孙）；Job 不可用/未加入时回退 TerminateProcess，避免超时/取消杀不掉进程。
+    auto kill_tree = [&]() {
+        if (job_handle && job_assigned) TerminateJobObject(job_handle.get(), 1);
+        else TerminateProcess(process_handle.get(), 1);
+    };
     ResumeThread(thread_handle.get());
     stdout_pipe.write.reset();
     stderr_pipe.write.reset();
     std::string stdout_bytes;
     std::string stderr_bytes;
-    std::thread stdout_reader(read_pipe, stdout_pipe.read.get(), std::ref(stdout_bytes));
-    std::thread stderr_reader(read_pipe, stderr_pipe.read.get(), std::ref(stderr_bytes));
+    bool stdout_truncated_raw = false;
+    bool stderr_truncated_raw = false;
+    std::atomic<bool> stop_readers{false};
+    constexpr std::size_t kOutputCap = 64ull * 1024 * 1024; // 单流原始输出上限 64MB，防 OOM
+    std::thread stdout_reader(read_pipe, stdout_pipe.read.get(), std::ref(stdout_bytes), kOutputCap, std::ref(stdout_truncated_raw), std::cref(stop_readers));
+    std::thread stderr_reader(read_pipe, stderr_pipe.read.get(), std::ref(stderr_bytes), kOutputCap, std::ref(stderr_truncated_raw), std::cref(stop_readers));
     const auto started = std::chrono::steady_clock::now();
     bool timed_out = false;
     bool cancelled = false;
@@ -297,17 +343,18 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
         if (wait_result == WAIT_OBJECT_0) break;
         if (cancel_requested()) {
             cancelled = true;
-            terminate_job(job_handle.get());
-            WaitForSingleObject(process_handle.get(), 5000);
+            kill_tree();
+            if (WaitForSingleObject(process_handle.get(), 5000) != WAIT_OBJECT_0) TerminateProcess(process_handle.get(), 1);
             break;
         }
         if (std::chrono::steady_clock::now() - started >= limit) {
             timed_out = true;
-            terminate_job(job_handle.get());
-            WaitForSingleObject(process_handle.get(), 10000);
+            kill_tree();
+            if (WaitForSingleObject(process_handle.get(), 10000) != WAIT_OBJECT_0) TerminateProcess(process_handle.get(), 1);
             break;
         }
     }
+    stop_readers = true; // 通知读取线程退出，避免 join 永久阻塞
     stdout_reader.join();
     stderr_reader.join();
     if (cancelled) throw CancelledByUser("命令已被用户取消。");
@@ -321,6 +368,8 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
     result.exit_code = static_cast<int>(exit_code);
     result.stdout_text = bytes_to_utf8(stdout_bytes);
     result.stderr_text = bytes_to_utf8(stderr_bytes);
+    if (stdout_truncated_raw) result.stdout_text += "\n...[stdout 原始输出超过 64MB 上限，已截断]";
+    if (stderr_truncated_raw) result.stderr_text += "\n...[stderr 原始输出超过 64MB 上限，已截断]";
     result.duration_seconds = duration;
     result.timed_out = timed_out;
     if (timed_out) result.stderr_text += "\n命令超过 " + std::to_string(timeout_seconds) + " 秒，已终止进程树。";

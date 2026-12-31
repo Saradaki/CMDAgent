@@ -44,10 +44,21 @@ FILE_COMMANDS = WRITE_COMMANDS | {
 INLINE_CODE_OPTIONS = {
     "python": {"-c", "--command"},
     "python.exe": {"-c", "--command"},
+    "python3": {"-c", "--command"},
+    "python3.exe": {"-c", "--command"},
+    "pythonw": {"-c", "--command"},
+    "pythonw.exe": {"-c", "--command"},
     "py": {"-c", "--command"},
+    "py.exe": {"-c", "--command"},
     "node": {"-e", "--eval", "-p", "--print"},
     "node.exe": {"-e", "--eval", "-p", "--print"},
 }
+SENSITIVE_ENV_MARKERS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY")
+DANGEROUS_STATIC_METHODS = re.compile(
+    r"\[(?:system\.)?(?:io\.(?:file|directory)|diagnostics\.process|net\.webclient|net\.sockets\.tcpclient)\]::"
+    r"(?:delete|move|appendtext|appendalltext|writealltext|writeallbytes|copy|setattributes|start|downloadfile|downloadstring|connect)",
+    re.IGNORECASE,
+)
 SHELL_EXECUTABLES = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wsl", "bash", "sh"}
 
 
@@ -66,8 +77,12 @@ class CommandValidator:
             raise PermissionDenied(f"Shell [{shell}] 未在 allowed_shells 中启用。")
         if not command.strip():
             raise PermissionDenied("命令不能为空。")
-        if not self.policy.allow_script_blocks and _contains_unquoted_brace(command):
+        if not self.policy.allow_script_blocks and _contains_unquoted_brace(command, shell):
             raise PermissionDenied("默认禁止未检查的脚本块 { ... }；请改用脚本文件或调整 allow_script_blocks。")
+        if shell == "powershell" and not self.policy.allow_script_blocks and _contains_unquoted_subexpression(command):
+            raise PermissionDenied("默认禁止未检查的子表达式 $( ... )，以防绕过命令检查；请改用脚本文件或调整 allow_script_blocks。")
+        if _references_sensitive_env(command):
+            raise PermissionDenied("命令试图读取敏感环境变量（密钥/令牌/口令等），已拒绝执行以防泄漏。")
 
         segments = split_command_chains(command, shell)
         if not segments or any(not segment.strip() for segment in segments):
@@ -75,7 +90,7 @@ class CommandValidator:
 
         risks: list[Risk] = []
         for segment in segments:
-            tokens = tokenize(segment)
+            tokens = tokenize(segment, shell)
             if not tokens:
                 raise PermissionDenied("命令包含无法解析的片段。")
             executable = canonical_executable(tokens[0])
@@ -92,10 +107,10 @@ class CommandValidator:
 
             risks.extend(classify_risks(executable, segment, tokens))
             if self.policy.restrict_paths_to_workspace:
-                self._validate_paths(executable, tokens, cwd)
+                self._validate_paths(executable, tokens, cwd, shell)
         return ValidationResult(risks=_deduplicate_risks(risks))
 
-    def _validate_paths(self, executable: str, tokens: list[str], cwd: str | Path | None) -> None:
+    def _validate_paths(self, executable: str, tokens: list[str], cwd: str | Path | None, shell: str = "powershell") -> None:
         redirection_access: str | None = None
         for index, token in enumerate(tokens):
             lowered = token.lower()
@@ -113,8 +128,12 @@ class CommandValidator:
             redirection_access = None
             if re.fullmatch(r"&\d+", token):
                 continue
-            if token.startswith(("-", "/")) and not is_redirection_target:
+            if token.startswith("-") and not is_redirection_target:
                 continue
+            if token.startswith("/") and not is_redirection_target:
+                # cmd 的短开关（/S /Q /? 等）跳过；其余 / 开头按路径检查（PowerShell 中 / 是根相对路径）。
+                if shell == "cmd" and len(token) <= 4 and all(c.isalnum() or c == "?" for c in token[1:]):
+                    continue
             if "://" in token:
                 continue
 
@@ -147,7 +166,7 @@ def split_command_chains(command: str, shell: str) -> list[str]:
                 quote = None
             index += 1
             continue
-        if char in {'"', "'"}:
+        if char == '"' or (shell != "cmd" and char == "'"):
             quote = char
             buffer.append(char)
             index += 1
@@ -182,7 +201,7 @@ def split_command_chains(command: str, shell: str) -> list[str]:
     return segments
 
 
-def tokenize(segment: str) -> list[str]:
+def tokenize(segment: str, shell: str = "powershell") -> list[str]:
     tokens: list[str] = []
     buffer: list[str] = []
     quote: str | None = None
@@ -203,11 +222,12 @@ def tokenize(segment: str) -> list[str]:
                 buffer.append(char)
             index += 1
             continue
-        if char in {'"', "'"}:
+        # cmd 不把单引号当引号（否则 echo a'b & del x'c 可藏链）；PowerShell 单引号才是字符串。
+        if char == '"' or (shell != "cmd" and char == "'"):
             quote = char
             index += 1
             continue
-        if char in {"^", "`"}:
+        if (shell == "cmd" and char == "^") or (shell != "cmd" and char == "`"):
             if following:
                 buffer.append(following)
             index += 2 if following else 1
@@ -257,6 +277,14 @@ def classify_risks(executable: str, segment: str, tokens: list[str]) -> list[Ris
             risks.append(Risk("overwrite", "Git 恢复", "该命令可能丢弃工作区修改。"))
         if re.search(r"\bgit\s+push\s+[^\r\n]*(--force|-f)\b", lowered):
             risks.append(Risk("system", "Git 强制推送", "强制推送可能重写远程历史。"))
+        if re.search(r"\bgit\s+config\b[^\r\n]*--(global|system)\b", lowered):
+            risks.append(Risk("system", "Git 全局/系统配置", "git config --global/--system 会持久化修改用户或系统级 Git 配置。"))
+    if executable == "robocopy" and re.search(r"/(mir|purge)\b", lowered):
+        risks.append(Risk("delete", "Robocopy 镜像删除", "robocopy /MIR 或 /PURGE 会删除目标中多余的文件。"))
+    if DANGEROUS_STATIC_METHODS.search(segment):
+        risks.append(Risk("system", "危险 .NET 静态调用", "该命令调用 .NET 方法执行文件删除/移动/写入、进程启动或网络下载。"))
+    if executable in {"python", "python.exe", "python3", "python3.exe", "pythonw", "pythonw.exe", "py", "py.exe"} and "-m" in {t.lower() for t in tokens[1:]}:
+        risks.append(Risk("system", "Python 模块执行", "python -m 会执行任意模块代码，可能绕过路径检查。"))
     return risks
 
 
@@ -284,21 +312,21 @@ def _has_unresolved_dynamic_path(token: str) -> bool:
     return bool(re.search(r"%[^%]+%|\$env:|\$\(", token, flags=re.IGNORECASE))
 
 
-def _contains_unquoted_brace(command: str) -> bool:
+def _contains_unquoted_brace(command: str, shell: str = "powershell") -> bool:
     quote: str | None = None
     escaped = False
     for char in command:
         if escaped:
             escaped = False
             continue
-        if char in {"^", "`"}:
+        if (shell == "cmd" and char == "^") or (shell != "cmd" and char == "`"):
             escaped = True
             continue
         if quote:
             if char == quote:
                 quote = None
             continue
-        if char in {'"', "'"}:
+        if char == '"' or (shell != "cmd" and char == "'"):
             quote = char
         elif char in {"{", "}"}:
             return True
@@ -314,3 +342,40 @@ def _deduplicate_risks(risks: list[Risk]) -> list[Risk]:
             seen.add(key)
             result.append(risk)
     return result
+
+
+def _contains_unquoted_subexpression(command: str) -> bool:
+    """检测 PowerShell 未 quoted 的 $( ... ) 子表达式（可嵌入任意命令绕过检查）。"""
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        following = command[index + 1] if index + 1 < len(command) else ""
+        if quote:
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char == "`":
+            index += 2
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            index += 1
+            continue
+        if char == "$" and following == "(":
+            return True
+        index += 1
+    return False
+
+
+def _references_sensitive_env(command: str) -> bool:
+    """命令是否试图展开/读取名称含密钥/令牌/口令等敏感标记的环境变量。"""
+    names = re.findall(r"%([^%]+)%", command)
+    names += re.findall(r"\$env:([A-Za-z_][A-Za-z0-9_]*)", command, flags=re.IGNORECASE)
+    names += re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)", command)
+    for name in names:
+        upper = name.upper()
+        if any(marker in upper for marker in SENSITIVE_ENV_MARKERS):
+            return True
+    return False

@@ -34,13 +34,13 @@ private:
     std::set<std::string> allowed_;
     std::set<std::string> blocked_;
 
-    void validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues) const;
+    void validate_paths(const std::string& executable, const std::vector<std::string>& tokens, const fs::path& cwd, std::vector<ValidationIssue>& issues, const std::string& shell) const;
     void validate_embedded_commands(const std::string& command, const fs::path& cwd, int depth, ValidationResult& result) const;
 };
 
 std::string canonical_executable(const std::string& value);
 std::vector<std::string> split_command_chains(const std::string& command, const std::string& shell);
-std::vector<std::string> tokenize(const std::string& segment);
+std::vector<std::string> tokenize(const std::string& segment, const std::string& shell = "powershell");
 std::vector<Risk> classify_risks(const std::string& executable, const std::string& segment, const std::vector<std::string>& tokens);
 
 } // namespace cmdagent

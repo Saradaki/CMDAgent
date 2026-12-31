@@ -280,7 +280,8 @@ HttpResult http_request(const HttpRequestOptions& options) {
         return result;
     }
 
-    op->session = WinHttpOpen(L"CMDAgent/0.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    const std::wstring user_agent = L"CMDAgent/" + wide_from_utf8(kAppVersion);
+    op->session = WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!op->session) {
         result.error = windows_last_error("无法初始化 WinHTTP");
         return result;
@@ -361,6 +362,9 @@ HttpResult http_request(const HttpRequestOptions& options) {
     }
 
     bool cancelled = false;
+    bool timed_out = false;
+    // 整体 deadline：WinHttp 的接收超时按次重置，慢速服务器可长期挂起；这里用配置超时作为整体预算。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
     while (true) {
         HANDLE waits[2] = {op->data_event, op->done_event};
         const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 100);
@@ -374,6 +378,10 @@ HttpResult http_request(const HttpRequestOptions& options) {
             result.error = windows_last_error("等待 HTTP 响应失败");
             break;
         }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            break;
+        }
     }
 
     close_request_and_wait(op.get());
@@ -384,6 +392,10 @@ HttpResult http_request(const HttpRequestOptions& options) {
     if (cancelled) {
         result.cancelled = true;
         result.error = "已取消 HTTP 请求。";
+        return result;
+    }
+    if (timed_out) {
+        result.error = timeout_error_text();
         return result;
     }
     if (op->failed) {

@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(CMDAgentNative VERSION 0.4.3 LANGUAGES CXX)
 
+# 仅支持 64 位（x64）：已彻底舍弃 32 位构建。
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR
+        "CMDAgent 仅支持 64 位（x64）构建，已彻底舍弃 32 位。"
+        "请使用 x64 工具链/生成器（MSVC 加 -A x64；MinGW/zig 用 x86_64 目标）。")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

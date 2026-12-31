@@ -4,6 +4,7 @@
 #include "cmdagent/roles.hpp"
 
 #include <regex>
+#include <cctype>
 
 namespace cmdagent {
 namespace {
@@ -46,37 +47,39 @@ bool glob_match(const std::string& raw_pattern, const std::string& raw_text) {
     const std::string text = lower_ascii(raw_text);
     const std::size_t pattern_size = pattern.size();
     const std::size_t text_size = text.size();
-    std::vector<int8_t> memo((pattern_size + 1) * (text_size + 1), -1);
-    std::function<bool(std::size_t, std::size_t)> match = [&](std::size_t pi, std::size_t ti) -> bool {
-        int8_t& cell = memo[pi * (text_size + 1) + ti];
-        if (cell != -1) return cell == 1;
-        bool result = false;
-        if (pi == pattern_size) {
-            result = ti == text_size;
-        } else if (pattern[pi] == '*') {
-            std::size_t next = pi;
-            while (next < pattern_size && pattern[next] == '*') ++next;
-            if (next - pi >= 2) {
-                // "**" 匹配任意字符（含 '/'）；"**/" 也可匹配零个目录段。
-                if (next < pattern_size && pattern[next] == '/') {
-                    result = match(next + 1, ti);
-                    if (!result && ti < text_size) result = match(pi, ti + 1);
+    // 防止超长模式/路径产生巨额 DP 表：超出阈值直接判不匹配。
+    if ((pattern_size + 1) * (text_size + 1) > 16'000'000) return false;
+    // 自底向上迭代填表，避免 std::function 递归在长路径上爆栈。
+    std::vector<uint8_t> memo((pattern_size + 1) * (text_size + 1), 0);
+    auto cell = [&](std::size_t pi, std::size_t ti) -> uint8_t& { return memo[pi * (text_size + 1) + ti]; };
+    for (std::size_t pi = pattern_size + 1; pi-- > 0;) {
+        for (std::size_t ti = text_size + 1; ti-- > 0;) {
+            if (pi == pattern_size) { cell(pi, ti) = (ti == text_size) ? 1 : 0; continue; }
+            bool result = false;
+            if (pattern[pi] == '*') {
+                std::size_t next = pi;
+                while (next < pattern_size && pattern[next] == '*') ++next;
+                if (next - pi >= 2) {
+                    // "**" 匹配任意字符（含 '/'）；"**/" 也可匹配零个目录段。
+                    if (next < pattern_size && pattern[next] == '/') {
+                        result = cell(next + 1, ti) != 0;
+                        if (!result && ti < text_size) result = cell(pi, ti + 1) != 0;
+                    } else {
+                        result = cell(next, ti) != 0;
+                        if (!result && ti < text_size) result = cell(pi, ti + 1) != 0;
+                    }
                 } else {
-                    result = match(next, ti);
-                    if (!result && ti < text_size) result = match(pi, ti + 1);
+                    result = cell(pi + 1, ti) != 0;
+                    if (!result && ti < text_size && text[ti] != '/') result = cell(pi, ti + 1) != 0;
                 }
-            } else {
-                result = match(pi + 1, ti);
-                if (!result && ti < text_size && text[ti] != '/') result = match(pi, ti + 1);
+            } else if (ti < text_size) {
+                if (pattern[pi] == '?') result = text[ti] != '/' && cell(pi + 1, ti + 1) != 0;
+                else result = pattern[pi] == text[ti] && cell(pi + 1, ti + 1) != 0;
             }
-        } else if (ti < text_size) {
-            if (pattern[pi] == '?') result = text[ti] != '/' && match(pi + 1, ti + 1);
-            else result = pattern[pi] == text[ti] && match(pi + 1, ti + 1);
+            cell(pi, ti) = result ? 1 : 0;
         }
-        cell = result ? 1 : 0;
-        return result;
-    };
-    return match(0, 0);
+    }
+    return cell(0, 0) != 0;
 }
 
 std::string extract_lines(const std::string& content, int start_line, int end_line) {
@@ -97,6 +100,40 @@ std::string extract_lines(const std::string& content, int start_line, int end_li
         ++line;
     }
     return result;
+}
+
+// 读取原始字节（不剥离 BOM），用于编辑/撤销时保留原编码标记。
+std::string read_raw_bytes(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) throw AgentError("无法读取文件：" + path_text(path));
+    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+// 返回文件开头的 BOM（UTF-8 / UTF-16 LE / UTF-16 BE），无则空串。
+std::string file_bom(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    unsigned char b[3] = {0, 0, 0};
+    stream.read(reinterpret_cast<char*>(b), 3);
+    const std::streamsize got = stream.gcount();
+    if (got >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) return std::string(reinterpret_cast<char*>(b), 3);
+    if (got >= 2 && b[0] == 0xFF && b[1] == 0xFE) return std::string(reinterpret_cast<char*>(b), 2);
+    if (got >= 2 && b[0] == 0xFE && b[1] == 0xFF) return std::string(reinterpret_cast<char*>(b), 2);
+    return {};
+}
+
+// 将文件字节解码为 UTF-8 文本：识别 UTF-16 BOM，其余走 bytes_to_utf8（UTF-8 校验 + ANSI/GBK 回退）。
+std::string decode_text_bytes(const std::string& raw) {
+    if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFF && static_cast<unsigned char>(raw[1]) == 0xFE) {
+        std::wstring wide(reinterpret_cast<const wchar_t*>(raw.data() + 2), (raw.size() - 2) / sizeof(wchar_t));
+        return utf8_from_wide(wide);
+    }
+    if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFE && static_cast<unsigned char>(raw[1]) == 0xFF) {
+        std::string swapped = raw.substr(2);
+        for (std::size_t i = 0; i + 1 < swapped.size(); i += 2) std::swap(swapped[i], swapped[i + 1]);
+        std::wstring wide(reinterpret_cast<const wchar_t*>(swapped.data()), swapped.size() / sizeof(wchar_t));
+        return utf8_from_wide(wide);
+    }
+    return bytes_to_utf8(raw);
 }
 
 void atomic_write_file(const fs::path& path, const std::string& content) {
@@ -127,8 +164,36 @@ std::string validate_download_url(const std::string& raw) {
             (lower.starts_with("https:/") && !lower.starts_with("https://"))) {
             throw std::invalid_argument("下载 URL 格式不正确，应为 http:// 或 https://。");
         }
-        value = std::string((lower.starts_with("localhost") || lower.starts_with("127.") || lower.starts_with("192.168.") ||
-                             lower.starts_with("10.") || lower.starts_with("[::1]")) ? "http://" : "https://") + value;
+        // 精确提取主机名（去端口/路径）后再判本地，避免 localhost.evil.com、10.example.com 被误判为内网。
+        std::string host_part = lower;
+        const std::size_t host_stop = host_part.find_first_of("/?#");
+        if (host_stop != std::string::npos) host_part = host_part.substr(0, host_stop);
+        bool is_local = false;
+        if (!host_part.empty() && host_part.front() == '[') {
+            const std::size_t close = host_part.find(']');
+            const std::string inner = close == std::string::npos ? host_part.substr(1) : host_part.substr(1, close - 1);
+            is_local = (inner == "::1");
+        } else {
+            const std::size_t colon = host_part.rfind(':');
+            if (colon != std::string::npos) host_part = host_part.substr(0, colon);
+            is_local = host_part == "localhost" || host_part.ends_with(".localhost") || host_part.starts_with("127.");
+            if (!is_local) {
+                // 仅当确为 IPv4 私网地址（10.x / 192.168.x）时才默认 http。
+                std::vector<std::string> octets;
+                std::size_t start = 0;
+                while (start <= host_part.size()) {
+                    const std::size_t dot = host_part.find('.', start);
+                    octets.push_back(host_part.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+                    if (dot == std::string::npos) break;
+                    start = dot + 1;
+                }
+                const bool numeric = octets.size() == 4 && std::all_of(octets.begin(), octets.end(), [](const std::string& o) {
+                    return !o.empty() && o.size() <= 3 && std::all_of(o.begin(), o.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+                });
+                if (numeric && (octets[0] == "10" || (octets[0] == "192" && octets[1] == "168"))) is_local = true;
+            }
+        }
+        value = std::string(is_local ? "http://" : "https://") + value;
         lower = lower_ascii(value);
         scheme_pos = value.find("://");
     }
@@ -142,23 +207,54 @@ std::string validate_download_url(const std::string& raw) {
     return value;
 }
 
+// 提取 URL 主机并判断是否本机回环（用于 HTTPS→HTTP 降级豁免）。
+bool url_is_loopback(const std::string& url) {
+    std::string host = lower_ascii(url);
+    const std::size_t scheme = host.find("://");
+    if (scheme != std::string::npos) host = host.substr(scheme + 3);
+    const std::size_t stop = host.find_first_of("/?#");
+    if (stop != std::string::npos) host = host.substr(0, stop);
+    if (!host.empty() && host.front() == '[') {
+        const std::size_t close = host.find(']');
+        return (close == std::string::npos ? host.substr(1) : host.substr(1, close - 1)) == "::1";
+    }
+    const std::size_t colon = host.rfind(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    return host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.");
+}
+
 std::string resolve_redirect_url(const std::string& base, const std::string& raw_location) {
     const std::string location = trim(raw_location);
     if (location.empty()) throw AgentError("重定向响应缺少 Location 头。");
     const std::string lower = lower_ascii(location);
-    if (lower.starts_with("http://") || lower.starts_with("https://")) return validate_download_url(location);
-    const std::size_t scheme_end = base.find("://");
-    if (scheme_end == std::string::npos) throw AgentError("无法解析重定向地址：" + base);
-    const std::string scheme = base.substr(0, scheme_end);
-    if (location.starts_with("//")) return validate_download_url(scheme + ":" + location);
-    const std::size_t authority_end = base.find_first_of("/?#", scheme_end + 3);
-    const std::string origin = authority_end == std::string::npos ? base : base.substr(0, authority_end);
-    if (location.starts_with("/")) return validate_download_url(origin + location);
-    std::string path_part = authority_end == std::string::npos ? "/" : base.substr(authority_end);
-    path_part = path_part.substr(0, path_part.find_first_of("?#"));
-    const std::size_t slash = path_part.rfind('/');
-    const std::string directory = slash == std::string::npos ? "/" : path_part.substr(0, slash + 1);
-    return validate_download_url(origin + directory + location);
+    std::string resolved;
+    if (lower.starts_with("http://") || lower.starts_with("https://")) {
+        resolved = validate_download_url(location);
+    } else {
+        const std::size_t scheme_end = base.find("://");
+        if (scheme_end == std::string::npos) throw AgentError("无法解析重定向地址：" + base);
+        const std::string scheme = base.substr(0, scheme_end);
+        if (location.starts_with("//")) {
+            resolved = validate_download_url(scheme + ":" + location);
+        } else {
+            const std::size_t authority_end = base.find_first_of("/?#", scheme_end + 3);
+            const std::string origin = authority_end == std::string::npos ? base : base.substr(0, authority_end);
+            if (location.starts_with("/")) {
+                resolved = validate_download_url(origin + location);
+            } else {
+                std::string path_part = authority_end == std::string::npos ? "/" : base.substr(authority_end);
+                path_part = path_part.substr(0, path_part.find_first_of("?#"));
+                const std::size_t slash = path_part.rfind('/');
+                const std::string directory = slash == std::string::npos ? "/" : path_part.substr(0, slash + 1);
+                resolved = validate_download_url(origin + directory + location);
+            }
+        }
+    }
+    // 禁止 HTTPS→HTTP 协议降级（本机回环除外），防止重定向把流量降到明文。
+    if (lower_ascii(base).starts_with("https://") && lower_ascii(resolved).starts_with("http://") && !url_is_loopback(resolved)) {
+        throw AgentError("拒绝从 HTTPS 降级到 HTTP 的重定向：" + resolved);
+    }
+    return resolved;
 }
 
 std::string percent_decode_path(std::string value) {
@@ -562,6 +658,9 @@ const std::string& Agent::project_context() const {
     project_context_loaded_ = true;
     project_context_cache_.clear();
     project_context_source_.clear();
+    // 合并所有存在的项目说明文件（CMDAGENT.md / AGENTS.md 等），而非只取第一个。
+    std::string combined;
+    std::vector<std::string> sources;
     for (const std::string& name : config_.context.files) {
         const fs::path candidate = workspace_.primary_root().path / wide_from_utf8(name);
         std::error_code error;
@@ -571,12 +670,17 @@ const std::string& Agent::project_context() const {
             bool truncated = false;
             std::string selected = utf8_prefix(content, static_cast<std::size_t>(config_.context.max_file_chars), truncated);
             if (truncated) selected += "\n...[项目说明已按 context.max_file_chars 截断]";
-            project_context_cache_ = std::move(selected);
-            project_context_source_ = name;
-            break;
+            if (!combined.empty()) combined += "\n\n";
+            combined += "=== " + name + " ===\n" + selected;
+            sources.push_back(name);
         } catch (const std::exception&) {
             continue;
         }
+    }
+    project_context_cache_ = std::move(combined);
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (i) project_context_source_ += ", ";
+        project_context_source_ += sources[i];
     }
     return project_context_cache_;
 }
@@ -807,7 +911,13 @@ std::string Agent::read_file(const json& arguments) {
     const int max_chars = std::max(1, std::min(arguments.value("max_chars", 30000), 200000));
     const int offset = std::max(1, arguments.value("offset", 1));
     const int limit = std::max(0, arguments.value("limit", 0));
-    const std::string content = read_text_file(path);
+    // 内存上限：避免一次性把超大文件全量读入（64 位下尤其要防 OOM）。
+    std::error_code size_error;
+    const auto file_bytes = fs::file_size(path, size_error);
+    if (!size_error && file_bytes > 256ull * 1024 * 1024) {
+        throw AgentError("文件过大（" + std::to_string(file_bytes) + " 字节，超过 256MB 上限）；请用 grep 定位或改用其它工具分段处理。");
+    }
+    const std::string content = decode_text_bytes(read_raw_bytes(path));
     int total_lines = 0;
     if (!content.empty()) {
         total_lines = static_cast<int>(std::count(content.begin(), content.end(), '\n'));
@@ -842,7 +952,7 @@ void Agent::record_checkpoint(const fs::path& path) {
     checkpoint.path = path;
     std::error_code error;
     checkpoint.existed = fs::is_regular_file(path, error);
-    if (checkpoint.existed) checkpoint.old_content = read_text_file(path);
+    if (checkpoint.existed) checkpoint.old_content = read_raw_bytes(path);
     checkpoints_.push_back(std::move(checkpoint));
 }
 
@@ -897,7 +1007,9 @@ std::string Agent::write_file(const json& arguments) {
         stream.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!stream) throw AgentError("追加文件失败：" + path_text(path));
     } else {
-        atomic_write_file(path, content);
+        // 覆盖已有文件时保留其 UTF-8 BOM（若新内容未自带）。
+        const std::string bom = existed ? file_bom(path) : "";
+        atomic_write_file(path, (bom.size() == 3 && !content.starts_with(bom)) ? bom + content : content);
     }
     return dump_json({{"path", path_text(path)}, {"written_chars", content.size()}, {"append", append}, {"overwritten", existed && !append}});
 }
@@ -935,7 +1047,9 @@ std::string Agent::edit_file(const json& arguments) {
     }
     updated.append(original, cursor, std::string::npos);
     record_checkpoint(path);
-    atomic_write_file(path, updated);
+    // 保留原 UTF-8 BOM（read_text_file 会剥离），避免 .ps1 等编辑后 PowerShell 5.1 按 ANSI 读中文乱码。
+    const std::string bom = file_bom(path);
+    atomic_write_file(path, (bom.size() == 3 && !updated.starts_with(bom)) ? bom + updated : updated);
     return dump_json({{"path", path_text(path)}, {"replaced", positions.size()}, {"replace_all", replace_all}, {"bytes_before", original.size()}, {"bytes_after", updated.size()}});
 }
 
@@ -945,8 +1059,11 @@ std::string Agent::list_directory(const json& arguments) {
     const int limit = std::max(1, std::min(arguments.value("limit", 200), 1000));
     std::vector<fs::directory_entry> entries;
     std::error_code error;
+    bool collection_truncated = false;
+    constexpr std::size_t kMaxCollect = 50000; // 收集上限，避免超大目录全量入内存
     for (fs::directory_iterator it(path, error); it != fs::directory_iterator(); it.increment(error)) {
         if (error) throw AgentError("无法枚举目录：" + error.message());
+        if (entries.size() >= kMaxCollect) { collection_truncated = true; break; }
         entries.push_back(*it);
     }
     std::sort(entries.begin(), entries.end(), [](const fs::directory_entry& left, const fs::directory_entry& right) {
@@ -966,7 +1083,7 @@ std::string Agent::list_directory(const json& arguments) {
             {"size_bytes", entry.is_regular_file() ? json(fs::file_size(entry.path())) : json(nullptr)}
         });
     }
-    return dump_json({{"path", path_text(path)}, {"entries", items}, {"total_entries", entries.size()}, {"truncated", entries.size() > shown}});
+    return dump_json({{"path", path_text(path)}, {"entries", items}, {"total_entries", entries.size()}, {"truncated", entries.size() > shown || collection_truncated}});
 }
 
 std::string Agent::make_directory(const json& arguments) {
@@ -990,6 +1107,8 @@ std::string Agent::glob_files(const json& arguments) {
             continue;
         }
         if (!it->is_regular_file()) continue;
+        std::error_code link_error;
+        if (fs::is_symlink(it->path(), link_error)) continue; // 不跟随文件符号链接，避免读到工作区外目标
         const std::string relative = relative_generic(it->path(), root);
         if (!glob_match(pattern, relative)) continue;
         if (static_cast<int>(matches.size()) >= limit) { truncated = true; break; }
@@ -1027,9 +1146,11 @@ std::string Agent::grep_files(const json& arguments) {
             return;
         }
         if (content.find('\0') != std::string::npos) return;
+        content = bytes_to_utf8(content); // GBK 等非 UTF-8 文本解码后再匹配，避免中文漏配/乱码
         std::size_t begin = 0;
         int line_number = 1;
         while (begin <= content.size() && static_cast<int>(matches.size()) < max_results) {
+            if (cancel_requested()) throw CancelledByUser("已取消搜索。");
             std::size_t end = content.find('\n', begin);
             if (end == std::string::npos) end = content.size();
             std::string line = content.substr(begin, end - begin);
@@ -1050,11 +1171,14 @@ std::string Agent::grep_files(const json& arguments) {
     } else if (fs::is_directory(root)) {
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error)) {
             if (truncated) break;
+            if (cancel_requested()) throw CancelledByUser("已取消搜索。");
             if (it->is_directory()) {
                 if (is_ignored_dir(it->path().filename().wstring())) it.disable_recursion_pending();
                 continue;
             }
             if (!it->is_regular_file()) continue;
+            std::error_code link_error;
+            if (fs::is_symlink(it->path(), link_error)) continue; // 不跟随文件符号链接
             const std::string relative = relative_generic(it->path(), root);
             if (!include.empty()) {
                 const bool has_slash = include.find('/') != std::string::npos;
@@ -1149,7 +1273,7 @@ std::string Agent::download_file(const json& arguments) {
         options.url = current_url;
         options.timeout_seconds = timeout;
         options.max_body_bytes = max_bytes;
-        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.3")}};
+        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}};
         result = http_request(options);
         if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消下载。");
         if (!result.ok) throw AgentError("下载失败：" + (result.error.empty() ? "网络错误" : result.error));
@@ -1166,6 +1290,7 @@ std::string Agent::download_file(const json& arguments) {
         throw AgentError("下载失败：HTTP " + std::to_string(result.status) + (snippet.empty() ? "" : " · " + snippet));
     }
     if (result.body.size() > max_bytes) throw AgentError("下载失败：响应超过 max_bytes 限制。");
+    if (existed) record_checkpoint(path); // 覆盖前记录旧内容，使 /undo 可恢复被覆盖的下载目标
     std::error_code dir_error;
     if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), dir_error);
     if (dir_error) throw AgentError("无法创建目标目录：" + path_text(path.parent_path()) + "：" + dir_error.message());
@@ -1208,7 +1333,7 @@ std::string Agent::web_fetch(const json& arguments) {
         options.follow_redirects = false;
         options.headers = {
             {"Accept", "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9, */*;q=0.5"},
-            {"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CMDAgent/0.4.3"}
+            {"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CMDAgent/" + std::string(kAppVersion)}
         };
         result = http_request(options);
         if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消网页读取。");
@@ -1267,6 +1392,18 @@ void Agent::trim_history() {
         }
         return total;
     };
+    // 先取出此前已省略的累计条数（旧前缀随旧消息被删除，需用变量携带，避免多次裁剪后计数不累加）。
+    int omitted_before = 0;
+    const std::string marker = "（更早的 ";
+    if (messages_.size() > 1 && messages_[1].value("role", "") == "user" && messages_[1].contains("content") && messages_[1].at("content").is_string()) {
+        const std::string& existing = messages_[1].at("content").get_ref<const std::string&>();
+        if (existing.starts_with(marker)) {
+            std::size_t i = marker.size();
+            int value = 0;
+            while (i < existing.size() && existing[i] >= '0' && existing[i] <= '9') { value = value * 10 + (existing[i] - '0'); ++i; }
+            omitted_before = value;
+        }
+    }
     int dropped = 0;
     while (static_cast<int>(total_chars()) > limit) {
         // messages_[0] 是系统提示，messages_[1] 起是最早一轮对话；找到下一条 user 消息的位置，
@@ -1278,12 +1415,10 @@ void Agent::trim_history() {
         if (second_user <= 1) break;
         dropped += static_cast<int>(second_user - 1);
         messages_.erase(messages_.begin() + 1, messages_.begin() + static_cast<std::ptrdiff_t>(second_user));
-        if (messages_.size() > 1 && messages_[1].value("role", "") == "user" && messages_[1].at("content").is_string()) {
-            std::string content = messages_[1].at("content").get<std::string>();
-            if (!content.starts_with("（更早的")) {
-                messages_[1]["content"] = "（更早的 " + std::to_string(dropped) + " 条历史消息因长度限制已省略）\n" + content;
-            }
-        }
+    }
+    if (dropped > 0 && messages_.size() > 1 && messages_[1].value("role", "") == "user" && messages_[1].contains("content") && messages_[1].at("content").is_string()) {
+        const std::string content = messages_[1].at("content").get<std::string>();
+        messages_[1]["content"] = "（更早的 " + std::to_string(omitted_before + dropped) + " 条历史消息因长度限制已省略）\n" + content;
     }
 }
 

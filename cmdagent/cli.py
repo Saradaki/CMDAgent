@@ -121,9 +121,12 @@ def command_models(config: AppConfig, query: str, limit: int, select: bool) -> i
             print("已取消，配置未修改。")
             return 0
         try:
-            selected = models[int(answer) - 1]
-        except (ValueError, IndexError) as exc:
+            number = int(answer)
+        except ValueError as exc:
             raise ConfigError("无效的模型序号。") from exc
+        if number < 1 or number > len(models):
+            raise ConfigError("无效的模型序号。")
+        selected = models[number - 1]
         config.set_model(selected["id"])
         config.save()
         print(f"已保存当前模型：{selected['id']}")

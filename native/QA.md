@@ -1,6 +1,6 @@
 # CMDAgent Native 0.4.3 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.4.3`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.4.3`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64，已彻底舍弃 32 位）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-27
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -12,8 +12,8 @@
 
 | 项目 | 最低要求 / 支持范围 | 说明 |
 | --- | --- | --- |
-| 操作系统 | **Windows 10（x86 / x64）**，建议 Windows 10 1809 或更高 | Windows 11 全部版本、Windows 11 ARM64（系统 x86 仿真）可用；**Windows 7 / 8 / 8.1 不支持**，这些系统缺少系统 UCRT 及部分 Windows 8+ API，可能无法启动或行为异常 |
-| 程序架构 | 发布版为 **32 位 x86** | 可运行在 32 位与 64 位 Windows 10/11；源码可另编译 x64，但 x64 exe 只能运行在 64 位 Windows 上 |
+| 操作系统 | **Windows 10 / 11（仅 x64）**，建议 Windows 10 1809 或更高 | Windows 11 ARM64（系统 x64 仿真）可用；**32 位 Windows、Windows 7 / 8 / 8.1 不支持**，这些系统缺少系统 UCRT 及部分 Windows 8+ API，可能无法启动或行为异常 |
+| 程序架构 | 发布版为 **64 位 x64**（已彻底舍弃 32 位） | 仅可运行在 64 位 Windows 10/11；源码也只支持 x64 构建（CMake 与 static_assert 在 32 位工具链下报错） |
 | 系统组件 | Windows 自带 `KERNEL32.dll`、`USER32.dll`、`WINHTTP.dll` 与系统 UCRT | 不需要安装 Visual C++ 运行库，不需要管理员权限 |
 | 终端 | 可交互控制台；推荐 Windows Terminal 或 Windows 10 1511+ 新版 conhost | 支持 VT 时显示彩色界面；旧控制台自动回退纯文本，不会输出乱码转义码 |
 | PowerShell | Windows PowerShell 5.1（Windows 10 自带） | 用于 `powershell` shell 模式的命令执行；没有 PowerShell 时 `cmd` 模式仍可用，但依赖 PowerShell 的用例不适用 |
@@ -22,10 +22,10 @@
 | 磁盘 | 约 70 MB 以上可用空间 | exe 约 2.8 MB + Python 约 53 MB + Data/Temp/Prompt 增长（会话、历史、Skill） |
 | 目录权限 | `CMDAgent.exe` 所在目录可写（或通过 `CMDAGENT_HOME` 指向可写目录） | `Data`、`Temp`、`Prompt` 需要可写；工作区目录需要读写权限 |
 | 网络 | 能访问模型 API 与 MCP 服务 URL | 系统时间/根证书异常、代理或 TLS 拦截会导致 HTTPS 失败；程序不会跳过证书校验；离线可启动但不能请求模型 |
-| 硬件 / 内存 | 能运行 Windows 10 的机器即可；建议 4 GB 及以上内存 | 32 位进程存在地址空间上限，处理超大文件、超长上下文或超大命令输出时可能受限 |
+| 硬件 / 内存 | 能运行 64 位 Windows 10 的机器即可；建议 4 GB 及以上内存 | 64 位进程地址空间充足；已对读取/输出/HTTP 响应设置内存上限，处理超大文件、超长上下文或超大命令输出时按上限截断 |
 | 显示 / 编码 | 建议终端窗口宽度 ≥ 80 列；UTF-8 输入法正常 | 中文、路径含空格可用；控制台代码页由程序切换为 UTF-8；极窄窗口或超长单行可能影响输入行重绘 |
 
-**一句话结论：最低 Windows 10（32/64 位）即可，无需安装 Python、Node.js 或 VC++ 运行库；Windows 7/8 不支持。**
+**一句话结论：最低 64 位 Windows 10 即可，无需安装 Python、Node.js 或 VC++ 运行库；32 位 Windows、Windows 7/8 不支持。**
 
 ---
 
@@ -35,8 +35,8 @@
 
 ```text
 native\bin\
-  CMDAgent.exe          主程序（32 位 x86）
-  LICENSE               MIT License 完整条款（Copyright (c) 2026 Saradiki）
+  CMDAgent.exe          主程序（64 位 x64）
+  LICENSE               MIT License 完整条款（Copyright (c) 2026 Saradaki）
   Python\python.exe     内置 Python 3.15.3
   Data\                 用户数据：native-config.json、sessions\、skills\、history.txt、eula.json
   Temp\                 运行期临时文件
@@ -121,9 +121,9 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.4.3`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
-| SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
-| SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradiki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.4.3`，并显示 `Copyright (c) 2026 Saradaki 版权所有 · MIT License` |
+| SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `64 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
+| SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradaki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
 | SMOKE-05 | 按退格键删除 `c`，按 ↑/↓ 翻历史 | 删除正确；历史命令可回填、光标位置正确 |
 | SMOKE-06 | 输入 `/status` 回车 | 显示会话、模型、权限、工作区、MCP、思考过程、面板设置等，无异常 |
@@ -141,7 +141,7 @@ QA mock server 已启动：
 | 编号 | 前置条件 / 步骤 | 期望结果 |
 | --- | --- | --- |
 | ENV-01 | 运行 `CMDAgent.exe --version`、`--help` | 版本号正确；帮助列出主要子命令与选项，无乱码 |
-| ENV-02 | 运行 `doctor`（隔离目录，无 Key） | 正确显示 Windows 版本（Win11 Build≥22000 显示 Windows 11，其余 Windows 10）；显示 32 位；内置 Python 探测成功；无 Key 的远程供应商显示“跳过”，停留不超过 10 秒/供应商 |
+| ENV-02 | 运行 `doctor`（隔离目录，无 Key） | 正确显示 Windows 版本（Win11 Build≥22000 显示 Windows 11，其余 Windows 10）；显示 64 位；内置 Python 探测成功；无 Key 的远程供应商显示“跳过”，停留不超过 10 秒/供应商 |
 | ENV-03 | 设置环境变量 `NO_COLOR=1` 或传 `--no-color` 启动 | 不出现 ANSI 转义字符（例如 `←[36m`），输出可读 |
 | ENV-04 | 在 Windows Terminal、传统 conhost、重定向输出三种环境分别启动 | 前两者彩色/纯文本回退正常；重定向（非 TTY）输出纯文本、不弹新窗口、不阻塞等待按键 |
 | ENV-05 | 把整个发布目录复制到含中文和空格的路径（如 `D:\测试 目录\CMDAgent 发布\`）后运行 `doctor` 与普通对话 | 启动正常；内置 Python、工作区、配置文件路径显示正确；中文路径不乱码 |
@@ -327,14 +327,14 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.4.3` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
-| LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradiki` |
+| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.4.3` 与 `Copyright (c) 2026 Saradaki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
+| LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradaki` |
 | LIC-03 | 在全新隔离目录首次启动，EULA 界面输入非同意内容（如 `no` 或直接回车） | 提示“未接受 EULA，已退出。”，退出码 3；不生成 `Data\eula.json`，不继续创建配置/进入会话 |
-| LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradiki`；随后正常进入欢迎横幅 |
+| LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradaki`；随后正常进入欢迎横幅 |
 | LIC-05 | 已接受后再次启动 | 不再显示 EULA，直接进入欢迎横幅 |
 | LIC-06 | 全新隔离目录用管道首次运行：不带 `--accept-eula` 执行 `echo "/exit" \| CMDAgent.exe --no-bootstrap`；再带 `--accept-eula` 重试 | 不带参数时打印 EULA 与提示并以退出码 3 退出、不挂起；带 `--accept-eula` 时记录接受、提示“已接受 EULA（--accept-eula）”、正常执行并退出 0；之后不带参数再次启动可直接进入 |
 | LIC-07 | 接受 EULA 后执行 `/clear-data` 完成三层核验；重新启动 | `Data\eula.json` 随 Data 清空被删除；重新启动再次要求接受 EULA |
-| LIC-08 | 欢迎横幅、`--help`、`--version` 视觉检查 | 明确显示原生 Win32、原生 C++/Win32 内核、直接调度 CMD / PowerShell、WinHTTP 流式直连、单文件轻量快速，以及 Saradiki 版权与 MIT 许可；不出现虚假“基于 PowerShell 运行时”等表述 |
+| LIC-08 | 欢迎横幅、`--help`、`--version` 视觉检查 | 明确显示原生 Win32、原生 C++/Win32 内核、直接调度 CMD / PowerShell、WinHTTP 流式直连、单文件轻量快速，以及 Saradaki 版权与 MIT 许可；不出现虚假“基于 PowerShell 运行时”等表述 |
 | NATIVE-01 | 用真实模型或 mock 让模型执行 CMD 命令（如 `echo hello-cmd`）与 PowerShell 命令（如 `Get-ChildItem \| Select-Object -First 3 Name` 或 `Write-Output "hello-ps"`）；使用 mock 时分别发送 **“cmd原生”**、**“ps原生”** | 模型自行调用 `run_command(shell="cmd"/"powershell")` 并执行，返回 `exit_code: 0` 与对应 stdout（mock 预期分别含 `CMD-NATIVE-OK`、`PS-NATIVE-OK`）；PowerShell 走系统 Windows PowerShell 5.1 绝对路径；无需用户手工复制命令 |
 | NATIVE-02 | 用 `!` 本地直达执行 `!cmd /c ver`、`!powershell -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"`（可选） | 直接由当前控制台执行并返回输出；不经过模型、不触发命令审批 |
 | NATIVE-03 | 启动计时与依赖观察（可选）：在普通机器上连续启动 `--version` 或进入主界面 | 启动迅速、无明显运行时加载延迟；任务管理器/PE 导入表确认原生 exe 仅依赖系统 DLL，不加载 .NET / Node / Python 运行时（内置 Python 仅作为子进程按需调用） |
@@ -451,7 +451,7 @@ y
 
 ## 8. 已知限制
 
-- 发布 exe 为 32 位 x86，32 位进程内存上限低于 64 位；超大上下文/超大文件场景性能有限。
+- 发布 exe 为 64 位 x64，地址空间充足；已对读取/输出/HTTP 响应设置内存上限，超大上下文/超大文件场景按上限截断而非耗尽内存。
 - Windows 7 / 8 / 8.1 不支持（系统 UCRT 与部分 API 缺失）。
 - MCP Streamable HTTP 支持静态 URL 与自定义请求头，不含 OAuth 浏览器授权流程；HTTPS 依赖系统证书库，不跳过证书校验。
 - stdio MCP 服务进程本身及其依赖（Node.js、Python 包等）由用户环境提供，程序不自动安装 npx 包。

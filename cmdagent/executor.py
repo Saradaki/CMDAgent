@@ -104,33 +104,47 @@ class CommandExecutor:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding=locale.getpreferredencoding(False),
-            errors="replace",
             creationflags=creationflags,
         )
         timed_out = False
         try:
-            stdout, stderr = process.communicate(timeout=timeout_seconds)
+            stdout_bytes, stderr_bytes = process.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_tree(process)
-            stdout, stderr = process.communicate()
-            stderr = (stderr or "") + f"\n命令超过 {timeout_seconds} 秒，已终止进程树。"
+            stdout_bytes, stderr_bytes = process.communicate()
+            stderr_bytes = (stderr_bytes or b"") + f"\n命令超过 {timeout_seconds} 秒，已终止进程树。".encode("utf-8")
+        except KeyboardInterrupt:
+            # Ctrl+C 时终止整个进程树，避免留下孤儿子进程。
+            _terminate_process_tree(process)
+            process.communicate()
+            raise OperationCancelled("命令已被用户取消。")
         duration = time.monotonic() - started
+        stdout = _decode_output(stdout_bytes)
+        stderr = _decode_output(stderr_bytes)
         return ExecutionResult(
             command=command,
             shell=selected_shell,
             cwd=str(working_directory),
             exit_code=process.returncode,
-            stdout=stdout or "",
-            stderr=stderr or "",
+            stdout=stdout,
+            stderr=stderr,
             duration_seconds=duration,
             timed_out=timed_out,
         )
 
 
-def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+def _decode_output(data: bytes | None) -> str:
+    """与原生一致：优先按 UTF-8 解码，失败再回退系统 ANSI 代码页（中文 Windows 的 GBK 输出）。"""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(locale.getpreferredencoding(False), errors="replace")
+
+
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/PID", str(process.pid), "/T", "/F"],

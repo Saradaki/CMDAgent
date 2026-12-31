@@ -207,13 +207,16 @@ fs::path create_user_skill_template(const std::string& name) {
 }
 
 std::pair<std::map<std::string, std::string>, std::string> parse_frontmatter(const std::string& content) {
-    if (!content.starts_with("---\n")) return {{}, content};
-    const std::size_t end = content.find("\n---", 4);
+    std::size_t header_len = 0;
+    if (content.starts_with("---\n")) header_len = 4;
+    else if (content.starts_with("---\r\n")) header_len = 5;
+    else return {{}, content};
+    const std::size_t end = content.find("\n---", header_len);
     if (end == std::string::npos) return {{}, content};
     std::size_t body_start = end + 4;
     if (body_start < content.size() && content[body_start] == '\r') ++body_start;
     if (body_start < content.size() && content[body_start] == '\n') ++body_start;
-    const std::string front = content.substr(4, end - 4);
+    const std::string front = content.substr(header_len, end - header_len);
     std::map<std::string, std::string> metadata;
     std::istringstream stream(front);
     std::string line;

@@ -212,14 +212,37 @@ bool cancellable_sleep(int seconds) {
     return !cancel_requested();
 }
 
+// 判断 base_url 是否指向本机回环（Ollama / LM Studio 等本地服务无需 API Key）。
+bool base_url_is_loopback(const std::string& base_url) {
+    std::string host = lower_ascii(trim(base_url));
+    const std::size_t scheme = host.find("://");
+    if (scheme != std::string::npos) host = host.substr(scheme + 3);
+    const std::size_t slash = host.find('/');
+    if (slash != std::string::npos) host = host.substr(0, slash);
+    if (!host.empty() && host.front() == '[') {
+        const std::size_t close = host.find(']');
+        if (close != std::string::npos) host = host.substr(1, close - 1);
+    } else {
+        const std::size_t colon = host.rfind(':');
+        if (colon != std::string::npos) host = host.substr(0, colon);
+    }
+    if (host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "0.0.0.0") return true;
+    return host.starts_with("127.");
+}
+
 } // namespace
 
 json build_chat_request_payload(const ApiConfig& config, const json& messages, const json& tools) {
     json payload = {
         {"model", config.model}, {"messages", messages},
-        {"stream", true}, {"max_tokens", config.max_tokens}, {"tool_choice", "auto"}
+        {"stream", true}, {"max_tokens", config.max_tokens}
     };
-    if (tools.is_array() && !tools.empty()) payload["tools"] = tools;
+    // 仅在确有工具时发送 tools/tool_choice：OpenAI 等供应商在 tools 为空时收到 tool_choice 会返回 400
+    // （/compact 与智能审批 judge 都用空 tools 调用）。
+    if (tools.is_array() && !tools.empty()) {
+        payload["tools"] = tools;
+        payload["tool_choice"] = "auto";
+    }
     if (config.temperature.has_value()) payload["temperature"] = *config.temperature;
     if (!trim(config.reasoning_effort).empty()) payload["reasoning_effort"] = trim(config.reasoning_effort);
     return payload;
@@ -231,7 +254,7 @@ json OpenAIClient::chat(const json& messages, const json& tools, const ChatCallb
     if (trim(config_.model).empty()) {
         throw OpenAIError("当前供应商 [" + config_.provider + "] 尚未指定模型。请先用 /models 或 /model 选择模型，或在 /setup 中设置模型。");
     }
-    if (config_.resolved_api_key().empty()) {
+    if (config_.resolved_api_key().empty() && !base_url_is_loopback(config_.base_url)) {
         std::string hint = "未配置 API Key。";
         if (!config_.api_key_env.empty()) hint += "请设置环境变量 " + config_.api_key_env + "，或";
         else hint += "请";
@@ -249,12 +272,18 @@ json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks
     std::string body = dump_json(payload);
     std::string headers = "Accept: text/event-stream, application/json\r\nContent-Type: application/json\r\n";
     const std::string api_key = config_.resolved_api_key();
+    if (api_key.find_first_of("\r\n") != std::string::npos) throw OpenAIError("API Key 含非法换行符，已拒绝发送。");
     if (!api_key.empty()) headers += "Authorization: Bearer " + api_key + "\r\n";
-    for (const auto& [key, value] : config_.extra_headers) headers += key + ": " + value + "\r\n";
+    for (const auto& [key, value] : config_.extra_headers) {
+        // 防止请求头注入：跳过含 CR/LF 或冒号的头名与含 CR/LF 的头值。
+        if (key.find_first_of("\r\n:") != std::string::npos || value.find_first_of("\r\n") != std::string::npos) continue;
+        headers += key + ": " + value + "\r\n";
+    }
 
     std::string last_error;
     int attempt = 0;
     bool fallback_used = false;
+    bool params_fallback_used = false;
     while (true) {
         if (cancel_requested()) throw CancelledByUser("已取消请求。");
         ChatStreamReader reader(callbacks);
@@ -295,7 +324,8 @@ json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks
             }
         } else {
             last_error = "HTTP " + std::to_string(result.status) + "：" + extract_error(result.body);
-            const bool stream_related = lower_ascii(result.body).find("stream") != std::string::npos;
+            const std::string lower_body = lower_ascii(result.body);
+            const bool stream_related = lower_body.find("stream") != std::string::npos;
             if (stream_requested && !fallback_used && stream_related &&
                 (result.status == 400 || result.status == 404 || result.status == 415 || result.status == 422 || result.status == 501)) {
                 // 少数供应商不支持流式输出：退回普通 JSON 响应重试一次。
@@ -303,12 +333,31 @@ json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks
                 stream_requested = false;
                 payload.erase("stream");
                 body = dump_json(payload);
+                if (!reader.empty() && callbacks.on_text) callbacks.on_text("\n[响应中断，正在重试…]\n");
+                continue;
+            }
+            // 参数兼容回退：o 系列 / gpt-5 等拒绝 max_tokens、temperature 或非法 reasoning_effort。
+            // 命中相关 400/422 时自动改用 max_completion_tokens、去掉 temperature/reasoning_effort 重试一次。
+            if (!params_fallback_used && (result.status == 400 || result.status == 422) &&
+                (lower_body.find("max_tokens") != std::string::npos || lower_body.find("max_completion_tokens") != std::string::npos ||
+                 lower_body.find("temperature") != std::string::npos || lower_body.find("reasoning_effort") != std::string::npos ||
+                 lower_body.find("unsupported parameter") != std::string::npos)) {
+                params_fallback_used = true;
+                if (payload.contains("max_tokens")) {
+                    payload["max_completion_tokens"] = payload["max_tokens"];
+                    payload.erase("max_tokens");
+                }
+                if (lower_body.find("temperature") != std::string::npos) payload.erase("temperature");
+                if (lower_body.find("reasoning_effort") != std::string::npos) payload.erase("reasoning_effort");
+                body = dump_json(payload);
+                if (!reader.empty() && callbacks.on_text) callbacks.on_text("\n[模型参数不被支持，已自动调整后重试…]\n");
                 continue;
             }
             retryable = result.status == 408 || result.status == 429 || (result.status >= 500 && result.status < 600);
         }
         if (!retryable || attempt >= config_.max_retries) break;
         ++attempt;
+        if (!reader.empty() && callbacks.on_text) callbacks.on_text("\n[响应中断，正在重试…]\n");
         if (!cancellable_sleep(std::min(1 << (attempt - 1), 4))) throw CancelledByUser("已取消请求。");
     }
     throw OpenAIError(redact("请求 " + url + " 失败：" + last_error));
@@ -333,11 +382,20 @@ std::vector<ModelInfo> OpenAIClient::list_models() {
                 if (seen.insert(info.id).second) models.push_back(std::move(info));
                 continue;
             }
-            if (!item.is_object() || !item.contains("id")) continue;
-            ModelInfo info{item.at("id").get<std::string>(), item.value("owned_by", "")};
+            if (!item.is_object() || !item.contains("id") || !item.at("id").is_string()) continue;
+            const std::string owned_by = item.contains("owned_by") && item.at("owned_by").is_string() ? item.at("owned_by").get<std::string>() : "";
+            ModelInfo info{item.at("id").get<std::string>(), owned_by};
             if (seen.insert(info.id).second) models.push_back(std::move(info));
         }
-        const bool has_more = response.value("has_more", false) || response.value("has_next", false);
+        auto json_bool = [](const json& obj, const char* key) -> bool {
+            if (!obj.contains(key)) return false;
+            const json& value = obj.at(key);
+            if (value.is_boolean()) return value.get<bool>();
+            if (value.is_string()) return iequals(value.get<std::string>(), "true");
+            if (value.is_number()) return value.get<double>() != 0;
+            return false;
+        };
+        const bool has_more = json_bool(response, "has_more") || json_bool(response, "has_next");
         std::string next = response.value("next_cursor", "");
         if (next.empty()) next = response.value("next", "");
         if (next.empty()) next = response.value("next_after", "");
@@ -364,8 +422,12 @@ json OpenAIClient::request_json(const std::string& method, const std::string& en
         {"Content-Type", "application/json"}
     };
     const std::string api_key = config_.resolved_api_key();
+    if (api_key.find_first_of("\r\n") != std::string::npos) throw OpenAIError("API Key 含非法换行符，已拒绝发送。");
     if (!api_key.empty()) headers.emplace_back("Authorization", "Bearer " + api_key);
-    for (const auto& [key, value] : config_.extra_headers) headers.emplace_back(key, value);
+    for (const auto& [key, value] : config_.extra_headers) {
+        if (key.find_first_of("\r\n:") != std::string::npos || value.find_first_of("\r\n") != std::string::npos) continue;
+        headers.emplace_back(key, value);
+    }
     std::string last_error;
     for (int attempt = 0; attempt <= config_.max_retries; ++attempt) {
         if (cancel_requested()) throw CancelledByUser("已取消请求。");
@@ -420,9 +482,20 @@ std::vector<ModelInfo> filter_models(const std::vector<ModelInfo>& models, const
             matched.push_back(model);
         }
     }
-    std::sort(matched.begin(), matched.end(), [](const ModelInfo& left, const ModelInfo& right) {
+    std::sort(matched.begin(), matched.end(), [&](const ModelInfo& left, const ModelInfo& right) {
         const std::string left_id = lower_ascii(left.id);
         const std::string right_id = lower_ascii(right.id);
+        auto rank = [&](const std::string& id) -> int {
+            if (terms.empty()) return 2;
+            const bool exact = std::all_of(terms.begin(), terms.end(), [&](const std::string& t) { return id == t; });
+            if (exact) return 0;
+            const bool prefix = std::all_of(terms.begin(), terms.end(), [&](const std::string& t) { return id.starts_with(t); });
+            return prefix ? 1 : 2;
+        };
+        const int left_rank = rank(left_id);
+        const int right_rank = rank(right_id);
+        if (left_rank != right_rank) return left_rank < right_rank;
+        if (left_id.size() != right_id.size()) return left_id.size() < right_id.size();
         if (left_id != right_id) return left_id < right_id;
         return lower_ascii(left.owned_by) < lower_ascii(right.owned_by);
     });

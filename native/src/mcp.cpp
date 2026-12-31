@@ -169,6 +169,8 @@ struct McpManager::Impl {
         HANDLE job = nullptr;
         HANDLE stdin_write = nullptr;
         HANDLE stdout_read = nullptr;
+        HANDLE stderr_read = nullptr;
+        std::string stderr_tail;
         long long next_id = 1;
         std::string read_buffer;
         // Streamable HTTP 会话状态。
@@ -326,7 +328,7 @@ struct McpManager::Impl {
         const json params = {
             {"protocolVersion", "2025-06-18"},
             {"capabilities", json::object()},
-            {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.4.3"}}}
+            {"clientInfo", {{"name", "CMDAgent"}, {"version", kAppVersion}}}
         };
         const json message = {{"jsonrpc", "2.0"}, {"id", id}, {"method", "initialize"}, {"params", params}};
         const json result = http_exchange(state, message, "initialize", timeout_ms, false);
@@ -412,6 +414,10 @@ struct McpManager::Impl {
             CloseHandle(state.stdout_read);
             state.stdout_read = nullptr;
         }
+        if (state.stderr_read) {
+            CloseHandle(state.stderr_read);
+            state.stderr_read = nullptr;
+        }
         state.read_buffer.clear();
         state.running = false;
     }
@@ -445,8 +451,17 @@ struct McpManager::Impl {
             return false;
         }
         SetHandleInformation(state.stdout_read, HANDLE_FLAG_INHERIT, 0);
-        HANDLE null_output = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING,
-                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+        // stderr 单独管道：保留尾部诊断（启动失败/异常退出时可读），不再丢弃到 NUL。
+        state.stderr_tail.clear();
+        HANDLE err_write = nullptr;
+        if (!CreatePipe(&state.stderr_read, &err_write, &security, 0)) {
+            state.stderr_read = nullptr;
+            err_write = nullptr;
+        } else {
+            SetHandleInformation(state.stderr_read, HANDLE_FLAG_INHERIT, 0);
+        }
+        HANDLE null_output = state.stderr_read ? INVALID_HANDLE_VALUE
+            : CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
         const fs::path cwd = trim(state.config.cwd).empty()
             ? (default_cwd.empty() ? config.base_dir() : default_cwd)
@@ -460,6 +475,8 @@ struct McpManager::Impl {
             state.stdin_write = nullptr;
             CloseHandle(state.stdout_read);
             state.stdout_read = nullptr;
+            if (err_write) CloseHandle(err_write);
+            if (state.stderr_read) { CloseHandle(state.stderr_read); state.stderr_read = nullptr; }
             if (null_output != INVALID_HANDLE_VALUE) CloseHandle(null_output);
             return false;
         }
@@ -472,7 +489,7 @@ struct McpManager::Impl {
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdInput = input_read;
         startup.hStdOutput = output_write;
-        startup.hStdError = null_output != INVALID_HANDLE_VALUE ? null_output : output_write;
+        startup.hStdError = err_write ? err_write : (null_output != INVALID_HANDLE_VALUE ? null_output : output_write);
 
         PROCESS_INFORMATION process_info{};
         const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
@@ -482,6 +499,7 @@ struct McpManager::Impl {
                                             cwd.c_str(), &startup, &process_info);
         CloseHandle(input_read);
         CloseHandle(output_write);
+        if (err_write) CloseHandle(err_write);
         if (null_output != INVALID_HANDLE_VALUE) CloseHandle(null_output);
         if (!created) {
             error = "无法启动 MCP 服务“" + state.config.name + "”：" + windows_last_error("");
@@ -489,6 +507,7 @@ struct McpManager::Impl {
             state.stdin_write = nullptr;
             CloseHandle(state.stdout_read);
             state.stdout_read = nullptr;
+            if (state.stderr_read) { CloseHandle(state.stderr_read); state.stderr_read = nullptr; }
             return false;
         }
 
@@ -531,6 +550,20 @@ struct McpManager::Impl {
 
     enum class ReadResult { Message, Timeout, Closed, Error, Cancelled };
 
+    // 非阻塞排空 stderr 到尾部缓冲（最多 8KB），既保留诊断又避免子进程因 stderr 管道写满而阻塞。
+    void drain_stderr(ServerState& state) {
+        if (!state.stderr_read) return;
+        char buffer[4096];
+        DWORD available = 0;
+        while (PeekNamedPipe(state.stderr_read, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
+            const DWORD want = std::min<DWORD>(available, static_cast<DWORD>(sizeof(buffer)));
+            DWORD got = 0;
+            if (!ReadFile(state.stderr_read, buffer, want, &got, nullptr) || got == 0) break;
+            state.stderr_tail.append(buffer, got);
+            if (state.stderr_tail.size() > 8192) state.stderr_tail.erase(0, state.stderr_tail.size() - 8192);
+        }
+    }
+
     ReadResult read_line(ServerState& state, int timeout_ms, std::string& line, std::string& error) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
         while (true) {
@@ -563,12 +596,19 @@ struct McpManager::Impl {
                     return ReadResult::Closed;
                 }
                 state.read_buffer.append(buffer, got);
+                if (state.read_buffer.size() > 16ull * 1024 * 1024) {
+                    error = "MCP 服务“" + state.config.name + "”单行输出超过 16MB 上限，已断开。";
+                    return ReadResult::Error;
+                }
                 continue;
             }
+            drain_stderr(state);
             if (state.process && WaitForSingleObject(state.process, 0) == WAIT_OBJECT_0) {
                 // 进程退出前可能还有极少量未读数据，给一次短暂机会再判定断开。
                 if (available > 0) continue;
+                drain_stderr(state);
                 error = "MCP 服务“" + state.config.name + "”已退出。";
+                if (!state.stderr_tail.empty()) error += "\nstderr：" + trim(state.stderr_tail);
                 return ReadResult::Closed;
             }
             if (std::chrono::steady_clock::now() >= deadline) return ReadResult::Timeout;
@@ -679,9 +719,9 @@ struct McpManager::Impl {
         try {
             const int timeout_ms = std::max(1, state.config.timeout) * 1000;
             const json init_params = {
-                {"protocolVersion", http_transport ? "2025-06-18" : "2024-11-05"},
+                {"protocolVersion", "2025-06-18"},
                 {"capabilities", json::object()},
-                {"clientInfo", {{"name", "CMDAgent"}, {"version", "0.4.3"}}}
+                {"clientInfo", {{"name", "CMDAgent"}, {"version", kAppVersion}}}
             };
             send_request(state, "initialize", init_params, timeout_ms);
             send_notification(state, "notifications/initialized");
@@ -997,7 +1037,7 @@ bool McpManager::add_server(const McpServerConfig& server, std::string* error) {
     impl_->config.mcp.servers.clear();
     for (const auto& item : impl_->servers) impl_->config.mcp.servers.push_back(item.config);
     try {
-        impl_->config.persist();
+        if (!impl_->config.persist()) return fail("保存 MCP 配置失败：写入未成功（请检查配置目录权限）。");
     } catch (const std::exception& exception) {
         return fail(std::string("保存 MCP 配置失败：") + exception.what());
     }
@@ -1016,7 +1056,7 @@ bool McpManager::remove_server(const std::string& name, std::string* error) {
         impl_->config.mcp.servers.clear();
         for (const auto& item : impl_->servers) impl_->config.mcp.servers.push_back(item.config);
         try {
-            impl_->config.persist();
+            if (!impl_->config.persist()) return fail("保存 MCP 配置失败：写入未成功（请检查配置目录权限）。");
         } catch (const std::exception& exception) {
             return fail(std::string("保存 MCP 配置失败：") + exception.what());
         }
@@ -1039,7 +1079,10 @@ bool McpManager::set_enabled(const std::string& name, bool enabled, std::string*
     impl_->config.mcp.servers.clear();
     for (const auto& item : impl_->servers) impl_->config.mcp.servers.push_back(item.config);
     try {
-        impl_->config.persist();
+        if (!impl_->config.persist()) {
+            if (error) *error = "保存 MCP 配置失败：写入未成功（请检查配置目录权限）。";
+            return false;
+        }
     } catch (const std::exception& exception) {
         if (error) *error = std::string("保存 MCP 配置失败：") + exception.what();
         return false;

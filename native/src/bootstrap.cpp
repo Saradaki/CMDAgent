@@ -31,7 +31,7 @@ std::wstring quote_windows_path(const fs::path& path) {
         else if (backslashes > 0) { result.append(backslashes, L'\\'); backslashes = 0; }
         result.push_back(c);
     }
-    if (backslashes > 0) result.append(backslashes, L'\\');
+    if (backslashes > 0) result.append(backslashes * 2, L'\\'); // 尾部反斜杠加倍，防止转义闭合引号
     result.push_back(L'"');
     return result;
 }
@@ -61,8 +61,34 @@ std::wstring base64_encode_utf16le(const std::wstring& text) {
 }
 
 std::wstring find_executable(const wchar_t* name) {
-    wchar_t buffer[MAX_PATH] = {};
-    if (SearchPathW(nullptr, name, L".exe", MAX_PATH, buffer, nullptr) > 0) return buffer;
+    // 显式按 系统目录 → Windows 目录 → PATH 顺序查找，不使用 SearchPathW(nullptr,…)（其会先搜当前目录，存在 DLL/EXE 劫持风险）。
+    const std::wstring filename = std::wstring(name) + L".exe";
+    std::vector<fs::path> dirs;
+    wchar_t system_dir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(system_dir, MAX_PATH) > 0) {
+        dirs.emplace_back(system_dir);
+        dirs.emplace_back(fs::path(system_dir) / L"WindowsPowerShell" / L"v1.0");
+    }
+    wchar_t windows_dir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(windows_dir, MAX_PATH) > 0) dirs.emplace_back(windows_dir);
+    if (const auto path_env = environment_value("PATH")) {
+        const std::wstring wide = wide_from_utf8(*path_env);
+        std::size_t start = 0;
+        while (start <= wide.size()) {
+            const std::size_t sep = wide.find(L';', start);
+            std::wstring entry = wide.substr(start, sep == std::wstring::npos ? std::wstring::npos : sep - start);
+            if (!entry.empty() && entry.front() == L'"') entry.erase(0, 1);
+            if (!entry.empty() && entry.back() == L'"') entry.pop_back();
+            if (!entry.empty()) dirs.emplace_back(entry);
+            if (sep == std::wstring::npos) break;
+            start = sep + 1;
+        }
+    }
+    for (const fs::path& dir : dirs) {
+        std::error_code error;
+        const fs::path candidate = dir / filename;
+        if (fs::is_regular_file(candidate, error)) return candidate.wstring();
+    }
     return {};
 }
 
@@ -146,7 +172,12 @@ bool run_in_new_window(const std::wstring& command_line, const fs::path& working
     const fs::path directory = working_directory.empty() ? normalized_path(fs::current_path()) : normalized_path(working_directory);
     std::wstring mutable_command_line = command_line;
     if (!CreateProcessW(nullptr, mutable_command_line.data(), nullptr, nullptr, FALSE, flags, nullptr, directory.c_str(), &startup, &process)) return false;
-    WaitForSingleObject(process.hProcess, INFINITE);
+    // 可中断等待：Ctrl+C 置位 cancel_requested 后立即返回主会话，辅助窗口继续独立运行（不再 INFINITE 卡死）。
+    while (true) {
+        const DWORD wait = WaitForSingleObject(process.hProcess, 100);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+        if (cancel_requested()) break;
+    }
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
     CloseHandle(process.hThread);

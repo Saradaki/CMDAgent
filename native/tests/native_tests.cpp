@@ -25,6 +25,7 @@
 #include <atomic>
 #include <iostream>
 #include <random>
+#include <set>
 
 namespace cmdagent {
 namespace {
@@ -127,7 +128,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
     check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
-    check(config.ui.command_window, "默认辅助命令在新窗口打开");
+    check(!config.ui.command_window, "默认辅助命令内联显示（不打断终端流）");
     check(!config.permissions.confirm_overwrite && !config.permissions.confirm_mcp_tools,
           "默认不逐次确认工作区文件覆盖与 MCP 工具调用");
     check(std::find(config.commands.allowed_executables.begin(), config.commands.allowed_executables.end(), "whoami") != config.commands.allowed_executables.end() &&
@@ -177,7 +178,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     legacy["api"].erase("recent_models");
     AppConfig parsed = AppConfig::from_json(base / L"legacy.json", legacy);
     check(parsed.permissions.mode == PermissionMode::Ask && parsed.agent.max_history_chars == 200000 &&
-          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && parsed.ui.command_window &&
+          parsed.context.files.size() == 2 && parsed.session.persist && parsed.ui.show_reasoning && !parsed.ui.command_window &&
           parsed.roles.active.empty(), "不含新配置段的旧配置保持兼容");
     check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == "[openai] " + parsed.api.model,
           "旧配置缺少 recent_models 时补入当前模型（[供应商] 模型 格式）");
@@ -1014,21 +1015,21 @@ void test_app_layout(const fs::path& base) {
     check(read_text_file(legacy2 / L"Data" / L"native-config.json") == "new", "迁移不覆盖 Data 中已有的新配置");
 
     // 首次运行 EULA 与版权声明。
-    check(copyright_notice().find("Saradiki") != std::string::npos && copyright_notice().find("MIT") != std::string::npos,
-          "版权声明包含作者 Saradiki 与 MIT License");
+    check(copyright_notice().find("Saradaki") != std::string::npos && copyright_notice().find("MIT") != std::string::npos,
+          "版权声明包含作者 Saradaki 与 MIT License");
     const std::string eula = eula_text();
     check(eula.find("中华人民共和国法律") != std::string::npos && eula.find("不得违反") != std::string::npos,
           "EULA 第一条：使用用途不得违反中国法律和所在地法律");
     check(eula.find("不能替代成熟的 CLI Agent") != std::string::npos,
           "EULA 第二条：明确本工具是玩具不能替代成熟 CLI Agent");
-    check(eula.find("API Key") != std::string::npos && eula.find("与作者 Saradiki 无关") != std::string::npos &&
+    check(eula.find("API Key") != std::string::npos && eula.find("与作者 Saradaki 无关") != std::string::npos &&
           eula.find("误操作") != std::string::npos, "EULA 第三条：不当操作、误操作和 API Key 泄露与作者无关");
     check(!is_eula_accepted(), "首次运行默认尚未接受 EULA");
     check(record_eula_accepted() && is_eula_accepted() && fs::is_regular_file(eula_record_path()),
           "接受 EULA 后写入 Data\\eula.json 并识别为已接受");
     const json eula_record = json::parse(read_text_file(eula_record_path()));
     check(eula_record.value("version", 0) >= kEulaVersion && eula_record.value("accepted", false) &&
-          eula_record.value("license", "") == "MIT" && eula_record.value("copyright", "").find("Saradiki") != std::string::npos,
+          eula_record.value("license", "") == "MIT" && eula_record.value("copyright", "").find("Saradaki") != std::string::npos,
           "EULA 接受记录包含版本、MIT 许可与作者版权");
 
     // 清空用户数据：删除 Data 与 Temp 中的全部内容和子目录，并保留空的 Data/Temp 目录。
@@ -2179,6 +2180,53 @@ void test_repl_input_layout() {
           "输入恰好填满整行时光标移到下一行行首");
 }
 
+void test_v043_regressions(const fs::path& base, const fs::path& workspace) {
+    AppConfig config = test_config(base, workspace);
+    WorkspaceManager manager(config);
+    PermissionManager permissions(config, Approver{});
+    CommandValidator validator(config.commands, manager, permissions);
+    auto flagged = [](const ValidationResult& r) { return !r.risks.empty() || !r.issues.empty(); };
+
+    // S7：git config --global/--system 修改全局配置需要审批。
+    check(flagged(validator.validate("git config --global user.name tester", "cmd")), "git config --global 需要审批");
+    check(flagged(validator.validate("git config --system core.editor notepad", "cmd")), "git config --system 需要审批");
+    // S15：robocopy /MIR 镜像同步会删除目标多余文件，需要审批。
+    check(flagged(validator.validate("robocopy src dst /MIR", "cmd")), "robocopy /MIR 需要审批");
+    check(flagged(validator.validate("robocopy src dst /PURGE", "cmd")), "robocopy /PURGE 需要审批");
+    // S5：危险 .NET 静态方法调用需要审批。
+    check(flagged(validator.validate("[System.IO.File]::Delete('victim.txt')", "powershell")), "危险 .NET 静态方法 Delete 需要审批");
+    // S6：python -m 运行模块需要审批。
+    check(flagged(validator.validate("python -m http.server 8000", "cmd")), "python -m 运行模块需要审批");
+    // cmd 单引号不是引号：合法 echo 不应被误判（修复后仍直接放行）。
+    ValidationResult r = validator.validate("echo it's fine", "cmd");
+    check(r.issues.empty() && r.risks.empty(), "cmd 中 echo it's fine 直接放行");
+    r = validator.validate("echo it's a 'test'", "cmd");
+    check(r.issues.empty() && r.risks.empty(), "cmd 中 echo it's a 'test' 直接放行");
+    r = validator.validate("echo hello ^& world", "cmd");
+    check(r.issues.empty(), "cmd 中 ^& 转义不触发链式拆分");
+
+    // F14：truncate_text 按完整 UTF-8 字符边界截断，不产生半个多字节字符（截断后追加说明标记）。
+    bool truncated = false;
+    std::string cut = truncate_text("a\xC3\xA9\xE4\xB8\xAD", 4, truncated); // a é 中
+    check(truncated && cut.substr(0, 3) == "a\xC3\xA9" && cut[3] == '\n', "UTF-8 截断保留完整字符（4 字节预算）");
+    truncated = false;
+    cut = truncate_text("a\xC3\xA9\xE4\xB8\xAD", 2, truncated);
+    check(truncated && cut.substr(0, 1) == "a" && cut[1] == '\n', "UTF-8 截断不拆半 é（2 字节预算）");
+    truncated = false;
+    cut = truncate_text("abc", 10, truncated);
+    check(cut == "abc" && !truncated, "未超预算时不截断");
+
+    // F13：parse_frontmatter 兼容 CRLF（---\r\n）头。
+    auto fm = parse_frontmatter("---\r\nname: demo\r\ndescription: hi\r\n---\r\nBody text\r\n");
+    check(fm.first.count("name") && fm.first["name"] == "demo", "CRLF frontmatter 正确解析 name");
+    check(fm.second.find("Body text") != std::string::npos, "CRLF frontmatter 正确分离正文");
+
+    // F12：会话 ID 带随机后缀，批量生成不碰撞。
+    std::set<std::string> ids;
+    for (int i = 0; i < 2000; ++i) ids.insert(SessionStore::new_id());
+    check(ids.size() == 2000, "2000 个会话 ID 全部唯一");
+}
+
 } // namespace
 } // namespace cmdagent
 
@@ -2265,6 +2313,9 @@ int main() {
     });
     cmdagent::run_test("repl input layout", [&] {
         cmdagent::test_repl_input_layout();
+    });
+    cmdagent::run_test("v0.4.3 regressions", [&] {
+        cmdagent::test_v043_regressions(base, workspace);
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);
