@@ -494,24 +494,11 @@ ModelSelection AppConfig::parse_model_selection(const std::string& text) const {
             if (const ProviderConfig* provider = find_provider(prefix)) return {provider->name, model};
         }
     }
-    // 裸模型名：当前供应商的预置列表优先，其次其他供应商的预置列表（唯一命中时），再次最近使用记录。
+    // 裸模型名：只属于当前供应商，绝不根据其他供应商的预置或最近记录自动切换供应商。
+    // 当前供应商的预置列表仅用于规范大小写；需要切换供应商必须显式写 [供应商] 模型或 供应商:模型。
     if (const ProviderConfig* current = find_provider(default_provider)) {
         for (const std::string& item : current->models) {
             if (iequals(item, value)) return {current->name, trim(item)};
-        }
-    }
-    const ProviderConfig* match = nullptr;
-    int matches = 0;
-    for (const ProviderConfig& provider : providers) {
-        for (const std::string& item : provider.models) {
-            if (iequals(item, value)) { match = &provider; ++matches; break; }
-        }
-    }
-    if (matches == 1 && match) return {match->name, trim(value)};
-    for (const std::string& entry : api.recent_models) {
-        const ModelSelection parsed = parse_recent_entry(entry, default_provider);
-        if (iequals(parsed.model, value)) {
-            if (const ProviderConfig* provider = find_provider(parsed.provider)) return {provider->name, trim(value)};
         }
     }
     return {default_provider, value};
@@ -692,9 +679,14 @@ bool AppConfig::persist() {
     for (const ProviderConfig& provider : providers) provider_array.push_back(provider_to_json(provider));
     data["providers"] = std::move(provider_array);
     if (!data.contains("permissions") || !data.at("permissions").is_object()) data["permissions"] = json::object();
+    data["permissions"]["mode"] = permission_mode_name(permissions.mode);
     data["permissions"]["always_allow"] = permissions.always_allow;
     data["permissions"]["confirm_overwrite"] = permissions.confirm_overwrite;
     data["permissions"]["confirm_mcp_tools"] = permissions.confirm_mcp_tools;
+    if (!data.contains("commands") || !data.at("commands").is_object()) data["commands"] = json::object();
+    data["commands"]["default_shell"] = commands.default_shell;
+    if (!data.contains("session") || !data.at("session").is_object()) data["session"] = json::object();
+    data["session"]["persist"] = session.persist;
     if (!data.contains("ui") || !data.at("ui").is_object()) data["ui"] = json::object();
     data["ui"]["show_reasoning"] = ui.show_reasoning;
     data["ui"]["command_window"] = ui.command_window;
@@ -1102,7 +1094,7 @@ fs::path user_skills_directory() {
 }
 
 fs::path bundled_python_directory() {
-    // 内置 Python 随可执行文件分发，属于软件运行时而非用户数据；CMDAGENT_HOME 只改变 Data/Temp/Promot 的位置。
+    // 内置 Python 随可执行文件分发，属于软件运行时而非用户数据；CMDAGENT_HOME 只改变 Data/Temp/Prompt 的位置。
     return normalized_path(current_executable_path().parent_path()) / L"Python";
 }
 

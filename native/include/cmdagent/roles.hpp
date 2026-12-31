@@ -3,7 +3,7 @@
 
 namespace cmdagent {
 
-// 角色目录：<软件目录>/Promot/roles/<角色名>/system.md 与 tone.md。
+// 角色目录：<软件目录>/Prompt/roles/<角色名>/system.md 与 tone.md。
 // - system.md：角色的系统提示词，追加到 system 角色的消息中；
 // - tone.md：角色的语气要求，仅在请求时随最后一条 user 消息一并发送（不写入会话历史）。
 constexpr const char* kDefaultRoleName = "default";

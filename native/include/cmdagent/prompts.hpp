@@ -3,7 +3,7 @@
 
 namespace cmdagent {
 
-// 用户可自由修改的提示词目录：<软件目录>/Promot。
+// 用户可自由修改的提示词目录：<软件目录>/Prompt。
 fs::path app_prompts_directory();
 
 // 目录不存在或默认文件缺失时写入默认模板（不覆盖用户已修改的文件）。

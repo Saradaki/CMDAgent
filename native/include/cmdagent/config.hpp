@@ -182,7 +182,7 @@ struct AppConfig {
     // 基于指定供应商的连接参数构造一份 ApiConfig（用于访问该供应商的 /models、chat 或智能审批模型）。
     ApiConfig api_config_for(const ProviderConfig& provider, const std::string& model = "") const;
     std::string active_model_label() const;
-    // 解析模型引用：支持 "[供应商] 模型"、"供应商:模型"、"模型ID"（按当前供应商、各供应商预置列表、最近记录推断）。
+    // 解析模型引用：支持 "[供应商] 模型"、"供应商:模型"、"模型ID"（裸模型名始终归入当前供应商，不自动切换供应商）。
     ModelSelection parse_model_selection(const std::string& text) const;
     // 切换当前供应商与模型（同步连接参数、记录最近模型与供应商 last_model）。
     void select_model(const std::string& provider, const std::string& model);

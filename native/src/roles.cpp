@@ -99,7 +99,9 @@ void ensure_role_files() {
     fs::create_directories(roles_directory(), error);
     if (error) return;
     try {
-        write_if_missing(roles_directory() / L"README.md", role_readme_text());
+        const fs::path roles_readme = roles_directory() / L"README.md";
+        write_if_missing(roles_readme, role_readme_text());
+        if (read_text_file(roles_readme).find("（Promot\\roles）") != std::string::npos) write_text_file(roles_readme, role_readme_text());
         const fs::path minimal_directory = roles_directory() / wide_from_utf8(kMinimalRoleName);
         std::error_code mkdir_error;
         fs::create_directories(minimal_directory, mkdir_error);
@@ -223,7 +225,7 @@ std::string compose_user_prompt_with_tone(const std::string& user_input, const s
 
 std::string role_readme_text() {
     return
-        "# CMDAgent 角色目录（Promot\\roles）\n\n"
+        "# CMDAgent 角色目录（Prompt\\roles）\n\n"
         "每个角色一个子目录，包含两个可选文件：\n\n"
         "- `system.md`：角色的系统提示词。会被追加到 system 角色消息中（基础系统规则仍然保留）。\n"
         "- `tone.md`：角色的语气要求。只在发送请求时追加到当前这条 user 消息末尾，不会写入会话历史。\n\n"
@@ -233,8 +235,8 @@ std::string role_readme_text() {
         "- `/role add <名称>`：新建角色模板并立即切换；\n"
         "- `/role remove <名称>`：删除角色；\n"
         "- `/role reload`：修改角色文件后立即刷新系统提示词（下一轮对话也会自动重新读取）。\n\n"
-        "也可以手动在 `Promot\\roles\\<名称>\\` 下创建 `system.md` 与 `tone.md`，再执行 `/role <名称>` 切换。\n"
-        "`default` 是内置默认角色，对应 `Promot\\system.md`，不能新建或删除。\n"
+        "也可以手动在 `Prompt\\roles\\<名称>\\` 下创建 `system.md` 与 `tone.md`，再执行 `/role <名称>` 切换。\n"
+        "`default` 是内置默认角色，对应 `Prompt\\system.md`，不能新建或删除。\n"
         "`极简模式` 是内置角色，默认内容面向本地部署 / 小参数 LLM 优化（短回答、少工具调用、小范围读取），可编辑但不可删除。\n";
 }
 

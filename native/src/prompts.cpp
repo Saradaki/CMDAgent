@@ -26,7 +26,7 @@ std::string default_system_prompt_template() {
         "11. 执行命令时默认 Shell 是 {{DEFAULT_SHELL}}：PowerShell 专有 cmdlet（如 Get-ChildItem、Select-Object、ForEach-Object）必须通过 run_command 的 shell 参数传 \"powershell\"，不要用 cmd 执行 PowerShell 语法；只读命令、无害 python -c 计算和工作区内常规文件写入/重定向会直接执行，无需等待确认。\n"
         "12. 本程序是原生 Windows Agent，run_command 直接调度系统 CMD 与 Windows PowerShell 并返回退出码与输出；查询系统状态、文件系统或执行 Windows 操作时，直接写并执行 CMD / PowerShell 命令，利用原生 Windows 能力，不要绕道 Python 做简单封装。\n"
         "13. 当需求有歧义、缺少必须由用户决定的信息或需要用户在多个方案中拍板时，调用 ask_user 向用户提问（一次只问一个最关键的问题，可带少量选项）；不要瞎猜关键事实，也不要在得到回答后重复追问已明确的内容。非交互环境（工具返回 interaction_unavailable）无法提问，请基于已有信息继续，并在回答中说明假设或需要用户补充什么。\n"
-        "14. 需要下载模型、安装包、工具、文档或数据文件时，优先调用 download_file 直接保存到工作区（支持 http/https 与重定向、二进制安全），不要用 run_command 拼接 curl / PowerShell 下载命令；下载后先用 list_directory / read_file 按需查看，不要把大文件整篇读入上下文。\n\n"
+        "14. 需要读取网页、在线文档或接口返回的文本时，优先调用 web_fetch（自动跟随重定向并提取正文）；需要保存模型、安装包、工具、二进制文件或数据文件时，优先调用 download_file 直接保存到工作区（支持 http/https 与重定向、二进制安全），不要用 run_command 拼接 curl / PowerShell 下载命令；读取或下载后先用 list_directory / read_file 按需查看，不要把大文件整篇读入上下文。\n\n"
         "命令允许列表（ask/smart 模式下不在列表中的命令需要用户授权）：{{ALLOWED_COMMANDS}}\n\n"
         "工作区：\n{{WORKSPACE}}\n";
 }
@@ -55,7 +55,7 @@ std::string default_compact_prompt_template() {
 
 std::string prompt_readme_text() {
     return
-        "# CMDAgent 提示词目录（Promot）\n\n"
+        "# CMDAgent 提示词目录（Prompt）\n\n"
         "本目录中的文件可以直接用任意文本编辑器修改，保存后立即或在下次调用时生效：\n\n"
         "- `system.md`：系统提示词模板。支持占位符：`{{DATE}}`、`{{WORKDIR}}`、`{{DEFAULT_SHELL}}`、`{{PERMISSION_MODE}}`、`{{PYTHON}}`（内置 Python 解释器路径与可用性说明）、`{{TOOLS}}`、`{{ALLOWED_COMMANDS}}`、`{{WORKSPACE}}`。\n"
         "- `smart_approval.md`：智能审批模型使用的判断提示词（permissions.mode = smart 时生效）。\n"
@@ -85,13 +85,26 @@ void write_default_if_missing(const std::string& filename, const std::string& co
 } // namespace
 
 fs::path app_prompts_directory() {
-    return app_home_directory() / L"Promot";
+    return app_home_directory() / L"Prompt";
 }
 
 void ensure_prompt_files() {
+    const fs::path prompts = app_prompts_directory();
+    const fs::path legacy = app_home_directory() / L"Promot";
     std::error_code error;
-    fs::create_directories(app_prompts_directory(), error);
+    // v0.4.2 及更早版本把提示词目录拼成了 Promot；升级后自动迁移，保留用户改过的模板和角色。
+    if (!fs::exists(prompts, error) && fs::is_directory(legacy, error)) {
+        fs::rename(legacy, prompts, error);
+        error.clear();
+    }
+    fs::create_directories(prompts, error);
     if (error) return;
+    const fs::path readme = prompts / L"README.md";
+    try {
+        if (fs::is_regular_file(readme, error) && read_text_file(readme).find("（Promot）") != std::string::npos) write_text_file(readme, prompt_readme_text());
+    } catch (const std::exception&) {
+        // 只读或损坏的 README 不影响启动。
+    }
     write_default_if_missing("system.md", default_system_prompt_template());
     write_default_if_missing("smart_approval.md", default_smart_approval_prompt());
     write_default_if_missing("compact.md", default_compact_prompt_template());

@@ -13,6 +13,8 @@ struct HttpRequestOptions {
     std::string body;
     int timeout_seconds = 30;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
+    // 为 false 时由调用方自行处理 3xx（web_fetch 需要记录重定向次数与最终地址）。
+    bool follow_redirects = true;
     // 在主线程按到达顺序回调响应正文分片（可用于 SSE 流式解析）。
     std::function<void(const std::string&)> on_chunk;
 };

@@ -214,6 +214,199 @@ void write_binary_file(const fs::path& path, const std::string& content) {
     if (!stream) throw AgentError("写入文件失败：" + path_text(path));
 }
 
+void append_utf8_codepoint(std::string& out, unsigned int cp) {
+    if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+    else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string decode_html_entities(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '&') { out.push_back(text[i]); continue; }
+        const std::size_t semi = text.find(';', i + 1);
+        if (semi == std::string::npos || semi - i > 12) { out.push_back('&'); continue; }
+        const std::string entity = text.substr(i + 1, semi - i - 1);
+        const std::string lower = lower_ascii(entity);
+        bool decoded = true;
+        if (lower == "amp") out.push_back('&');
+        else if (lower == "lt") out.push_back('<');
+        else if (lower == "gt") out.push_back('>');
+        else if (lower == "quot") out.push_back('"');
+        else if (lower == "apos") out.push_back('\'');
+        else if (lower == "nbsp") out.push_back(' ');
+        else if (lower == "mdash") out += "—";
+        else if (lower == "ndash") out += "–";
+        else if (lower == "hellip") out += "…";
+        else if (lower == "copy") out += "©";
+        else if (lower == "reg") out += "®";
+        else if (lower.starts_with("#x") || lower.starts_with("#X")) {
+            unsigned int cp = 0;
+            try { cp = static_cast<unsigned int>(std::stoul(lower.substr(2), nullptr, 16)); } catch (const std::exception&) { cp = 0; }
+            if (cp > 0 && cp <= 0x10FFFF) append_utf8_codepoint(out, cp); else decoded = false;
+        } else if (lower.starts_with("#")) {
+            unsigned int cp = 0;
+            try { cp = static_cast<unsigned int>(std::stoul(lower.substr(1), nullptr, 10)); } catch (const std::exception&) { cp = 0; }
+            if (cp > 0 && cp <= 0x10FFFF) append_utf8_codepoint(out, cp); else decoded = false;
+        } else decoded = false;
+        if (decoded) i = semi;
+        else { out.push_back('&'); }
+    }
+    return out;
+}
+
+std::string normalize_web_text(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    bool pending_space = false;
+    int newlines = 0;
+    for (char c : text) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            if (newlines < 2 && !out.empty()) out.push_back('\n');
+            ++newlines;
+            pending_space = false;
+        } else if (ch == ' ' || ch == '\t' || ch == '\f' || ch == '\v') {
+            if (!out.empty() && out.back() != '\n' && newlines == 0) pending_space = true;
+        } else {
+            if (pending_space) { out.push_back(' '); pending_space = false; }
+            out.push_back(static_cast<char>(ch));
+            newlines = 0;
+        }
+    }
+    return trim(out);
+}
+
+void erase_html_element(std::string& html, const std::string& tag) {
+    std::string lower = lower_ascii(html);
+    const std::string open_pattern = "<" + tag;
+    const std::string close_pattern = "</" + tag;
+    std::size_t position = 0;
+    while ((position = lower.find(open_pattern, position)) != std::string::npos) {
+        const std::size_t after = position + open_pattern.size();
+        if (after < lower.size()) {
+            const char next = lower[after];
+            if (!(next == '>' || next == '/' || next == ' ' || next == '\t' || next == '\n' || next == '\r')) { position = after; continue; }
+        }
+        const std::size_t open_end = lower.find('>', after);
+        if (open_end == std::string::npos) break;
+        std::size_t close = lower.find(close_pattern, open_end + 1);
+        std::size_t end = html.size();
+        if (close != std::string::npos) {
+            const std::size_t close_end = lower.find('>', close);
+            end = close_end == std::string::npos ? html.size() : close_end + 1;
+        }
+        html.erase(position, end - position);
+        lower.erase(position, end - position);
+    }
+}
+
+std::string detect_web_charset(const std::string& body, const std::string& content_type) {
+    const std::string lower_type = lower_ascii(content_type);
+    auto parse_after_charset = [](const std::string& text) -> std::string {
+        const std::size_t pos = text.find("charset=");
+        if (pos == std::string::npos) return "";
+        std::size_t begin = pos + 8;
+        while (begin < text.size() && (text[begin] == ' ' || text[begin] == '"' || text[begin] == '\'')) ++begin;
+        std::size_t end = begin;
+        while (end < text.size()) {
+            const char c = text[end];
+            if (c == ';' || c == '"' || c == '\'' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>') break;
+            ++end;
+        }
+        return text.substr(begin, end - begin);
+    };
+    std::string charset = parse_after_charset(lower_type);
+    if (charset.empty()) {
+        const std::string head = lower_ascii(body.substr(0, std::min<std::size_t>(body.size(), 8192)));
+        charset = parse_after_charset(head);
+    }
+    return charset;
+}
+
+std::string decode_web_body(const std::string& body, const std::string& content_type) {
+    const std::string charset = detect_web_charset(body, content_type);
+    UINT code_page = 0;
+    if (charset == "gb2312" || charset == "gbk" || charset == "gb_2312-80" || charset == "gb18030") code_page = 54936;
+    else if (charset == "big5" || charset == "big5-hkscs") code_page = 950;
+    else if (charset == "shift_jis" || charset == "shift-jis" || charset == "sjis") code_page = 932;
+    else if (charset == "euc-kr" || charset == "ks_c_5601-1987") code_page = 949;
+    else if (charset == "windows-1252") code_page = 1252;
+    if (code_page == 0 || charset == "utf-8" || charset == "utf8") return bytes_to_utf8(body);
+    if (body.empty()) return {};
+    const int size = MultiByteToWideChar(code_page, 0, body.data(), static_cast<int>(body.size()), nullptr, 0);
+    if (size <= 0) return bytes_to_utf8(body);
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(code_page, 0, body.data(), static_cast<int>(body.size()), wide.data(), size);
+    return utf8_from_wide(wide);
+}
+
+std::string extract_html_text(std::string html, std::string& title_out) {
+    erase_html_element(html, "script");
+    erase_html_element(html, "style");
+    erase_html_element(html, "noscript");
+    erase_html_element(html, "svg");
+    erase_html_element(html, "template");
+    for (;;) {
+        const std::size_t begin = html.find("<!--");
+        if (begin == std::string::npos) break;
+        const std::size_t end = html.find("-->", begin + 4);
+        if (end == std::string::npos) break;
+        html.erase(begin, end + 3 - begin);
+    }
+    std::string lower = lower_ascii(html);
+    const std::size_t title_begin = lower.find("<title");
+    if (title_begin != std::string::npos) {
+        const std::size_t open_end = lower.find('>', title_begin);
+        const std::size_t title_end = open_end == std::string::npos ? std::string::npos : lower.find("</title", open_end + 1);
+        if (open_end != std::string::npos && title_end != std::string::npos) {
+            title_out = normalize_web_text(decode_html_entities(html.substr(open_end + 1, title_end - open_end - 1)));
+        }
+    }
+    std::string text;
+    text.reserve(html.size());
+    std::size_t i = 0;
+    while (i < html.size()) {
+        if (html[i] != '<') { text.push_back(html[i++]); continue; }
+        const std::size_t end = html.find('>', i + 1);
+        if (end == std::string::npos) break;
+        std::string tag = lower_ascii(trim(html.substr(i + 1, end - i - 1)));
+        const bool closing = tag.starts_with("/");
+        if (closing) tag = trim(tag.substr(1));
+        std::string name;
+        for (char c : tag) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == ':') name.push_back(c);
+            else break;
+        }
+        static const std::set<std::string> block_tags = {
+            "address", "article", "aside", "blockquote", "br", "div", "dl", "dt", "dd", "fieldset", "figcaption", "figure",
+            "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+            "section", "table", "tr", "ul"
+        };
+        if (name == "br") text.push_back('\n');
+        else if (block_tags.count(name)) {
+            if (name == "li" && !closing) text += "\n- ";
+            else text.push_back('\n');
+        } else if (name == "td" || name == "th") text.push_back(' ');
+        i = end + 1;
+    }
+    return normalize_web_text(decode_html_entities(text));
+}
+
 } // namespace
 
 const json& tool_schemas() {
@@ -296,6 +489,16 @@ const json& tool_schemas() {
                 {"overwrite", {{"type", "boolean"}, {"default", false}, {"description", "目标文件已存在时是否覆盖，默认 false（报错提示）。"}}},
                 {"timeout", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}, {"description", "单次请求超时秒数，默认 60，最大 600。"}}},
                 {"max_bytes", {{"type", "integer"}, {"minimum", 1}, {"maximum", 209715200}, {"description", "最大下载字节数，默认 50MB，上限 200MB。"}}}
+            }}, {"required", {"url"}}}}
+        }}},
+        json{{"type", "function"}, {"function", {
+            {"name", "web_fetch"}, {"description", "读取网页并提取可读文本（HTTP/HTTPS，自动处理重定向和常见中文编码，清理脚本/样式/HTML 标签）。适合查文档、看公告、读文章；需要保存二进制文件或压缩包时用 download_file。"},
+            {"parameters", {{"type", "object"}, {"properties", {
+                {"url", {{"type", "string"}, {"description", "要读取的 http:// 或 https:// 网页地址（可省略协议，默认 https://）。"}}},
+                {"max_chars", {{"type", "integer"}, {"minimum", 200}, {"maximum", 200000}, {"description", "最多返回的字符数，默认 30000。"}}},
+                {"timeout", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"description", "请求超时秒数，默认 30，最大 120。"}}},
+                {"max_bytes", {{"type", "integer"}, {"minimum", 1024}, {"maximum", 20971520}, {"description", "最多读取的响应字节数，默认 3MB，最大 20MB。"}}},
+                {"raw", {{"type", "boolean"}, {"default", false}, {"description", "为 true 时返回解码后的原始文本/HTML，不提取正文。"}}}
             }}, {"required", {"url"}}}}
         }}},
     });
@@ -551,6 +754,7 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
         if (name == "grep") return grep_files(arguments);
         if (name == "ask_user") return ask_user(arguments);
         if (name == "download_file") return download_file(arguments);
+        if (name == "web_fetch") return web_fetch(arguments);
         if (name.starts_with("mcp__") && mcp_) {
             const McpToolInfo* tool = mcp_->find_tool(name);
             if (!tool) return dump_json(json_error("未知或未连接的 MCP 工具：" + name + "（可用 /mcp tools 查看已连接工具）。", "unknown_tool"));
@@ -945,7 +1149,7 @@ std::string Agent::download_file(const json& arguments) {
         options.url = current_url;
         options.timeout_seconds = timeout;
         options.max_body_bytes = max_bytes;
-        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.2")}};
+        options.headers = {{"Accept", "*/*"}, {"User-Agent", "CMDAgent/" + std::string("0.4.3")}};
         result = http_request(options);
         if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消下载。");
         if (!result.ok) throw AgentError("下载失败：" + (result.error.empty() ? "网络错误" : result.error));
@@ -980,6 +1184,74 @@ std::string Agent::download_file(const json& arguments) {
         {"ok", true}, {"path", path_text(path)}, {"size_bytes", result.body.size()}, {"status", result.status},
         {"url", initial_url}, {"final_url", current_url}, {"content_type", result.header("content-type")},
         {"overwritten", existed}, {"redirects", redirects}
+    });
+}
+
+std::string Agent::web_fetch(const json& arguments) {
+    const std::string initial_url = validate_download_url(arguments.at("url").get<std::string>());
+    const int timeout = std::max(1, std::min(arguments.value("timeout", 30), 120));
+    const int requested_chars = arguments.value("max_chars", 30000);
+    const std::size_t max_chars = static_cast<std::size_t>(std::max(200, std::min(requested_chars, 200000)));
+    const long long requested_bytes = static_cast<long long>(arguments.value("max_bytes", 3 * 1024 * 1024));
+    const std::size_t max_bytes = static_cast<std::size_t>(std::max(1024LL, std::min(requested_bytes, 20LL * 1024 * 1024)));
+    const bool raw = arguments.value("raw", false);
+    std::string current_url = initial_url;
+    HttpResult result;
+    int redirects = 0;
+    while (true) {
+        if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
+        HttpRequestOptions options;
+        options.method = "GET";
+        options.url = current_url;
+        options.timeout_seconds = timeout;
+        options.max_body_bytes = max_bytes;
+        options.follow_redirects = false;
+        options.headers = {
+            {"Accept", "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9, */*;q=0.5"},
+            {"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CMDAgent/0.4.3"}
+        };
+        result = http_request(options);
+        if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消网页读取。");
+        if (!result.ok) throw AgentError("网页读取失败：" + (result.error.empty() ? "网络错误" : result.error));
+        const bool redirect_status = result.status == 301 || result.status == 302 || result.status == 303 || result.status == 307 || result.status == 308;
+        if (!redirect_status) break;
+        const std::string location = result.header("location");
+        if (location.empty()) throw AgentError("网页读取失败：服务器返回重定向（HTTP " + std::to_string(result.status) + "）但缺少 Location。");
+        if (++redirects > 5) throw AgentError("网页读取失败：重定向次数过多（超过 5 次）。");
+        current_url = resolve_redirect_url(current_url, location);
+    }
+    const std::string content_type = result.header("content-type");
+    if (result.status < 200 || result.status >= 300) {
+        std::string snippet = trim(result.body.substr(0, 300));
+        for (char& ch : snippet) if (ch == '\r' || ch == '\n') ch = ' ';
+        throw AgentError("网页读取失败：HTTP " + std::to_string(result.status) + (snippet.empty() ? "" : " · " + snippet));
+    }
+    if (result.body.size() > max_bytes) throw AgentError("网页读取失败：响应超过 max_bytes 限制。");
+    const std::string lower_type = lower_ascii(content_type);
+    const bool text_type = lower_type.empty() || lower_type.find("text/") != std::string::npos || lower_type.find("json") != std::string::npos ||
+                           lower_type.find("xml") != std::string::npos || lower_type.find("javascript") != std::string::npos ||
+                           lower_type.find("x-www-form-urlencoded") != std::string::npos;
+    if (!text_type) {
+        throw AgentError("web_fetch 只读取文本网页或 JSON/XML，当前 Content-Type 为 " + content_type + "；二进制文件请用 download_file 保存到工作区。");
+    }
+    if (result.body.find('\0') != std::string::npos) throw AgentError("web_fetch 读取到二进制内容，已拒绝；请改用 download_file。");
+    std::string decoded = decode_web_body(result.body, content_type);
+    const std::string decoded_lower = lower_ascii(decoded.substr(0, std::min<std::size_t>(decoded.size(), 4096)));
+    const bool looks_html = lower_type.find("html") != std::string::npos || decoded_lower.find("<html") != std::string::npos ||
+                            decoded_lower.find("<!doctype html") != std::string::npos || decoded_lower.find("<body") != std::string::npos;
+    std::string title;
+    std::string content;
+    if (raw) content = decoded;
+    else if (looks_html) content = extract_html_text(std::move(decoded), title);
+    else content = normalize_web_text(decoded);
+    bool truncated = false;
+    const std::string shown = utf8_prefix(content, max_chars, truncated);
+    std::size_t shown_chars = 0;
+    for (unsigned char ch : shown) if ((ch & 0xC0) != 0x80) ++shown_chars;
+    return dump_json({
+        {"ok", true}, {"url", initial_url}, {"final_url", current_url}, {"status", result.status},
+        {"content_type", content_type}, {"title", title}, {"content", shown}, {"truncated", truncated},
+        {"chars", shown_chars}, {"bytes", result.body.size()}, {"redirects", redirects}
     });
 }
 
@@ -1053,7 +1325,7 @@ std::string Agent::system_prompt() const {
         default:
             mode_rule = "询问授权（ask）——常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除、系统级修改、未知命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
     }
-    std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep、ask_user、download_file";
+    std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep、ask_user、download_file、web_fetch";
     std::string mcp_context;
     if (mcp_ && !mcp_->statuses().empty()) {
         if (mcp_->tool_count() > 0) {

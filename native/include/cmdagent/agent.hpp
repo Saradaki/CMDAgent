@@ -82,6 +82,7 @@ private:
     std::string grep_files(const json& arguments);
     std::string ask_user(const json& arguments);
     std::string download_file(const json& arguments);
+    std::string web_fetch(const json& arguments);
     void trim_history();
     void record_usage(const json& message);
     void emit(const std::string& event, const json& data) const;

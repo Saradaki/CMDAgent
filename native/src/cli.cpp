@@ -27,7 +27,7 @@
 namespace cmdagent {
 namespace {
 
-const char* kVersion = "0.4.2";
+const char* kVersion = "0.4.3";
 
 // ---------------------------------------------------------------------------
 // 颜色与输出
@@ -663,7 +663,7 @@ void save_input_history(const std::string& line) {
 
 const std::vector<std::string>& slash_completions() {
     static const std::vector<std::string> commands = {
-        "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode",
+        "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode", "/settings", "/prefs",
         "/effort", "/dealful", "/default", "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
         "/history", "/context", "/compact", "/export", "/copy", "/undo", "/init", "/doctor",
         "/skills", "/skill", "/role", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
@@ -707,8 +707,7 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
     }
     ScopedRawConsoleInput raw(true);
     const bool vt = g_vt_enabled;
-    // 提示词前的空行只在进入输入行时输出一次；每次按键重绘只能使用单行提示词，
-    // 否则重绘里带 '\n' 会导致每输入一个字符就换到下一行。
+    // 提示词前的空行只在进入输入行时输出一次；每次按键重绘只能使用单行提示词。
     std::size_t prompt_leading_size = 0;
     while (prompt_leading_size < prompt.size() && (prompt[prompt_leading_size] == '\n' || prompt[prompt_leading_size] == '\r')) ++prompt_leading_size;
     const std::string leading_newlines = prompt.substr(0, prompt_leading_size);
@@ -719,14 +718,58 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
     std::size_t history_index = history.size();
     std::wstring saved_current;
     int last_cells = 0;
+    int last_cursor_row = 0;
+    int last_end_row = 0;
+    bool rendered = false;
+    bool last_trailing_newline = false;
+
+    auto console_width = []() -> int {
+        HANDLE handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(handle, &info)) {
+            const int width = static_cast<int>(info.srWindow.Right - info.srWindow.Left + 1);
+            if (width >= 20) return width;
+        }
+        return 80;
+    };
+    auto build_layout = [&]() { return layout_repl_input(active_prompt, buffer, cursor, console_width()); };
+    auto finish_input = [&]() {
+        const bool already_newline = vt && rendered && last_trailing_newline;
+        if (vt && rendered) {
+            const int down = last_end_row - last_cursor_row;
+            if (down > 0) out("\x1b[" + std::to_string(down) + "B");
+            out("\r");
+        }
+        if (!already_newline) out("\n");
+        rendered = false;
+        last_cursor_row = 0;
+        last_end_row = 0;
+        last_cells = 0;
+        last_trailing_newline = false;
+    };
 
     auto render = [&]() {
         const std::string text = utf8_from_wide(buffer);
         if (vt) {
-            std::string line = "\r\x1b[2K" + active_prompt + text;
-            const std::size_t tail = tail_display_cells(buffer, cursor);
-            if (tail > 0) line += "\x1b[" + std::to_string(tail) + "D";
-            out(line);
+            const ReplInputLayout layout = build_layout();
+            std::string sequence;
+            if (rendered) {
+                sequence += "\r";
+                if (last_cursor_row > 0) sequence += "\x1b[" + std::to_string(last_cursor_row) + "A";
+                sequence += "\x1b[J";
+            } else {
+                sequence += "\r\x1b[J";
+            }
+            sequence += layout.text;
+            const int up = layout.end_row - layout.cursor_row;
+            if (up > 0) sequence += "\x1b[" + std::to_string(up) + "A";
+            sequence += "\r";
+            if (layout.cursor_col > 0) sequence += "\x1b[" + std::to_string(layout.cursor_col) + "C";
+            out(sequence);
+            last_cursor_row = layout.cursor_row;
+            last_end_row = layout.end_row;
+            last_trailing_newline = layout.trailing_newline;
+            rendered = true;
         } else {
             std::size_t cells = 0;
             for (wchar_t c : wide_from_utf8(active_prompt)) cells += static_cast<std::size_t>(wchar_display_cells(c));
@@ -777,7 +820,7 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
             continue;
         }
         if (ch == '\r' || ch == '\n') {
-            out("\n");
+            finish_input();
             const std::string line = utf8_from_wide(buffer);
             if (!trim(line).empty()) {
                 if (history.empty() || history.back() != line) {
@@ -834,10 +877,12 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
                         set_buffer(wide_from_utf8(common));
                         render();
                     } else {
-                        out("\n");
+                        finish_input();
                         for (const std::string& item : matches) out(dim(item) + "  ");
                         out("\n");
-                        last_cells = 0;
+                        rendered = false;
+                        last_cursor_row = 0;
+                        last_end_row = 0;
                         render();
                     }
                 }
@@ -849,6 +894,9 @@ bool read_repl_input(const std::string& prompt, std::vector<std::string>& histor
         if (ch == 12) { // Ctrl+L 清屏重绘
             clear_screen();
             last_cells = 0;
+            rendered = false;
+            last_cursor_row = 0;
+            last_end_row = 0;
             render();
             continue;
         }
@@ -1494,7 +1542,7 @@ int run_doctor(AppConfig& config) {
         fs::create_directories(app_temp_directory(), error);
         report(fs::is_directory(app_temp_directory(), error), "临时目录", path_text(app_temp_directory()));
         ensure_prompt_files();
-        report(fs::is_directory(app_prompts_directory()), "提示词目录（Promot）", path_text(app_prompts_directory()));
+        report(fs::is_directory(app_prompts_directory()), "提示词目录（Prompt）", path_text(app_prompts_directory()));
         int enabled_mcp = 0;
         for (const McpServerConfig& server : config.mcp.servers) {
             if (server.enabled) ++enabled_mcp;
@@ -1722,6 +1770,90 @@ MentionExpansion expand_file_mentions(const WorkspaceManager& workspace, const s
     }
     if (!block.empty()) result.text = "[用户引用了以下工作区内容，请在回答时参考]\n" + block + "\n" + input;
     return result;
+}
+
+// 终端里把文件拖进窗口通常会把路径粘贴成输入：自动把已存在的文件/目录转成 @ 引用。
+// 支持整条消息就是拖入路径，也支持在普通文字中夹带带引号或绝对路径的拖入项。
+std::string auto_attach_dropped_paths(const WorkspaceManager& workspace, const std::string& input) {
+    const std::string trimmed = trim(input);
+    if (trimmed.empty() || trimmed.front() == '/' || trimmed.front() == '!' || trimmed.front() == '#' || trimmed.front() == '@') return input;
+    struct PathToken {
+        std::size_t start = 0;
+        std::size_t end = 0;
+        std::string value;
+        bool quoted = false;
+    };
+    std::vector<PathToken> tokens;
+    std::size_t position = 0;
+    while (position < input.size()) {
+        while (position < input.size() && std::isspace(static_cast<unsigned char>(input[position]))) ++position;
+        if (position >= input.size()) break;
+        PathToken token;
+        token.start = position;
+        while (position < input.size() && !std::isspace(static_cast<unsigned char>(input[position]))) {
+            if (input[position] == '"' || input[position] == '\'') {
+                token.quoted = true;
+                const char quote = input[position++];
+                while (position < input.size() && input[position] != quote) token.value.push_back(input[position++]);
+                if (position < input.size() && input[position] == quote) ++position;
+            } else {
+                token.value.push_back(input[position++]);
+            }
+        }
+        token.end = position;
+        if (!token.value.empty()) tokens.push_back(std::move(token));
+    }
+    if (tokens.empty()) return input;
+    auto exists_as_path = [&](const std::string& value) -> bool {
+        if (value.empty() || value == "." || value == "..") return false;
+        std::error_code error;
+        fs::path candidate = fs::path(wide_from_utf8(value));
+        if (candidate.is_relative()) candidate = workspace.primary_root().path / candidate;
+        candidate = normalized_path(candidate);
+        return fs::exists(candidate, error);
+    };
+    auto looks_like_path = [](const std::string& value, bool quoted) -> bool {
+        if (quoted) return true;
+        if (value.find('\\') != std::string::npos || value.find('/') != std::string::npos) return true;
+        if (value.size() >= 2 && std::isalpha(static_cast<unsigned char>(value[0])) && value[1] == ':') return true;
+        if (value.starts_with(".") || value.starts_with("~")) return true;
+        return value.find('.') != std::string::npos;
+    };
+    auto mention = [](const std::string& value) { return "@\"" + value + "\""; };
+    bool all_paths = true;
+    for (const PathToken& token : tokens) {
+        if (token.value.starts_with("@") || !looks_like_path(token.value, token.quoted) || !exists_as_path(token.value)) {
+            all_paths = false;
+            break;
+        }
+    }
+    if (all_paths) {
+        std::string replaced;
+        for (const PathToken& token : tokens) {
+            if (!replaced.empty()) replaced.push_back(' ');
+            replaced += mention(token.value);
+        }
+        return replaced;
+    }
+    // 混合在普通文字里的拖入路径：只替换带引号、绝对路径或显式相对路径，且必须真实存在。
+    std::string replaced;
+    std::size_t copied = 0;
+    bool changed = false;
+    for (const PathToken& token : tokens) {
+        if (token.value.starts_with("@") || !exists_as_path(token.value)) continue;
+        const bool absolute = (token.value.size() >= 3 && std::isalpha(static_cast<unsigned char>(token.value[0])) && token.value[1] == ':' &&
+                               (token.value[2] == '\\' || token.value[2] == '/')) || token.value.starts_with("\\\\");
+        const bool relative_explicit = token.value.starts_with("./") || token.value.starts_with(".\\") ||
+                                       token.value.starts_with("../") || token.value.starts_with("..\\");
+        if (!(token.quoted || absolute || relative_explicit)) continue;
+        replaced.append(input, copied, token.start - copied);
+        replaced += mention(token.value);
+        copied = token.end;
+        changed = true;
+    }
+    if (!changed) return input;
+    replaced.append(input, copied, input.size() - copied);
+    return replaced;
 }
 
 // 把一条记忆追加到项目上下文文件（CMDAGENT.md / AGENTS.md）的“用户记忆”小节。
@@ -2351,6 +2483,218 @@ void print_provider_panel(AppConfig& config) {
     print_provider_panel_text(config);
 }
 
+// 设置菜单：↑/↓ 选择行，←/→ 调整值/切换分类，Enter 切换，修改后立即保存。
+void run_settings_menu(AppConfig& config, PermissionManager& permissions, std::string& session_reasoning_effort, bool& show_reasoning) {
+    const std::vector<std::string> efforts = {"auto", "minimal", "low", "medium", "high", "xhigh", "max"};
+    if (!stdin_is_console() || !stdout_is_console() || !g_vt_enabled) {
+        out_line(bold("当前设置"));
+        out_line("偏好设置：思考过程显示 " + std::string(show_reasoning ? "on" : "off") + " · 辅助命令新窗口 " + (config.ui.command_window ? "on" : "off") +
+                 " · 自动保存会话 " + (config.session.persist ? "on" : "off") + " · 默认 Shell " + config.commands.default_shell);
+        out_line("模型运行设置：" + config.active_model_label() + " · 思考强度 " + reasoning_status_text(config, session_reasoning_effort) +
+                 " · 权限模式 " + permission_mode_name(permissions.mode()));
+        out_line(dim("当前环境不支持交互菜单；可在交互终端运行 /settings，或用 /reasoning、/mode、/effort、/model、/provider 等命令修改。"));
+        return;
+    }
+    std::size_t tab = 0;
+    int selected = 0; // 0 = 分类行，1..N = 当前分类的设置项
+    int drawn_lines = 0;
+    std::string status = "修改后立即保存到配置文件";
+    const std::size_t item_count = 6;
+    auto cycle_index = [](int current, int delta, std::size_t size) -> std::size_t {
+        if (size == 0) return 0;
+        if (current < 0) current = 0;
+        int next = (current + delta) % static_cast<int>(size);
+        if (next < 0) next += static_cast<int>(size);
+        return static_cast<std::size_t>(next);
+    };
+    auto save_status = [&]() {
+        const bool saved = config.persist();
+        status = saved ? "已保存到配置文件" : "保存失败，本次运行内仍生效";
+    };
+    auto provider_models = [&]() -> std::vector<std::string> {
+        std::vector<std::string> result;
+        const ProviderConfig* provider = config.find_provider(config.api.provider);
+        if (!provider) return result;
+        if (!trim(config.api.model).empty()) result.push_back(config.api.model);
+        for (const std::string& model : provider->models) {
+            bool seen = false;
+            for (const std::string& existing : result) if (iequals(existing, model)) { seen = true; break; }
+            if (!seen) result.push_back(model);
+        }
+        return result;
+    };
+    auto rows = [&]() -> std::vector<std::pair<std::string, std::string>> {
+        std::vector<std::pair<std::string, std::string>> result;
+        if (tab == 0) {
+            result.push_back({"显示模型思考过程", show_reasoning ? "on（展示）" : "off（不展示）"});
+            result.push_back({"辅助命令在新窗口打开", config.ui.command_window ? "开" : "关"});
+            result.push_back({"自动保存会话", config.session.persist ? "开" : "关"});
+            result.push_back({"默认终端 Shell", config.commands.default_shell});
+        } else {
+            const std::string model_value = config.active_model_label().empty() ? "(未指定)" : config.active_model_label();
+            result.push_back({"当前供应商", "[" + config.api.provider + "]"});
+            result.push_back({"当前模型", model_value});
+            result.push_back({"本对话思考强度", reasoning_status_text(config, session_reasoning_effort)});
+            result.push_back({"权限模式", std::string(permission_mode_name(permissions.mode())) + "（" + permission_mode_label(permissions.mode()) + "）"});
+            const ProviderConfig* provider = config.find_provider(config.api.provider);
+            const int max_tokens = provider ? provider->max_tokens : config.api.max_tokens;
+            const int timeout = provider ? provider->timeout : config.api.timeout;
+            result.push_back({"最大输出 Token", std::to_string(max_tokens)});
+            result.push_back({"请求超时（秒）", std::to_string(timeout)});
+        }
+        return result;
+    };
+    auto adjust = [&](std::size_t item, int delta) {
+        if (tab == 0) {
+            if (item == 0) {
+                show_reasoning = !show_reasoning;
+                config.ui.show_reasoning = show_reasoning;
+                save_status();
+            } else if (item == 1) {
+                config.ui.command_window = !config.ui.command_window;
+                save_status();
+            } else if (item == 2) {
+                config.session.persist = !config.session.persist;
+                save_status();
+            } else if (item == 3) {
+                std::vector<std::string> shells = config.commands.allowed_shells;
+                if (shells.empty()) shells = {"cmd", "powershell"};
+                int current = 0;
+                for (std::size_t i = 0; i < shells.size(); ++i) if (iequals(shells[i], config.commands.default_shell)) { current = static_cast<int>(i); break; }
+                config.commands.default_shell = lower_ascii(shells[cycle_index(current, delta, shells.size())]);
+                save_status();
+            }
+            return;
+        }
+        if (item == 0) {
+            if (config.providers.empty()) return;
+            int current = 0;
+            for (std::size_t i = 0; i < config.providers.size(); ++i) {
+                if (iequals(config.providers[i].name, config.api.provider)) { current = static_cast<int>(i); break; }
+            }
+            const std::size_t next = cycle_index(current, delta, config.providers.size());
+            try {
+                config.switch_provider(config.providers[next].name);
+                cmdagent::sync_reasoning_effort(config, session_reasoning_effort);
+                save_status();
+            } catch (const std::exception& error) { status = std::string("切换供应商失败：") + error.what(); }
+        } else if (item == 1) {
+            ProviderConfig* provider = config.find_provider(config.api.provider);
+            if (!provider) return;
+            const std::vector<std::string> models = provider_models();
+            if (models.empty()) { status = "该供应商尚未配置预置模型，请用 /model 指定模型"; return; }
+            int current = 0;
+            for (std::size_t i = 0; i < models.size(); ++i) if (iequals(models[i], config.api.model)) { current = static_cast<int>(i); break; }
+            const std::string& chosen = models[cycle_index(current, delta, models.size())];
+            try {
+                config.select_model(provider->name, chosen);
+                cmdagent::sync_reasoning_effort(config, session_reasoning_effort);
+                save_status();
+            } catch (const std::exception& error) { status = std::string("切换模型失败：") + error.what(); }
+        } else if (item == 2) {
+            const std::string current = trim(session_reasoning_effort).empty() ? std::string("auto") : lower_ascii(trim(session_reasoning_effort));
+            int index = 0;
+            for (std::size_t i = 0; i < efforts.size(); ++i) if (efforts[i] == current) { index = static_cast<int>(i); break; }
+            const std::string& chosen = efforts[cycle_index(index, delta, efforts.size())];
+            session_reasoning_effort = chosen == "auto" ? std::string() : chosen;
+            cmdagent::sync_reasoning_effort(config, session_reasoning_effort);
+            status = "本对话思考强度已更新（随会话保存）";
+        } else if (item == 3) {
+            const std::vector<PermissionMode> modes = {PermissionMode::Ask, PermissionMode::Smart, PermissionMode::Full};
+            int current = 0;
+            for (std::size_t i = 0; i < modes.size(); ++i) if (modes[i] == permissions.mode()) { current = static_cast<int>(i); break; }
+            const PermissionMode chosen = modes[cycle_index(current, delta, modes.size())];
+            permissions.set_mode(chosen);
+            config.permissions.mode = chosen;
+            save_status();
+        } else if (item == 4) {
+            ProviderConfig* provider = config.find_provider(config.api.provider);
+            if (!provider) return;
+            std::vector<int> choices = {2048, 4096, 8192, 16384, 32768};
+            const int current_value = provider->max_tokens;
+            if (std::find(choices.begin(), choices.end(), current_value) == choices.end()) {
+                choices.push_back(current_value);
+                std::sort(choices.begin(), choices.end());
+            }
+            int current = 0;
+            for (std::size_t i = 0; i < choices.size(); ++i) if (choices[i] == current_value) { current = static_cast<int>(i); break; }
+            provider->max_tokens = choices[cycle_index(current, delta, choices.size())];
+            config.api.max_tokens = provider->max_tokens;
+            save_status();
+        } else if (item == 5) {
+            ProviderConfig* provider = config.find_provider(config.api.provider);
+            if (!provider) return;
+            std::vector<int> choices = {30, 60, 120, 300};
+            const int current_value = provider->timeout;
+            if (std::find(choices.begin(), choices.end(), current_value) == choices.end()) {
+                choices.push_back(current_value);
+                std::sort(choices.begin(), choices.end());
+            }
+            int current = 0;
+            for (std::size_t i = 0; i < choices.size(); ++i) if (choices[i] == current_value) { current = static_cast<int>(i); break; }
+            provider->timeout = choices[cycle_index(current, delta, choices.size())];
+            config.api.timeout = provider->timeout;
+            save_status();
+        }
+    };
+    {
+        ScopedRawConsoleInput raw(true);
+        auto draw = [&]() {
+            const std::vector<std::pair<std::string, std::string>> items = rows();
+            std::vector<std::string> lines;
+            lines.push_back(bold("CMDAgent 设置") + dim("   ↑/↓ 选择 · ←/→ 修改 · Enter 切换 · q 退出"));
+            std::string category = tab == 0 ? " 分类：[偏好设置]    模型运行设置" : " 分类： 偏好设置    [模型运行设置]";
+            category = fit_display_cells(category, 74);
+            if (selected == 0) lines.push_back(red_highlight(" ▶ " + pad_display_cells(category, 74)));
+            else lines.push_back("   " + category);
+            for (std::size_t i = 0; i < item_count; ++i) {
+                std::string row;
+                if (i < items.size()) row = " " + items[i].first + "：" + items[i].second;
+                row = fit_display_cells(row, 74);
+                if (selected == static_cast<int>(i + 1)) lines.push_back(red_highlight(" ▶ " + pad_display_cells(row, 74)));
+                else lines.push_back("   " + row);
+            }
+            lines.push_back(dim(" 状态：") + status);
+            if (drawn_lines > 0) out("\x1b[" + std::to_string(drawn_lines) + "A");
+            for (const std::string& line : lines) out("\r\x1b[2K" + line + "\n");
+            drawn_lines = static_cast<int>(lines.size());
+        };
+        draw();
+        while (true) {
+            const wint_t ch = _getwch();
+            bool redraw = false;
+            if (ch == 0 || ch == 0xE0) {
+                const wint_t code = _getwch();
+                const int max_selection = tab == 0 ? 4 : 6;
+                if (code == 72 || code == 141) { // Up
+                    selected = (selected + max_selection) % (max_selection + 1);
+                    redraw = true;
+                } else if (code == 80 || code == 145) { // Down
+                    selected = (selected + 1) % (max_selection + 1);
+                    redraw = true;
+                } else if (code == 75) { // Left
+                    if (selected == 0) { tab = (tab + 1) % 2; selected = 0; status = "已切换分类"; }
+                    else adjust(static_cast<std::size_t>(selected - 1), -1);
+                    redraw = true;
+                } else if (code == 77) { // Right
+                    if (selected == 0) { tab = (tab + 1) % 2; selected = 0; status = "已切换分类"; }
+                    else adjust(static_cast<std::size_t>(selected - 1), 1);
+                    redraw = true;
+                }
+            } else if (ch == 13 || ch == '\r' || ch == '\n' || ch == ' ') {
+                if (selected == 0) { tab = (tab + 1) % 2; selected = 0; status = "已切换分类"; }
+                else adjust(static_cast<std::size_t>(selected - 1), 1);
+                redraw = true;
+            } else if (ch == 3 || ch == 27 || ch == 'q' || ch == 'Q') {
+                break;
+            }
+            if (redraw) draw();
+        }
+    }
+    out("\n");
+    out_line(green("✓ ") + "设置菜单已关闭" + dim(" · 配置文件：" + path_text(config.path)));
+}
+
 const char* repl_help() {
     return "可用命令：\n"
            "  /help                        显示帮助（在新窗口打开）\n"
@@ -2360,11 +2704,13 @@ const char* repl_help() {
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
            "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；无参数面板支持 ↑/↓ 选择、Enter 编辑；add 新增、edit 编辑、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
+           "  /settings | /prefs           打开设置菜单：↑/↓ 选择；在“分类”行左右切换“偏好设置/模型运行设置”，在设置项上左右修改\n"
            "  /effort [强度|auto]          查看或设置本对话思考强度（同消息末尾 -强度；auto 恢复模型默认）\n"
            "  /dealful <模型> <强度|auto>  调整某模型的默认思考强度（别名 /default；按供应商独立保存，例：/dealful [deepseek] deepseek-reasoner high）\n"
            "  /reasoning [on|off]          查看或切换思考过程（CoT）是否展示，并写入配置（思考强度用 /effort 或 /dealful）\n"
            "  /permissions [操作]          查看权限规则；clear-session / clear-always / remove <序号>\n"
            "  /add-dir <目录>              把目录加入当前对话的授权工作区（读写，随会话保存）\n"
+           "  拖入文件                     直接把文件/文件夹拖进终端，自动变成 @\"路径\" 引用并随消息发送\n"
            "  /sessions                    列出已保存的会话（在新窗口打开）\n"
            "  /resume <编号|ID>            清屏并载入已保存的会话，回放完整聊天记录后继续\n"
            "  /new | /clear                清屏并开始新会话\n"
@@ -2382,7 +2728,7 @@ const char* repl_help() {
            "  /skill remove <名称>         删除用户 Skill\n"
            "  /skill path                  查看用户 Skill 目录（Data\\skills）\n"
            "  /role [名称|add|remove|reload] 查看/切换角色；add 新建角色、remove 删除、reload 刷新（system.md 进系统提示，tone.md 随用户消息发送）\n"
-           "  /prompt [reload]             查看/重新加载可编辑提示词目录 Promot（system.md 等）\n"
+           "  /prompt [reload]             查看/重新加载可编辑提示词目录 Prompt（system.md 等）\n"
            "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（stdio 或 HTTP/HTTPS 流式；/mcp help 查看详情）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
            "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
@@ -2404,7 +2750,7 @@ const char* repl_help() {
 }
 
 const char* usage_text() {
-    return "CMDAgent Native 0.4.2 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
+    return "CMDAgent Native 0.4.3 — 原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）\n\n"
            "用法：\n"
            "  CMDAgent [选项]                    启动交互式会话\n"
            "  CMDAgent run <任务...> [选项]      执行单个任务后退出\n"
@@ -3329,6 +3675,12 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             return true;
         }
+        if (command == "/settings" || command == "/prefs") {
+            run_settings_menu(config, permissions, session_reasoning_effort, renderer.show_reasoning);
+            cmdagent::sync_reasoning_effort(config, session_reasoning_effort);
+            agent.refresh_system_prompt();
+            return true;
+        }
         if (command == "/resume") {
             if (argument.empty()) { out_line("用法：/resume <编号|会话ID>；先输入 /sessions 查看列表。"); return true; }
             const auto info = store.find(argument);
@@ -3769,7 +4121,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     const bool active = role.is_default ? config.roles.active.empty() : iequals(role.name, config.roles.active);
                     std::string row = (active ? green("● ") : dim("○ ")) + (active ? bold(role.name) : role.name);
                     if (role.is_default) {
-                        row += dim("  使用 Promot\\system.md，无附加语气");
+                        row += dim("  使用 Prompt\\system.md，无附加语气");
                     } else {
                         if (role.builtin) row += dim("  [内置]");
                         row += dim("  系统提示词 ") + (role.has_system ? green("✓") : dim("—")) +
@@ -3841,7 +4193,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
             ensure_prompt_files();
             if (iequals(argument, "reload")) {
                 agent.refresh_system_prompt();
-                out_line(green("✓ ") + "已重新读取系统提示词（Promot\\system.md）。");
+                out_line(green("✓ ") + "已重新读取系统提示词（Prompt\\system.md）。");
                 return true;
             }
             out_line(bold("提示词目录：") + path_text(app_prompts_directory()));
@@ -4338,6 +4690,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 user_input = trailing_effort.prompt;
                 if (trim(user_input).empty()) continue;
             }
+            user_input = auto_attach_dropped_paths(workspace, user_input);
             const MentionExpansion mention = expand_file_mentions(workspace, user_input, static_cast<std::size_t>(std::max(1, config.context.max_file_chars)));
             if (!mention.attached.empty()) {
                 std::string joined;
@@ -4455,7 +4808,8 @@ int run_task_command(AppConfig& config, const Options& options) {
     if (trim(config.api.model).empty()) {
         throw ConfigError("当前供应商 [" + config.api.provider + "] 尚未指定模型，请先指定模型（例如 --model <模型> 或在交互会话中用 /models、/model 选择）。");
     }
-    const MentionExpansion mention = expand_file_mentions(workspace, task, static_cast<std::size_t>(config.context.max_file_chars > 0 ? config.context.max_file_chars : 8000));
+    const std::string attached_task = auto_attach_dropped_paths(workspace, task);
+    const MentionExpansion mention = expand_file_mentions(workspace, attached_task, static_cast<std::size_t>(config.context.max_file_chars > 0 ? config.context.max_file_chars : 8000));
     if (!mention.attached.empty()) {
         std::string joined;
         for (const std::string& name : mention.attached) { if (!joined.empty()) joined += "、"; joined += name; }
@@ -4621,6 +4975,83 @@ bool ensure_eula_accepted(bool accept_flag) {
 
 } // namespace
 
+ReplInputLayout layout_repl_input(const std::string& prompt, const std::wstring& buffer, std::size_t cursor, int width) {
+    if (width < 10) width = 80;
+    const std::wstring prompt_wide = wide_from_utf8(prompt);
+    std::wstring rendered_wide;
+    rendered_wide.reserve(prompt_wide.size() + buffer.size() + 32);
+    int row = 0;
+    int row_cells = 0;
+    int escape_state = 0; // 1=刚读到 ESC；2=正在 CSI 序列中
+    auto append_prompt = [&](wchar_t wc) {
+        if (escape_state == 1) {
+            rendered_wide.push_back(wc);
+            escape_state = (wc == L'[') ? 2 : 0;
+            return;
+        }
+        if (escape_state == 2) {
+            rendered_wide.push_back(wc);
+            if (wc >= L'@' && wc <= L'~') escape_state = 0;
+            return;
+        }
+        if (wc == 27) { rendered_wide.push_back(wc); escape_state = 1; return; }
+        const int cells = wchar_display_cells(wc);
+        if (cells > 0 && row_cells + cells > width && row_cells > 0) {
+            rendered_wide += L"\r\n";
+            ++row;
+            row_cells = 0;
+        }
+        rendered_wide.push_back(wc);
+        row_cells += std::max(0, cells);
+    };
+    for (wchar_t wc : prompt_wide) append_prompt(wc);
+    int cursor_row = row;
+    int cursor_col = row_cells;
+    bool trailing_newline = false;
+    for (std::size_t index = 0; index < buffer.size();) {
+        const wchar_t wc = buffer[index];
+        const bool surrogate_pair = wc >= 0xD800 && wc <= 0xDBFF && index + 1 < buffer.size() &&
+                                    buffer[index + 1] >= 0xDC00 && buffer[index + 1] <= 0xDFFF;
+        const std::size_t units = surrogate_pair ? 2 : 1;
+        const int cells = wc == L'\t' ? 4 : (surrogate_pair ? 2 : wchar_display_cells(wc));
+        if (index == cursor) {
+            if (row_cells >= width) { cursor_row = row + 1; cursor_col = 0; }
+            else { cursor_row = row; cursor_col = row_cells; }
+        }
+        if (wc == L'\t') {
+            for (int k = 0; k < 4; ++k) {
+                if (row_cells + 1 > width && row_cells > 0) { rendered_wide += L"\r\n"; ++row; row_cells = 0; }
+                rendered_wide.push_back(L' ');
+                ++row_cells;
+            }
+            ++index;
+            continue;
+        }
+        if (cells > 0 && row_cells + cells > width && row_cells > 0) {
+            rendered_wide += L"\r\n";
+            ++row;
+            row_cells = 0;
+        }
+        rendered_wide.append(buffer, index, units);
+        row_cells += std::max(0, cells);
+        index += units;
+    }
+    if (cursor >= buffer.size()) {
+        if (row_cells >= width) {
+            rendered_wide += L"\r\n";
+            ++row;
+            row_cells = 0;
+            cursor_row = row;
+            cursor_col = 0;
+            trailing_newline = true;
+        } else {
+            cursor_row = row;
+            cursor_col = row_cells;
+        }
+    }
+    return ReplInputLayout{utf8_from_wide(rendered_wide), cursor_row, cursor_col, row, trailing_newline};
+}
+
 int run_cli(const std::vector<std::string>& arguments) {
     const Options options = parse_options(arguments);
     if (options.version) {
@@ -4643,7 +5074,7 @@ int run_cli(const std::vector<std::string>& arguments) {
         }
     }
     {
-        // 用户数据在 Data、临时文件在 Temp、提示词在 Promot：启动时确保目录与默认模板就绪。
+        // 用户数据在 Data、临时文件在 Temp、提示词在 Prompt：启动时确保目录与默认模板就绪。
         std::error_code temp_error;
         fs::create_directories(app_temp_directory(), temp_error);
         temp_error.clear();

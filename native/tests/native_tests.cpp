@@ -151,6 +151,9 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     config.ui.show_reasoning = false;
     config.ui.command_window = false;
     config.roles.active = "code-reviewer";
+    config.permissions.mode = PermissionMode::Smart;
+    config.commands.default_shell = "powershell";
+    config.session.persist = false;
     check(config.persist(), "persist 写盘成功");
     AppConfig reloaded = load_config(config.path);
     check(reloaded.api.model == "vendor/model-a" && reloaded.api.recent_models.size() == 3 &&
@@ -162,6 +165,8 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
     check(!reloaded.ui.command_window, "新窗口面板开关持久化");
     check(reloaded.roles.active == "code-reviewer", "当前角色持久化");
+    check(reloaded.permissions.mode == PermissionMode::Smart && reloaded.commands.default_shell == "powershell" && !reloaded.session.persist,
+          "偏好与模型运行设置（权限模式、默认 Shell、自动保存会话）持久化");
 
     json legacy = default_config_data(workspace, workspace / L"skills");
     legacy.erase("permissions");
@@ -1080,9 +1085,9 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
     const ModelSelection by_colon = config.parse_model_selection("local: qwen2.5");
     check(by_colon.provider == "local" && by_colon.model == "qwen2.5", "模型解析支持 供应商:模型名");
     const ModelSelection bare_unique = config.parse_model_selection("deepseek-chat");
-    check(bare_unique.provider == "deepseek" && bare_unique.model == "deepseek-chat", "裸模型名匹配其他供应商预置模型（唯一命中）");
+    check(bare_unique.provider == "openai" && bare_unique.model == "deepseek-chat", "裸模型名不自动改归其他供应商，始终归当前供应商");
     const ModelSelection bare_current = config.parse_model_selection("gpt-4o");
-    check(bare_current.provider == "openai" && bare_current.model == "gpt-4o", "裸模型名优先匹配当前供应商预置模型");
+    check(bare_current.provider == "openai" && bare_current.model == "gpt-4o", "裸模型名匹配当前供应商预置模型");
     const ModelSelection bare_fallback = config.parse_model_selection("brand-new-model");
     check(bare_fallback.provider == "openai" && bare_fallback.model == "brand-new-model", "未知裸模型名归入当前供应商");
     check(throws_config_error([&]() { config.parse_model_selection("[missing] foo"); }) &&
@@ -1099,8 +1104,8 @@ void test_multi_provider(const fs::path& base, const fs::path& workspace) {
           "select_model 以 [供应商] 模型 格式写入最近模型并去重");
 
     config.set_model("qwen2.5");
-    check(config.api.provider == "local" && config.api.model == "qwen2.5" && config.api.base_url == "http://127.0.0.1:11434/v1" && config.api.api_key.empty(),
-          "set_model 裸模型名自动切换到唯一匹配的供应商");
+    check(config.api.provider == "deepseek" && config.api.model == "qwen2.5" && config.api.base_url == "https://api.deepseek.com/v1",
+          "set_model 裸模型名不擅自切换供应商（仍在当前供应商上生效）");
     config.set_model("[openai] gpt-4o");
     check(config.api.provider == "openai" && config.api.model == "gpt-4o", "set_model 支持 [供应商] 模型名");
     config.set_model("deepseek:deepseek-reasoner");
@@ -2020,6 +2025,21 @@ void test_agent_question_and_download(const fs::path& base, const fs::path& work
             LocalHttpServer::send_response(socket, 302, "", "", {{"Location", "/bin/payload.bin"}});
         } else if (request.target == "/bin/payload.bin") {
             LocalHttpServer::send_response(socket, 200, "application/octet-stream", binary_payload);
+        } else if (request.target == "/redirect-page") {
+            LocalHttpServer::send_response(socket, 302, "", "", {{"Location", "/page.html"}});
+        } else if (request.target == "/page.html") {
+            LocalHttpServer::send_response(socket, 200, "text/html; charset=utf-8",
+                "<!doctype html><html><head><title>测试页面</title><script>bad()</script></head>"
+                "<body><h1>标题</h1><p>正文 &amp; 内容</p></body></html>");
+        } else if (request.target == "/gbk.html") {
+            std::string gbk = "<html><head><meta charset=\"gbk\"></head><body><p>";
+            gbk += "\xD6\xD0\xCE\xC4";
+            gbk += "</p></body></html>";
+            LocalHttpServer::send_response(socket, 200, "text/html", gbk);
+        } else if (request.target == "/json") {
+            LocalHttpServer::send_response(socket, 200, "application/json", "{\"a\":1}");
+        } else if (request.target == "/long") {
+            LocalHttpServer::send_response(socket, 200, "text/plain; charset=utf-8", std::string(500, 'A'));
         } else {
             LocalHttpServer::send_response(socket, 404, "text/plain", "not found");
         }
@@ -2040,6 +2060,30 @@ void test_agent_question_and_download(const fs::path& base, const fs::path& work
     result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/bin/payload.bin"}}));
     check(result.value("ok", false) && fs::is_regular_file(workspace / L"payload.bin") && hits.load() == hits_before + 2,
           "download_file 省略 path 时按 URL 文件名保存到主工作区根目录");
+
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", "ftp://example.com/a"}}));
+    check(result.contains("error") && result.value("type", "") == "tool_error", "web_fetch 拒绝非 http(s) URL");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/redirect-page"}}));
+    check(result.value("ok", false) && result.value("final_url", "") == server.origin() + "/page.html" && result.value("redirects", 0) == 1,
+          "web_fetch 跟随重定向并返回最终地址");
+    check(result.value("title", "") == "测试页面" && result.value("content", "").find("正文 & 内容") != std::string::npos &&
+          result.value("content", "").find("bad()") == std::string::npos && result.value("content", "").find("标题") != std::string::npos,
+          "web_fetch 提取 HTML 标题与正文并移除 script");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/gbk.html"}}));
+    check(result.value("ok", false) && result.value("content", "").find("中文") != std::string::npos,
+          "web_fetch 按 meta charset=gbk 解码中文页面");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/json"}, {"raw", true}}));
+    check(result.value("ok", false) && result.value("content", "") == "{\"a\":1}" && result.value("content_type", "") == "application/json",
+          "web_fetch raw=true 返回 JSON 原文");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/bin/payload.bin"}}));
+    check(result.contains("error") && result.value("type", "") == "tool_error" && result.value("error", "").find("Content-Type") != std::string::npos,
+          "web_fetch 拒绝二进制 Content-Type 并提示改用 download_file");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/long"}, {"max_chars", 200}}));
+    check(result.value("ok", false) && result.value("truncated", false) && result.value("content", "").size() == 200,
+          "web_fetch 按 max_chars 截断并标记 truncated");
+    result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/missing"}}));
+    check(result.contains("error") && result.value("type", "") == "tool_error" && result.value("error", "").find("404") != std::string::npos,
+          "web_fetch 对非 2xx 返回错误");
     server.stop();
 }
 
@@ -2104,6 +2148,35 @@ void test_bootstrap_window_launch() {
     const std::wstring fallback = build_windows_terminal_command_line(L"wt.exe", L"pwsh.exe", L"a b\\CMDAgent.exe", L"a b\\cfg.json", L"a b", L"a b");
     check(fallback.find(L"\"wt.exe\" -w new new-tab --title CMDAgent \"pwsh.exe\" -NoLogo -NoExit -EncodedCommand ") == 0,
           "Windows Terminal 命令也兼容 pwsh 与空格路径");
+}
+
+void test_repl_input_layout() {
+    const std::wstring ascii(90, L'a');
+    const ReplInputLayout ascii_layout = layout_repl_input("> ", ascii, ascii.size(), 20);
+    std::size_t wraps = 0;
+    for (std::size_t pos = 0; (pos = ascii_layout.text.find("\r\n", pos)) != std::string::npos; ++pos) ++wraps;
+    check(wraps == 4 && ascii_layout.end_row == 4 && ascii_layout.cursor_row == 4 && ascii_layout.cursor_col == 12,
+          "输入行超过终端宽度时按行宽显式换行并定位光标到末尾");
+    check(ascii_layout.text.find("> ") == 0 && ascii_layout.text.find("\r\n") == 20,
+          "首行恰好占满终端宽度后再换行（不会每输入一字就多出一行）");
+    const ReplInputLayout middle = layout_repl_input("> ", ascii, 5, 20);
+    check(middle.cursor_row == 0 && middle.cursor_col == 7 && middle.end_row == 4,
+          "输入行超宽后中间光标位置仍正确");
+    const std::wstring cjk = L"中中文测试输入换行处理"; // 11 个汉字，每个显示宽度 2
+    const ReplInputLayout cjk_layout = layout_repl_input("> ", cjk, cjk.size(), 10);
+    std::size_t cjk_wraps = 0;
+    for (std::size_t pos = 0; (pos = cjk_layout.text.find("\r\n", pos)) != std::string::npos; ++pos) ++cjk_wraps;
+    check(cjk_wraps == 2 && cjk_layout.end_row == 2 && cjk_layout.cursor_row == 2 && cjk_layout.cursor_col == 4,
+          "中文双宽字符按显示宽度换行且不拆分字符");
+    const std::string ansi_prompt = "\x1b[36m> \x1b[0m";
+    const std::wstring seventeen(17, L'b');
+    const ReplInputLayout ansi_layout = layout_repl_input(ansi_prompt, seventeen, seventeen.size(), 10);
+    check(ansi_layout.end_row == 1 && ansi_layout.cursor_row == 1 && ansi_layout.cursor_col == 9 && ansi_layout.text.starts_with(ansi_prompt),
+          "ANSI 颜色提示词不计入显示宽度");
+    const std::wstring exact(8, L'c');
+    const ReplInputLayout exact_layout = layout_repl_input("> ", exact, exact.size(), 10);
+    check(exact_layout.end_row == 1 && exact_layout.cursor_row == 1 && exact_layout.cursor_col == 0 && exact_layout.text.ends_with("\r\n"),
+          "输入恰好填满整行时光标移到下一行行首");
 }
 
 } // namespace
@@ -2189,6 +2262,9 @@ int main() {
     });
     cmdagent::run_test("bootstrap window launch", [&] {
         cmdagent::test_bootstrap_window_launch();
+    });
+    cmdagent::run_test("repl input layout", [&] {
+        cmdagent::test_repl_input_layout();
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

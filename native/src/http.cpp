@@ -305,6 +305,10 @@ HttpResult http_request(const HttpRequestOptions& options) {
         result.error = windows_last_error("无法设置 HTTP 请求上下文");
         return result;
     }
+    if (!options.follow_redirects) {
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(op->request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+    }
 
     std::string header_text;
     bool has_accept_encoding = false;

@@ -1,6 +1,6 @@
-# CMDAgent Native 0.4.2 完整 QA 测试文档
+# CMDAgent Native 0.4.3 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.4.2`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
+- 被测版本：`CMDAgent Native 0.4.3`（发布文件：`native\bin\CMDAgent.exe`，32 位 x86）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-27
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -19,8 +19,8 @@
 | PowerShell | Windows PowerShell 5.1（Windows 10 自带） | 用于 `powershell` shell 模式的命令执行；没有 PowerShell 时 `cmd` 模式仍可用，但依赖 PowerShell 的用例不适用 |
 | Python | 随包 `Python\`（3.15.3 32 位，约 53 MB） | **无需系统安装 Python**；只拷贝 exe 而不带 `Python\` 时程序仍可对话/执行 cmd，但 Python 能力与 `doctor` 会提示缺失 |
 | Node.js | 非必需 | 仅在添加基于 `npx` 的 stdio MCP 服务时需要，由用户自行安装；HTTP MCP 与内置 Python 均不依赖 Node.js |
-| 磁盘 | 约 70 MB 以上可用空间 | exe 约 2.8 MB + Python 约 53 MB + Data/Temp/Promot 增长（会话、历史、Skill） |
-| 目录权限 | `CMDAgent.exe` 所在目录可写（或通过 `CMDAGENT_HOME` 指向可写目录） | `Data`、`Temp`、`Promot` 需要可写；工作区目录需要读写权限 |
+| 磁盘 | 约 70 MB 以上可用空间 | exe 约 2.8 MB + Python 约 53 MB + Data/Temp/Prompt 增长（会话、历史、Skill） |
+| 目录权限 | `CMDAgent.exe` 所在目录可写（或通过 `CMDAGENT_HOME` 指向可写目录） | `Data`、`Temp`、`Prompt` 需要可写；工作区目录需要读写权限 |
 | 网络 | 能访问模型 API 与 MCP 服务 URL | 系统时间/根证书异常、代理或 TLS 拦截会导致 HTTPS 失败；程序不会跳过证书校验；离线可启动但不能请求模型 |
 | 硬件 / 内存 | 能运行 Windows 10 的机器即可；建议 4 GB 及以上内存 | 32 位进程存在地址空间上限，处理超大文件、超长上下文或超大命令输出时可能受限 |
 | 显示 / 编码 | 建议终端窗口宽度 ≥ 80 列；UTF-8 输入法正常 | 中文、路径含空格可用；控制台代码页由程序切换为 UTF-8；极窄窗口或超长单行可能影响输入行重绘 |
@@ -40,7 +40,7 @@ native\bin\
   Python\python.exe     内置 Python 3.15.3
   Data\                 用户数据：native-config.json、sessions\、skills\、history.txt、eula.json
   Temp\                 运行期临时文件
-  Promot\               可编辑提示词：system.md、smart_approval.md、compact.md
+  Prompt\               可编辑提示词：system.md、smart_approval.md、compact.md
 native\qa\
   mock_server.py        本地模拟模型 API + Streamable HTTP MCP 服务
   mock_mcp_stdio.py     本地 stdio MCP 模拟服务
@@ -56,7 +56,7 @@ $env:CMDAGENT_HOME = "G:\2026-12-25-15-16-47\native\qa-test-home"
 ```
 
 说明：
-- `CMDAGENT_HOME` 只改变 `Data`、`Temp`、`Promot` 的位置；内置 Python 仍固定从 `CMDAgent.exe` 同级的 `Python\` 查找。
+- `CMDAGENT_HOME` 只改变 `Data`、`Temp`、`Prompt` 的位置；内置 Python 仍固定从 `CMDAgent.exe` 同级的 `Python\` 查找。
 - 需要测试"全新安装"时，删除该隔离目录即可；不要直接删除真实 `native\bin\Data`，除非你确定要清空自己的数据。
 - **首次启动 EULA**：全新隔离目录第一次启动会先显示《CMDAgent 最终用户许可协议（EULA 1.0）》，交互终端需输入 `同意` 或 `AGREE` 才会继续（接受记录写入 `Data\eula.json`，之后不再询问；`/clear-data` 或删除该文件可重新测试）。
 - **非交互/自动化测试**：管道、重定向等 stdin 非控制台环境下首次运行不会等待输入，需显式追加 `--accept-eula`（表示已阅读并同意），或在交互终端先接受一次。例如：`echo "/exit" | .\native\bin\CMDAgent.exe --no-bootstrap --accept-eula`。
@@ -105,13 +105,13 @@ QA mock server 已启动：
 - 发送包含 **“cmd原生”** 的任务：模型调用 `run_command(shell="cmd")` 自动执行 `echo CMD-NATIVE-OK`，用于验证原生 CMD 自动编写并执行（预期输出 `CMD-NATIVE-OK`、退出码 0）。
 - 发送包含 **“ps原生”** 的任务：模型调用 `run_command(shell="powershell")` 自动执行 `Write-Output 'PS-NATIVE-OK'`，用于验证原生 Windows PowerShell 自动编写并执行（预期输出 `PS-NATIVE-OK`、退出码 0）。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
-- 所有 `/v1/chat/completions` 请求都会在 mock 窗口打印一行日志：`[模型] chat stream=True reasoning_effort='high' 用户消息='...'`；未发送该字段时显示 `reasoning_effort='(未发送)'`，用于核对 0.4.2 的思考强度请求负载。
+- 所有 `/v1/chat/completions` 请求都会在 mock 窗口打印一行日志：`[模型] chat stream=True reasoning_effort='high' 用户消息='...'`；未发送该字段时显示 `reasoning_effort='(未发送)'`，用于核对 0.4.2 及以后版本的思考强度请求负载。
 
 ### 2.4 测试记录模板
 
 | 用例编号 | 测试项 | 测试环境/数据 | 步骤摘要 | 实际结果 | 结论（通过/失败/阻塞） | 缺陷编号/备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.4.2 | 通过 |  |
+| 示例 | ENV-01 版本检查 | Win11 26200 / x86 | 运行 `--version` | CMDAgent Native 0.4.3 | 通过 |  |
 
 ---
 
@@ -121,7 +121,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.4.2`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
+| SMOKE-01 | 运行 `.\native\bin\CMDAgent.exe --version` | 输出 `CMDAgent Native 0.4.3`，并显示 `Copyright (c) 2026 Saradiki 版权所有 · MIT License` |
 | SMOKE-02 | 在隔离目录运行 `.\native\bin\CMDAgent.exe doctor` | 系统显示 `Windows 11 (Build 26200)` 或 `Windows 10`；显示 `32 位程序`；内置 Python 显示 `3.15.3 / 32-bit`；未配置 Key 的远程供应商跳过连通性测试且不长时间卡住 |
 | SMOKE-03 | 全新隔离目录首次启动，阅读 EULA 后输入 `同意`（随后输入 `AGREE` 同样可测）；观察欢迎横幅 | EULA 1.0 显示版权与三项声明；接受后记录 `Data\eula.json`；横幅显示“原生 Win32”“内核 原生 C++/Win32 · 直接调度 CMD / PowerShell · WinHTTP 流式直连 · 单文件轻量快速”与 `© 2026 Saradiki 版权所有 · MIT License`；`模型 [mock] mock-chat` 只显示一次供应商前缀 |
 | SMOKE-04 | 在输入行连续键入 `a`、`b`、`c` | 字符出现在同一行；每按一个字符不会换到下一行（输入行修复回归） |
@@ -145,7 +145,7 @@ QA mock server 已启动：
 | ENV-03 | 设置环境变量 `NO_COLOR=1` 或传 `--no-color` 启动 | 不出现 ANSI 转义字符（例如 `←[36m`），输出可读 |
 | ENV-04 | 在 Windows Terminal、传统 conhost、重定向输出三种环境分别启动 | 前两者彩色/纯文本回退正常；重定向（非 TTY）输出纯文本、不弹新窗口、不阻塞等待按键 |
 | ENV-05 | 把整个发布目录复制到含中文和空格的路径（如 `D:\测试 目录\CMDAgent 发布\`）后运行 `doctor` 与普通对话 | 启动正常；内置 Python、工作区、配置文件路径显示正确；中文路径不乱码 |
-| ENV-06 | 只复制 `CMDAgent.exe` 到空目录（不带 `Python\`、`Data\`、`Promot\`）运行 | 自动创建 Data/Temp/Promot；`doctor` 标出内置 Python 缺失但不崩溃；`/status` 显示 Python 未内置；cmd 模式仍可对话 |
+| ENV-06 | 只复制 `CMDAgent.exe` 到空目录（不带 `Python\`、`Data\`、`Prompt\`）运行 | 自动创建 Data/Temp/Prompt；`doctor` 标出内置 Python 缺失但不崩溃；`/status` 显示 Python 未内置；cmd 模式仍可对话 |
 | ENV-07 | 检查 exe 导入表（可选，使用 QA 工具或 PE 查看器） | 仅依赖 `KERNEL32`、`USER32`、`WINHTTP` 及系统 `api-ms-win-crt-*`；不依赖 VC++ 运行库 DLL |
 | ENV-08 | 在 Windows 10 实机或虚拟机运行 `doctor` + 冒烟测试 | 与 Windows 11 行为一致；若系统版本低于 Windows 10，`doctor` 给出“低于最低支持版本”告警 |
 | ENV-09 | 使用只读目录作为 `CMDAGENT_HOME` 启动（可选） | 无法写配置/日志时给出明确错误或提示，不静默丢失用户数据（不崩溃） |
@@ -238,14 +238,14 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| DAT-01 | 首次启动观察 `CMDAGENT_HOME` 下目录 | 自动生成 `Data\native-config.json`、`Data\sessions\`、`Data\skills\`、`Temp\`、`Promot\` 默认模板 |
+| DAT-01 | 首次启动观察 `CMDAGENT_HOME` 下目录 | 自动生成 `Data\native-config.json`、`Data\sessions\`、`Data\skills\`、`Temp\`、`Prompt\` 默认模板 |
 | DAT-02 | 进行一轮对话后退出，`/sessions` 查看；重启带 `--continue` 或 `/resume <编号>` | 会话文件保存；恢复时先清屏，再打印欢迎横幅与完整历史对话后再回到输入行 |
 | DAT-03 | `/new` 或 `/clear` | 清屏并开始新会话，历史清空；Skill、项目上下文与默认工作区保留 |
-| DAT-04 | 修改 `Promot\system.md` 加入自定义文字，执行 `/prompt reload` 后发送消息（观察请求或行为） | 新系统提示立即生效；`/prompt` 显示模板目录与说明；重启后修改不丢失 |
-| DAT-05 | 删除 `Promot\system.md` 后启动 | 自动重新生成默认模板；已有其他模板文件不被覆盖 |
+| DAT-04 | 修改 `Prompt\system.md` 加入自定义文字，执行 `/prompt reload` 后发送消息（观察请求或行为） | 新系统提示立即生效；`/prompt` 显示模板目录与说明；重启后修改不丢失 |
+| DAT-05 | 删除 `Prompt\system.md` 后启动 | 自动重新生成默认模板；已有其他模板文件不被覆盖 |
 | DAT-06 | `/history` | 显示当前会话用户消息列表，不包含内部系统提示 |
 | DAT-07 | 在隔离目录执行 `/clear-data`，在第一/二层输入 `n` 或在第三层输错短语 | 任一层未通过均不删除任何数据，提示已取消 |
-| DAT-08 | 在隔离目录执行 `/clear-data`，依次输入 `y`、`y`、`DELETE ALL USER DATA`（精确大写） | 删除并重建空的 `Data\`、`Temp\`；不删除 `Promot\`、`Python\`、可执行文件；程序立即退出，下次启动重新生成默认配置 |
+| DAT-08 | 在隔离目录执行 `/clear-data`，依次输入 `y`、`y`、`DELETE ALL USER DATA`（精确大写） | 删除并重建空的 `Data\`、`Temp\`；不删除 `Prompt\`、`Python\`、可执行文件；程序立即退出，下次启动重新生成默认配置 |
 | DAT-09 | 旧版布局（`native-config.json`、`sessions\` 直接在软件目录）首次启动新版 | 自动迁移到 `Data\`；已有同名文件不覆盖；迁移后正常使用 |
 | DAT-10 | 在 `Data` 写入大量会话/历史（可选） | `/sessions` 列表仍可用；应用退出不影响已有文件完整性 |
 
@@ -327,7 +327,7 @@ QA mock server 已启动：
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
-| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.4.2` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
+| LIC-01 | 运行 `CMDAgent.exe --version` 与 `--help` | `--version` 显示 `0.4.3` 与 `Copyright (c) 2026 Saradiki 版权所有 · MIT License`；`--help` 标题为“原生 Win32 命令行 AI Agent（直接执行 CMD / PowerShell）”，含 `--accept-eula` 选项说明与底部版权声明 |
 | LIC-02 | 检查软件目录 `LICENSE` 文件（及 `native\LICENSE`） | 包含标准 MIT License 正文与 `Copyright (c) 2026 Saradiki` |
 | LIC-03 | 在全新隔离目录首次启动，EULA 界面输入非同意内容（如 `no` 或直接回车） | 提示“未接受 EULA，已退出。”，退出码 3；不生成 `Data\eula.json`，不继续创建配置/进入会话 |
 | LIC-04 | 全新隔离目录首次启动，EULA 界面输入 `同意`（再分别用 `AGREE` 复测） | 接受成功；生成 `Data\eula.json`，含 `version: 1`、`accepted: true`、`accepted_at`、`license: "MIT"`、`copyright` 含 `Saradiki`；随后正常进入欢迎横幅 |
@@ -417,7 +417,7 @@ y
 1. 设置 `CMDAGENT_HOME` 到隔离目录并启动。
 2. 输入 `/clear-data`。
 3. 第 1 层输入 `y`，第 2 层输入 `y`，第 3 层精确输入 `DELETE ALL USER DATA`。
-4. 期望：程序提示已清空并退出；`Data`、`Temp` 目录存在且为空；`Promot`、`Python`、`CMDAgent.exe` 仍在；再次启动生成默认配置。
+4. 期望：程序提示已清空并退出；`Data`、`Temp` 目录存在且为空；`Prompt`、`Python`、`CMDAgent.exe` 仍在；再次启动生成默认配置。
 
 ---
 
