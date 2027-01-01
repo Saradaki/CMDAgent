@@ -176,7 +176,7 @@ QA mock server 已启动：
 | MOD-02 | `/provider`（无参数）或新窗口面板查看列表 | 显示供应商名称、地址、当前标记；`[供应商名]` 显示正常，无重复前缀 |
 | MOD-03 | `/provider mock` 切换；当前供应商没有模型时再切换 | 显示 `[mock] (未指定模型)`；询问为什么时不会借用其他供应商模型名；发送任务前提示先选择模型 |
 | MOD-04 | `/provider add` 输入 API Key 后观察是否还追问环境变量 | 填了 Key 就不再要求输入环境变量 Key；只有留空时才询问环境变量名 |
-| MOD-05 | 执行 `/models`（交互终端） | 聚合显示所有供应商模型；分页键 `n`/`p`、`r` 刷新、`/关键词` 筛选、序号切换、`q` 退出均正常；用 mock 可看到 `mock-chat/mock-fast/mock-tools` |
+| MOD-05 | 执行 `/models`（交互终端） | 聚合显示所有供应商模型；分页键 `n`/`p`、`r` 刷新、`/关键词` 筛选、序号切换、`q` 退出均正常；选中模型后停留在面板内可连续切换，`q` 才退出；用 mock 可看到 `mock-chat/mock-fast/mock-tools` |
 | MOD-06 | 执行 `/models fast` | 只显示匹配 `fast` 的模型；显示 `[mock] mock-fast` 格式 |
 | MOD-07 | 管道模式：`echo "/models" \| CMDAgent.exe`（或输入多行命令重定向） | 非交互模式只打印当前页并立即返回，不进入翻页等待，不吞后续命令 |
 | MOD-08 | `/model [mock] mock-fast`、`/model mock:mock-fast`、`/model mock-fast` 三种写法 | 都切换到 `[mock] mock-fast`；无效供应商或无效模型给出明确错误，不崩溃 |
@@ -185,6 +185,7 @@ QA mock server 已启动：
 | MOD-11 | `/provider rename mock mocknew` | 当前供应商名、`recent_models` 前缀同步更新；重名或非法名称被拒绝 |
 | MOD-12 | `/setup` 修改 Base URL/Key/模型并保存 | 当前会话下一次请求立即生效；`/status` 显示新配置；配置文件中 `api` 快照与 `providers` 一致 |
 | MOD-13 | 在 mock 服务停止时执行 `/models` | 显示该供应商请求失败提示，但仍展示预置模型；不崩溃，可切换回其他可用供应商 |
+| MOD-14 | `/provider` 交互面板连续执行 `s` 切换、Enter 编辑、`a` 新增、`d` 删除 | 每次操作完成后面板自动重绘并保持打开，不需要重复输入命令；只有 `q`/Esc 才退出 |
 
 ### 4.4 PERM：权限、审批与工作区
 

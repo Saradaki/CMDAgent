@@ -1251,8 +1251,8 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         }
         if (end < matched.size()) out_line(dim("  … 还有 " + std::to_string(matched.size() - end) + " 个，输入 n 查看下一页"));
         if (matched.empty()) out_line(yellow("  没有匹配当前筛选的模型；输入 b 清空筛选。"));
-        out_line(dim("操作：") + "序号" + dim(" 切换模型 · ") + "n" + dim(" 下一页 · ") + "p" + dim(" 上一页 · ") + "/关键词" +
-                 dim(" 筛选（可匹配供应商名）· ") + "r" + dim(" 刷新 · ") + "q" + dim(" 取消"));
+        out_line(dim("操作：") + "序号" + dim(" 切换模型（可连续切换）· ") + "n" + dim(" 下一页 · ") + "p" + dim(" 上一页 · ") + "/关键词" +
+                 dim(" 筛选（可匹配供应商名）· ") + "r" + dim(" 刷新 · ") + "q" + dim(" 退出"));
         std::string input;
         if (!prompt_line(cyan("选择> "), input)) {
             out("\n");
@@ -1266,7 +1266,7 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
             if (page > 0) --page;
             else out_line(yellow("已经是第一页。"));
         } else if (choice == "q" || choice == "quit" || choice == "exit") {
-            out_line(dim("已取消，模型未改变。"));
+            out_line(dim("已退出模型面板。"));
             return false;
         } else if (choice == "b" || choice == "back") {
             filter.clear();
@@ -1285,7 +1285,12 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
         } else if (is_digits(choice)) {
             std::size_t index = 0;
             try { index = safe_stoul(choice); } catch (const std::exception&) { index = 0; }
-            if (index >= 1 && index <= matched.size()) return select_model(config, matched[index - 1].provider, matched[index - 1].id);
+            if (index >= 1 && index <= matched.size()) {
+                // 选中后留在面板内，支持连续查看和切换多个模型；按 q 才退出。
+                select_model(config, matched[index - 1].provider, matched[index - 1].id);
+                positioned = false;
+                continue;
+            }
             out_line(yellow("无效序号，请输入当前筛选结果中的编号（1-" + std::to_string(matched.size()) + "）。"));
         } else {
             const ModelEntry* exact = nullptr;
@@ -1301,7 +1306,11 @@ bool browse_models(AppConfig& config, const std::string& initial_query, int page
                     else if (!iequals(exact->provider, entry.provider)) ambiguous = true;
                 }
             }
-            if (exact && !ambiguous) return select_model(config, exact->provider, exact->id);
+            if (exact && !ambiguous) {
+                select_model(config, exact->provider, exact->id);
+                positioned = false;
+                continue;
+            }
             if (exact && ambiguous) out_line(yellow("多个供应商都有该模型，请使用 [供应商名] 模型名 或输入序号。"));
             else out_line(yellow("未知操作。可用：序号 / n / p / /关键词 / r / q"));
         }
@@ -2403,67 +2412,162 @@ void print_provider_list(const AppConfig& config) {
 }
 
 // 交互式供应商面板：↑/↓ 调整选择，选中行红色高亮；Enter 编辑，s 切换，a 新增，d 删除，q 退出。
+// 面板保持打开，连续操作后自动重绘，只有按 q/Esc 才退出。
 void run_provider_panel_arrows(AppConfig& config) {
-    std::size_t selected = 0;
-    for (std::size_t index = 0; index < config.providers.size(); ++index) {
-        if (iequals(config.providers[index].name, config.api.provider)) { selected = index; break; }
-    }
-    out_line(bold("模型供应商") + dim("（" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "]）"));
-    out_line(dim("↑/↓ 调整选择（红色高亮） · Enter 编辑所选供应商 · s 设为当前 · a 新增 · d 删除 · q 退出"));
+    auto active_index = [&]() -> std::size_t {
+        for (std::size_t index = 0; index < config.providers.size(); ++index) {
+            if (iequals(config.providers[index].name, config.api.provider)) return index;
+        }
+        return 0;
+    };
+    std::size_t selected = active_index();
     enum class PanelAction { None, Edit, Switch, Add, Remove, Quit };
-    PanelAction action = PanelAction::None;
-    std::size_t chosen = selected;
-    bool drawn = false;
-    {
-        ScopedRawConsoleInput raw(true);
-        auto draw = [&]() {
-            if (drawn) out("\x1b[" + std::to_string(config.providers.size()) + "A");
-            for (std::size_t index = 0; index < config.providers.size(); ++index) {
-                const ProviderConfig& provider = config.providers[index];
-                const bool active = iequals(provider.name, config.api.provider);
-                const std::string model = provider_display_model(config, provider);
-                std::string row = std::string(active ? "● " : "○ ") + "[" + provider.name + "]  " + provider.base_url + "  ·  模型 " +
-                                  (model.empty() ? std::string("(未指定)") : format_model_label(provider.name, model));
-                row = fit_display_cells(row, 74);
-                if (index == selected) row = red_highlight(" ▶ " + pad_display_cells(row, 78));
-                else row = "   " + row;
-                out("\r\x1b[2K" + row + "\n");
-            }
-            drawn = true;
-        };
-        draw();
-        while (true) {
-            const wint_t ch = _getwch();
-            if (ch == 0 || ch == 0xE0) {
-                const wint_t code = _getwch();
-                if (code == 72 || code == 141) { // Up
-                    if (!config.providers.empty()) selected = (selected + config.providers.size() - 1) % config.providers.size();
-                    draw();
-                } else if (code == 80 || code == 145) { // Down
-                    if (!config.providers.empty()) selected = (selected + 1) % config.providers.size();
-                    draw();
+    while (true) {
+        if (config.providers.empty()) {
+            out_line(yellow("没有可管理的供应商。"));
+            return;
+        }
+        if (selected >= config.providers.size()) selected = config.providers.size() - 1;
+        out_line(bold("模型供应商") + dim("（" + std::to_string(config.providers.size()) + " 个 · 当前 [" + config.api.provider + "]）"));
+        out_line(dim("↑/↓ 调整选择（红色高亮） · Enter 编辑所选供应商 · s 设为当前 · a 新增 · d 删除 · q 退出"));
+        PanelAction action = PanelAction::None;
+        std::size_t chosen = selected;
+        bool drawn = false;
+        {
+            ScopedRawConsoleInput raw(true);
+            auto draw = [&]() {
+                if (drawn) out("\x1b[" + std::to_string(config.providers.size()) + "A");
+                for (std::size_t index = 0; index < config.providers.size(); ++index) {
+                    const ProviderConfig& provider = config.providers[index];
+                    const bool active = iequals(provider.name, config.api.provider);
+                    const std::string model = provider_display_model(config, provider);
+                    std::string row = std::string(active ? "● " : "○ ") + "[" + provider.name + "]  " + provider.base_url + "  ·  模型 " +
+                                      (model.empty() ? std::string("(未指定)") : format_model_label(provider.name, model));
+                    row = fit_display_cells(row, 74);
+                    if (index == selected) row = red_highlight(" ▶ " + pad_display_cells(row, 78));
+                    else row = "   " + row;
+                    out("\r\x1b[2K" + row + "\n");
                 }
+                drawn = true;
+            };
+            draw();
+            while (true) {
+                const wint_t ch = _getwch();
+                if (ch == 0 || ch == 0xE0) {
+                    const wint_t code = _getwch();
+                    if (code == 72 || code == 141) { // Up
+                        if (!config.providers.empty()) selected = (selected + config.providers.size() - 1) % config.providers.size();
+                        draw();
+                    } else if (code == 80 || code == 145) { // Down
+                        if (!config.providers.empty()) selected = (selected + 1) % config.providers.size();
+                        draw();
+                    }
+                    continue;
+                }
+                if (ch == 3 || ch == 27 || ch == 'q' || ch == 'Q') { action = PanelAction::Quit; chosen = selected; break; }
+                if (ch == 13 || ch == '\r' || ch == '\n' || ch == 'e' || ch == 'E') { action = PanelAction::Edit; chosen = selected; break; }
+                if (ch == 's' || ch == 'S') { action = PanelAction::Switch; chosen = selected; break; }
+                if (ch == 'a' || ch == 'A') { action = PanelAction::Add; break; }
+                if (ch == 'd' || ch == 'D') { action = PanelAction::Remove; chosen = selected; break; }
+            }
+        }
+        out("\n");
+        if (action == PanelAction::Quit || action == PanelAction::None) return;
+        if (chosen >= config.providers.size()) continue;
+        const std::string target = config.providers[chosen].name;
+        if (action == PanelAction::Edit) {
+            edit_provider_interactive(config, target);
+            if (!config.providers.empty()) selected = std::min(chosen, config.providers.size() - 1);
+            continue;
+        }
+        if (action == PanelAction::Add) {
+            add_provider_interactive(config);
+            selected = active_index();
+            continue;
+        }
+        if (action == PanelAction::Switch) {
+            try {
+                config.switch_provider(target);
+                const bool saved = config.persist();
+                out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
+                         dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+                if (config.api.model.empty()) out_line(dim("提示：该供应商尚未指定模型（不会沿用其他供应商的模型），请用 /models 或 /model 选择模型。"));
+            } catch (const std::exception& error) {
+                out_line(red("切换供应商失败：") + error.what());
+            }
+            selected = active_index();
+            continue;
+        }
+        if (action == PanelAction::Remove) {
+            std::string confirm;
+            if (!prompt_line(yellow("确认删除供应商 [" + target + "]？输入 y 确认，其他取消："), confirm)) return;
+            if (!iequals(trim(confirm), "y") && !iequals(trim(confirm), "yes") && trim(confirm) != "是") {
+                out_line(dim("已取消删除。"));
                 continue;
             }
-            if (ch == 3 || ch == 27 || ch == 'q' || ch == 'Q') { action = PanelAction::Quit; chosen = selected; break; }
-            if (ch == 13 || ch == '\r' || ch == '\n' || ch == 'e' || ch == 'E') { action = PanelAction::Edit; chosen = selected; break; }
-            if (ch == 's' || ch == 'S') { action = PanelAction::Switch; chosen = selected; break; }
-            if (ch == 'a' || ch == 'A') { action = PanelAction::Add; break; }
-            if (ch == 'd' || ch == 'D') { action = PanelAction::Remove; chosen = selected; break; }
+            try {
+                config.remove_provider(target);
+                const bool saved = config.persist();
+                out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
+                         bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+            } catch (const std::exception& error) {
+                out_line(red("删除供应商失败：") + error.what());
+            }
+            selected = active_index();
+            continue;
         }
     }
-    out("\n");
-    if (action == PanelAction::Edit && chosen < config.providers.size()) {
-        edit_provider_interactive(config, config.providers[chosen].name);
-        return;
-    }
-    if (action == PanelAction::Add) { add_provider_interactive(config); return; }
-    if (action == PanelAction::Quit || action == PanelAction::None) return;
-    if (chosen >= config.providers.size()) return;
-    const std::string target = config.providers[chosen].name;
-    if (action == PanelAction::Switch) {
+}
+
+// 非交互环境下的文本供应商面板（保持管道/脚本兼容）。
+void print_provider_panel_text(AppConfig& config) {
+    while (true) {
+        print_provider_list(config);
+        out_line(dim("输入序号或供应商名称切换 · a 新增供应商 · d <序号|名称> 删除 · 回车或 q 退出。可连续操作。"));
+        std::string answer;
+        if (!prompt_line(cyan("供应商> "), answer)) return;
+        answer = trim(answer);
+        const std::string action = lower_ascii(answer);
+        if (answer.empty() || action == "q" || action == "quit" || action == "exit") return;
+        if (action == "a" || action == "add") {
+            add_provider_interactive(config);
+            continue;
+        }
+        if (action == "d" || action == "del" || action == "delete" || action == "remove" || action.starts_with("d ") ||
+            action.starts_with("del ") || action.starts_with("delete ") || action.starts_with("remove ")) {
+            std::string target = answer;
+            const std::size_t space = action.find(' ');
+            if (space != std::string::npos) target = trim(answer.substr(space + 1));
+            else {
+                if (!prompt_line("要删除的供应商序号或名称：", target)) return;
+                target = trim(target);
+            }
+            if (target.empty()) { out_line(dim("已取消删除。")); continue; }
+            if (is_digits(target)) {
+                const std::size_t index = safe_stoul(target);
+                if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); continue; }
+                target = config.providers[index - 1].name;
+            }
+            try {
+                config.remove_provider(target);
+                const bool saved = config.persist();
+                out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
+                         bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
+            } catch (const std::exception& error) {
+                out_line(red("删除供应商失败：") + error.what());
+            }
+            continue;
+        }
+        std::string target = answer;
+        if (is_digits(target)) {
+            const std::size_t index = safe_stoul(target);
+            if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); continue; }
+            target = config.providers[index - 1].name;
+        }
+        const ProviderConfig* provider = config.find_provider(target);
+        if (!provider) { out_line(red("未知供应商：") + answer + dim("；输入 a 新增供应商，或输入现有供应商的序号。")); continue; }
         try {
-            config.switch_provider(target);
+            config.switch_provider(provider->name);
             const bool saved = config.persist();
             out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
                      dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
@@ -2471,77 +2575,6 @@ void run_provider_panel_arrows(AppConfig& config) {
         } catch (const std::exception& error) {
             out_line(red("切换供应商失败：") + error.what());
         }
-        return;
-    }
-    if (action == PanelAction::Remove) {
-        std::string confirm;
-        if (!prompt_line(yellow("确认删除供应商 [" + target + "]？输入 y 确认，其他取消："), confirm)) return;
-        if (!iequals(trim(confirm), "y") && !iequals(trim(confirm), "yes") && trim(confirm) != "是") { out_line(dim("已取消删除。")); return; }
-        try {
-            config.remove_provider(target);
-            const bool saved = config.persist();
-            out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
-                     bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
-        } catch (const std::exception& error) {
-            out_line(red("删除供应商失败：") + error.what());
-        }
-    }
-}
-
-// 非交互环境下的文本供应商面板（保持管道/脚本兼容）。
-void print_provider_panel_text(AppConfig& config) {
-    print_provider_list(config);
-    out_line(dim("输入序号或供应商名称切换 · a 新增供应商 · d <序号|名称> 删除 · 回车退出。"));
-    std::string answer;
-    if (!prompt_line(cyan("供应商> "), answer)) return;
-    answer = trim(answer);
-    if (answer.empty()) return;
-    const std::string action = lower_ascii(answer);
-    if (action == "a" || action == "add") {
-        add_provider_interactive(config);
-        return;
-    }
-    if (action == "d" || action == "del" || action == "delete" || action == "remove" || action.starts_with("d ") ||
-        action.starts_with("del ") || action.starts_with("delete ") || action.starts_with("remove ")) {
-        std::string target = answer;
-        const std::size_t space = action.find(' ');
-        if (space != std::string::npos) target = trim(answer.substr(space + 1));
-        else {
-            if (!prompt_line("要删除的供应商序号或名称：", target)) return;
-            target = trim(target);
-        }
-        if (target.empty()) { out_line(dim("已取消删除。")); return; }
-        if (is_digits(target)) {
-            const std::size_t index = safe_stoul(target);
-            if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
-            target = config.providers[index - 1].name;
-        }
-        try {
-            config.remove_provider(target);
-            const bool saved = config.persist();
-            out_line(green("✓ ") + "已删除供应商 " + bold("[" + target + "]") + dim("，当前供应商 [" + config.api.provider + "] · 模型 ") +
-                     bold(config.active_model_label()) + dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
-        } catch (const std::exception& error) {
-            out_line(red("删除供应商失败：") + error.what());
-        }
-        return;
-    }
-    std::string target = answer;
-    if (is_digits(target)) {
-        const std::size_t index = safe_stoul(target);
-        if (index < 1 || index > config.providers.size()) { out_line(red("无效序号，请输入 1-" + std::to_string(config.providers.size()) + "。")); return; }
-        target = config.providers[index - 1].name;
-    }
-    const ProviderConfig* provider = config.find_provider(target);
-    if (!provider) { out_line(red("未知供应商：") + answer + dim("；输入 a 新增供应商，或输入现有供应商的序号。")); return; }
-    try {
-        config.switch_provider(provider->name);
-        const bool saved = config.persist();
-        out_line(green("✓ ") + "已切换当前供应商：" + bold("[" + config.api.provider + "]") + " · 当前模型：" + bold(config.active_model_label()) +
-                 dim(saved ? "" : "（配置保存失败，本次运行仍生效）"));
-        if (config.api.model.empty()) out_line(dim("提示：该供应商尚未指定模型（不会沿用其他供应商的模型），请用 /models 或 /model 选择模型。"));
-    } catch (const std::exception& error) {
-        out_line(red("切换供应商失败：") + error.what());
     }
 }
 
