@@ -1,6 +1,6 @@
-# CMDAgent Native 0.4.3 完整 QA 测试文档
+# CMDAgent Native 0.5.0 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.4.3`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64，已彻底舍弃 32 位）
+- 被测版本：`CMDAgent Native 0.5.0`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64；体验改善更新：无限步数、风险审批、嵌套 Shell 递归检查、任意路径读取）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-27
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -214,6 +214,10 @@ QA mock server 已启动：
 | PERM-20 | 批量删除工作区文件（`del /s /q build`、`Remove-Item -Recurse build`、`Remove-Item *.tmp`）与执行 `git reset --hard`；再执行单文件删除 `del /q x.txt`、`setx` / `reg add` | 批量删除、系统/环境变量/注册表修改仍弹高风险审批，拒绝后文件/仓库未修改；单文件删除在工作区内默认直接执行 |
 | PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.4.2（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
 | PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
+| PERM-23 | ask 模式执行 `curl.exe -I https://example.com/`、`C:\Windows\System32\curl.exe --version` | 可执行文件名自动规范化为 `curl`，直接执行且不弹审批（mock 触发词“curl测试”可在非交互下验证） |
+| PERM-24 | ask 模式执行 `cmd /c dir`、`powershell -NoProfile -Command "Write-Output hello"`、`powershell -File script.ps1`；再执行 `cmd /c del /s /q build`、`powershell -Command "Remove-Item -Recurse build"` | 前三条安全内部命令直接放行；后两条递归/批量删除弹出审批 |
+| PERM-25 | ask 模式执行 `reg query HKCU\Software\Test`、`sc query wuauserv`、`taskkill /PID 999999`；再执行 `taskkill /F /IM lsass.exe`、`reg delete`、`sc stop` | 仅查询/普通开发进程直接放行；关键系统进程、注册表删除和服务状态修改弹审批 |
+| PERM-26 | 读取工作区外文件（`read_file`、`list_directory`、`glob`、`grep`）与在任意目录执行只读 `run_command` | 默认直接执行无需授权；写入工作区外路径仍需要授权 |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
 

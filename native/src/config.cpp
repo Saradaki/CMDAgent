@@ -886,7 +886,17 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     }
 
     const auto& agent = section(input, "agent");
-    result.agent.max_iterations = positive_int(agent, "max_iterations", 16, "agent.max_iterations");
+    const int raw_max_iterations = nonnegative_int(agent, "max_iterations", 0, "agent.max_iterations");
+    // 0 = 不限制单轮步数（默认）。旧版本默认值 16 自动升级为不限，避免用户升级后仍被 16 步截断；
+    // 用户显式设置的其他正数上限保持不变。
+    if (raw_max_iterations == 16) {
+        result.agent.max_iterations = 0;
+        if (result.data.contains("agent") && result.data.at("agent").is_object()) {
+            result.data["agent"]["max_iterations"] = 0;
+        }
+    } else {
+        result.agent.max_iterations = raw_max_iterations;
+    }
     result.agent.max_tool_output_chars = positive_int(agent, "max_tool_output_chars", 16000, "agent.max_tool_output_chars");
     result.agent.max_history_chars = nonnegative_int(agent, "max_history_chars", 200000, "agent.max_history_chars");
 
@@ -1270,7 +1280,7 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
         {"api", {{"api_key", ""}, {"api_key_env", "CMDAGENT_API_KEY"}, {"base_url", "https://api.openai.com/v1"},
                  {"model", "gpt-4o-mini"}, {"recent_models", json::array()}, {"timeout", 120}, {"max_tokens", 4096}, {"temperature", 0.2},
                  {"max_retries", 2}, {"extra_headers", json::object()}}},
-        {"agent", {{"max_iterations", 16}, {"max_tool_output_chars", 16000}, {"max_history_chars", 200000}}},
+        {"agent", {{"max_iterations", 0}, {"max_tool_output_chars", 16000}, {"max_history_chars", 200000}}},
         {"workspaces", json::array({json{{"path", path_text(normalized_path(workspace))}, {"read", true}, {"write", true}}})},
         {"commands", {{"default_shell", "cmd"}, {"allowed_shells", {"cmd", "powershell"}},
                       {"allowed_executables", default_allowed_executables()}, {"blocked_executables", default_blocked_executables()},

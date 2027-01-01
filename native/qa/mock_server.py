@@ -17,9 +17,10 @@
     “工具”      第一次返回对 mcp__remote__echo 的工具调用；收到工具结果后正常总结
     “过期工具”  调用 mcp__remote__expire 触发 404 会话过期重连流程
     “计算”      调用 run_command 执行无害 python -c "print(40+2)"（用于验证默认权限直接放行）
-    “待审批”    调用 run_command 执行不在默认允许列表的 attrib（用于测试审批面板与管道整行输入）
+    “待审批”    调用 run_command 执行嵌套 cmd 批量删除（用于测试审批面板与管道整行输入）
     “cmd原生”   调用 run_command(shell="cmd") 执行 echo CMD-NATIVE-OK（验证模型自动编写并执行 CMD）
     “ps原生”    调用 run_command(shell="powershell") 执行 Write-Output 'PS-NATIVE-OK'（验证自动编写并执行 PowerShell）
+    “curl测试”  调用 run_command(shell="cmd") 执行 curl.exe --version（验证 .exe 规范化后普通 curl.exe 不再审批）
     其他         普通流式回复（包含思考过程与用量）
 
 注意：终端请保持运行本脚本的窗口不要关闭；日志直接打印在本窗口，方便核对请求头与会话。
@@ -135,19 +136,23 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
-        if ("过期工具" in last_user or "工具" in last_user or "计算" in last_user or "待审批" in last_user or "cmd原生" in last_user or "ps原生" in last_user) and not tool_results:
+        if ("过期工具" in last_user or "工具" in last_user or "计算" in last_user or "待审批" in last_user or "cmd原生" in last_user or "ps原生" in last_user or "curl测试" in last_user) and not tool_results:
             want_expire = "过期工具" in last_user
             if want_expire:
                 tool_name = "mcp__remote__expire"
                 tool_args = "{}"
                 call_id = "call_expire"
+            elif "curl测试" in last_user:
+                tool_name = "run_command"
+                tool_args = json.dumps({"command": "curl.exe --version", "shell": "cmd"}, ensure_ascii=False)
+                call_id = "call_curl_exe"
             elif "工具" in last_user:
                 tool_name = "mcp__remote__echo"
                 tool_args = "{\"text\":\"hello\"}"
                 call_id = "call_echo"
             elif "待审批" in last_user:
                 tool_name = "run_command"
-                tool_args = json.dumps({"command": "attrib", "shell": "cmd"}, ensure_ascii=False)
+                tool_args = json.dumps({"command": "cmd /c del /s /q QA_APPROVAL_PROBE.txt", "shell": "cmd"}, ensure_ascii=False)
                 call_id = "call_approval"
             elif "cmd原生" in last_user:
                 tool_name = "run_command"

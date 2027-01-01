@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CMDAgentNative VERSION 0.4.3 LANGUAGES CXX)
+project(CMDAgentNative VERSION 0.5.0 LANGUAGES CXX)
 
 # 仅支持 64 位（x64）：已彻底舍弃 32 位构建。
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)

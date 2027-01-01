@@ -231,7 +231,7 @@ CommandExecutor::CommandExecutor(AppConfig& config, WorkspaceManager& workspace,
 ExecutionResult CommandExecutor::execute(const std::string& command, std::string shell, const std::string& cwd, int timeout, bool skip_approval) const {
     shell = lower_ascii(trim(shell.empty() ? config_.commands.default_shell : shell));
     if (shell != "cmd" && shell != "powershell") throw PermissionDenied("不支持的 Shell：" + shell);
-    const fs::path working_directory = permissions_.authorize_path(workspace_, cwd.empty() ? "." : cwd, "read");
+    const fs::path working_directory = workspace_.resolve(cwd.empty() ? "." : cwd);
     if (!fs::is_directory(working_directory)) throw PermissionDenied("命令工作目录不是有效目录：" + path_text(working_directory));
 
     if (!skip_approval && !permissions_.is_full()) {

@@ -1646,7 +1646,7 @@ void print_check(AppConfig& config) {
     out_line("API Key：" + key_source);
     out_line(std::string("权限模式：") + permission_mode_name(config.permissions.mode) + "（" + permission_mode_label(config.permissions.mode) +
              "），永久允许规则 " + std::to_string(config.permissions.always_allow.size()) + " 条");
-    out_line("默认 Shell：" + config.commands.default_shell + "，最大迭代：" + std::to_string(config.agent.max_iterations) +
+    out_line("默认 Shell：" + config.commands.default_shell + "，最大迭代：" + (config.agent.max_iterations > 0 ? std::to_string(config.agent.max_iterations) : std::string("不限")) +
              "，历史上限：" + std::to_string(config.agent.max_history_chars) + " 字符");
     out_line("工作区：");
     out_line(workspace.describe());
@@ -2881,7 +2881,7 @@ std::string usage_text() {
            "  --add-dir <目录>       额外授权一个工作区目录（可重复，随当前对话保存）\n"
            "  --continue, -c         继续当前目录最近的会话\n"
            "  --resume <编号|ID>     恢复指定会话\n"
-           "  --max-iterations <N>   run 模式：覆盖本轮最大迭代次数\n"
+           "  --max-iterations <N>   run 模式：覆盖本轮最大迭代次数（0=不限，默认不限）\n"
            "  --non-interactive      非交互：自动拒绝需要授权的操作\n"
            "  --no-color             关闭彩色输出\n"
            "  -h, --help             显示本帮助\n"
@@ -2916,7 +2916,7 @@ struct Options {
     std::vector<std::string> add_dirs;
     std::string resume_id;
     int limit = 0;
-    int max_iterations = 0;
+    int max_iterations = -1;
     std::string workspace = ".";
     std::string base_url = "https://api.openai.com/v1";
     std::string model = "gpt-4o-mini";
@@ -4086,7 +4086,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
         if (command == "/mode") {
             if (argument.empty()) {
                 out_line("当前权限模式：" + bold(std::string(permission_mode_name(permissions.mode()))) + "（" + permission_mode_label(permissions.mode()) + "）");
-                out_line(dim("  ask   询问授权：常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除/系统修改/未知命令/越界路径逐个询问"));
+                out_line(dim("  ask   询问授权：按风险审批，普通 CMD/PowerShell、curl、嵌套安全命令、内联脚本、任意读取直接放行；批量删除/持久化系统修改/越界写入才询问"));
                 out_line(dim("  smart 智能审批：先由审批模型判断，允许则直接执行，拒绝或不可用时再询问你"));
                 out_line(dim("  full  完全权限：不再询问，所有命令与路径访问直接执行"));
                 out_line(dim("使用 /mode ask|smart|full 切换（仅本次运行生效；默认值见配置 permissions.mode，命令行 --yolo 等同 full）。"));

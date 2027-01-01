@@ -1,5 +1,6 @@
 #include "cmdagent/permissions.hpp"
 #include "cmdagent/prompts.hpp"
+#include "cmdagent/safety.hpp"
 
 #include <cwctype>
 
@@ -249,12 +250,12 @@ fs::path PermissionManager::authorize_path(const WorkspaceManager& workspace, co
 }
 
 bool PermissionManager::command_rule_matches(const std::string& executable) const {
-    const std::string target = lower_ascii(trim(executable));
+    const std::string target = canonical_executable(executable);
     if (target.empty()) return false;
     auto scan = [&](const std::vector<std::string>& rules) {
         for (const std::string& rule : rules) {
             if (!rule.starts_with("cmd:")) continue;
-            if (lower_ascii(trim(rule.substr(4))) == target) return true;
+            if (canonical_executable(rule.substr(4)) == target) return true;
         }
         return false;
     };

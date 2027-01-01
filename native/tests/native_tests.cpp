@@ -125,7 +125,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     const fs::path path = base / L"config.json";
     AppConfig config = AppConfig::from_json(path, default_config_data(workspace, workspace / L"skills"));
     check(std::string(permission_mode_name(config.permissions.mode)) == "ask", "默认权限模式为 ask");
-    check(config.agent.max_history_chars == 200000, "默认历史长度上限");
+    check(config.agent.max_history_chars == 200000 && config.agent.max_iterations == 0, "默认历史长度上限与不限制单轮步数");
     check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
     check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
@@ -163,7 +163,7 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
           "模型与最近模型持久化");
     check(reloaded.permissions.always_allow.size() == 1 && reloaded.permissions.always_allow.front() == "cmd:whoami", "永久允许规则持久化");
     check(reloaded.permissions.confirm_overwrite && reloaded.permissions.confirm_mcp_tools, "文件覆盖与 MCP 确认开关持久化");
-    check(reloaded.agent.max_iterations == 16, "保存时保留其他配置");
+    check(reloaded.agent.max_iterations == 0, "保存时保留不限制迭代配置");
     check(!reloaded.ui.show_reasoning, "思考过程显示开关持久化");
     check(!reloaded.ui.command_window, "新窗口面板开关持久化");
     check(reloaded.roles.active == "code-reviewer", "当前角色持久化");
@@ -184,6 +184,14 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     check(parsed.api.recent_models.size() == 1 && parsed.api.recent_models.front() == "[openai] " + parsed.api.model,
           "旧配置缺少 recent_models 时补入当前模型（[供应商] 模型 格式）");
     check(!parsed.permissions.confirm_overwrite && !parsed.permissions.confirm_mcp_tools, "旧配置缺省关闭新增确认开关");
+    json old_iterations = default_config_data(workspace, workspace / L"skills");
+    old_iterations["agent"]["max_iterations"] = 16;
+    AppConfig migrated_iterations = AppConfig::from_json(base / L"old-iterations.json", old_iterations);
+    check(migrated_iterations.agent.max_iterations == 0, "旧版默认 16 步上限自动升级为不限");
+    json custom_iterations = default_config_data(workspace, workspace / L"skills");
+    custom_iterations["agent"]["max_iterations"] = 40;
+    AppConfig kept_iterations = AppConfig::from_json(base / L"custom-iterations.json", custom_iterations);
+    check(kept_iterations.agent.max_iterations == 40, "用户自定义正数迭代上限保持不被覆盖");
 
     json legacy_commands = default_config_data(workspace, workspace / L"skills");
     legacy_commands["commands"]["allowed_executables"] = legacy_default_allowed_executables();
@@ -258,9 +266,21 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(has_risk(result, "overwrite"), "重定向写入标记为高危");
 
     result = validator.validate("dir & calc", "cmd");
-    check(has_issue(result, "not_allowed") && result.primary_executable == "dir", "未知程序段产生 not_allowed 问题");
+    check(has_issue(result, "not_allowed") && result.primary_executable == "dir", "未知程序段产生 not_allowed 信息（默认不再需要审批）");
     result = validator.validate("cmd /c dir", "cmd");
-    check(has_issue(result, "blocked_executable") && has_issue(result, "nested_shell"), "嵌套 Shell 产生 blocked + nested 问题");
+    check(result.issues.empty() && result.risks.empty(), "嵌套 cmd 内普通安全命令直接放行");
+    result = validator.validate("cmd /c del /s /q build", "cmd");
+    check(needs_approval(result) && has_risk(result, "delete"), "嵌套 cmd 内批量删除仍需审批并标记 delete");
+    result = validator.validate("powershell -NoProfile -Command \"Write-Output hello\"", "cmd");
+    check(result.issues.empty() && result.risks.empty(), "嵌套 PowerShell 内普通安全命令直接放行");
+    result = validator.validate("powershell -NoProfile -Command \"Remove-Item -Recurse .\\build\"", "cmd");
+    check(needs_approval(result) && has_risk(result, "delete"), "嵌套 PowerShell 内递归删除仍需审批");
+    result = validator.validate("powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('FOO','bar','User')\"", "cmd");
+    check(needs_approval(result), "嵌套 PowerShell 内持久化环境变量修改仍需审批");
+    result = validator.validate("powershell -NoProfile -File script.ps1", "cmd");
+    check(result.issues.empty() && result.risks.empty(), "powershell -File 运行脚本默认放行");
+    result = validator.validate("powershell -NoProfile -EncodedCommand ZQBjAGgAbwA=", "cmd");
+    check(has_issue(result, "blocked_executable") && has_issue(result, "nested_shell"), "无法静态展开的 EncodedCommand 仍要求确认");
     result = validator.validate("python -c \"print(1)\"", "cmd");
     check(result.issues.empty() && result.risks.empty(), "无害 Python 内联计算（print）直接放行");
     result = validator.validate("python -c \"import math; print(math.sqrt(2))\"", "cmd");
@@ -346,7 +366,7 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(curl_path != result.issues.end() && curl_path->access == "write", "curl --output 越界写入需要审批");
     result = validator.validate("curl -d @..\\secret.txt https://example.com/", "cmd");
     const auto curl_read = std::find_if(result.issues.begin(), result.issues.end(), [](const ValidationIssue& issue) { return issue.kind == "path"; });
-    check(curl_read != result.issues.end() && curl_read->access == "read", "curl @ 文件读取工作区外路径需要审批");
+    check(curl_read != result.issues.end() && curl_read->access == "read" && !curl_read->requires_approval, "curl @ 读取工作区外路径只记录不再触发审批");
     result = validator.validate("tar --directory=.. -xf probe.tar", "cmd");
     check(has_issue(result, "path"), "tar --directory 越界路径需要审批");
     result = validator.validate("tar -xf probe.tar -C ..", "powershell");
@@ -359,6 +379,10 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(result.issues.empty() && result.risks.empty(), "Get-ChildItem $PWD 仍免审批");
     result = validator.validate("curl https://example.com/", "cmd");
     check(result.issues.empty() && result.risks.empty(), "普通 curl URL 不被误判为越界路径");
+    result = validator.validate("curl.exe -I https://example.com/", "cmd");
+    check(result.issues.empty() && result.risks.empty() && result.primary_executable == "curl", "curl.exe 规范化并与 curl 同等放行，不再触发审批");
+    result = validator.validate("C:\\Windows\\System32\\curl.exe -sS https://example.com/", "powershell");
+    check(!needs_approval(result) && result.primary_executable == "curl", "带绝对路径的 curl.exe 不再被拦截");
 
     // 默认 ask 模式改为按风险审批：普通命令/未知程序/环境变量读取/内联脚本不打断，
     // 只有批量删除、系统或环境变量持久化修改、越界写入等仍需要确认。
@@ -398,6 +422,20 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(needs_approval(result), "Set-ItemProperty 修改注册表需要审批");
     result = validator.validate("[System.IO.File]::Delete('victim.txt')", "powershell");
     check(needs_approval(result), "直接调用 .NET File.Delete 仍需审批");
+    result = validator.validate("reg query HKCU\\Software\\Test", "cmd");
+    check(!needs_approval(result), "reg query 只读注册表不再审批");
+    result = validator.validate("sc query wuauserv", "cmd");
+    check(!needs_approval(result), "sc query 只读服务查询不再审批");
+    result = validator.validate("taskkill /PID 999999", "cmd");
+    check(!needs_approval(result), "结束普通开发进程不再审批");
+    result = validator.validate("taskkill /F /IM lsass.exe", "cmd");
+    check(has_risk(result, "system") && needs_approval(result), "结束关键系统进程仍需要审批");
+    result = validator.validate("reg delete HKCU\\Software\\Test /f", "cmd");
+    check(has_risk(result, "system") && needs_approval(result), "reg delete 修改注册表需要审批");
+    result = validator.validate("sc stop wuauserv", "cmd");
+    check(has_risk(result, "system") && needs_approval(result), "修改 Windows 服务状态需要审批");
+    result = validator.validate("Stop-Process -Name lsass", "powershell");
+    check(has_risk(result, "system") && needs_approval(result), "Stop-Process 结束关键系统进程需要审批");
 
     // 只读根：写入被标记为 root_denied
     const fs::path readonly_root = base / L"readonly";
@@ -613,8 +651,22 @@ void test_agent_loop(const fs::path& base, const fs::path& workspace) {
     check(!agent.messages().at(4).contains("_usage") && !agent.messages().at(2).contains("_usage"), "用量字段不留在历史消息中");
     check(!raw->last_tools.empty() && raw->last_tools.is_array(), "模型请求携带工具定义");
     bool stopped = false;
-    try { agent.run("继续", -1); } catch (const ConfigError&) { stopped = true; }
-    check(stopped, "非正迭代上限被拒绝");
+    try { agent.run("继续", -2); } catch (const ConfigError&) { stopped = true; }
+    check(stopped, "非法负数迭代上限被拒绝");
+
+    // 默认不限制单轮步数：连续 19 次工具调用后仍能正常完成，不再被 16 步截断。
+    auto long_client = std::make_shared<FakeClient>();
+    for (int call = 0; call < 19; ++call) {
+        long_client->responses.push_back(json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({json{
+            {"id", "call-long-" + std::to_string(call)}, {"type", "function"},
+            {"function", {{"name", "read_file"}, {"arguments", "{\"path\":\"folder/note.txt\",\"max_chars\":20}"}}}
+        }})}});
+    }
+    long_client->responses.push_back(json{{"role", "assistant"}, {"content", "长任务完成"}});
+    Agent long_agent(config, long_client, manager, skills, permissions);
+    const std::string long_result = long_agent.run("执行 19 步以上工具调用");
+    check(long_result == "长任务完成" && long_client->calls == 20, "默认不限步数，超过 16 步的连续工具调用可正常完成");
+    check(config.agent.max_iterations == 0, "默认配置为不限制最大迭代次数");
 
     write_text_file(workspace / L"CMDAGENT.md", "项目说明：测试专用标记 XYZ");
     agent.reload_skills();
@@ -830,9 +882,29 @@ void test_trim_and_compact(const fs::path& base, const fs::path& workspace) {
     check(transcript_ok, "compact 请求包含历史记录与额外要求");
     check(client->calls == 2, "compact 发起一次摘要请求");
 
+    // 单轮长任务中的超大 tool 结果也会被压缩为占位，避免无限步数下上下文失控。
+    agent.set_messages(json::array({
+        json{{"role", "system"}, {"content", "sys"}},
+        json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({json{{"id", "old-call"}, {"type", "function"}, {"function", {{"name", "run_command"}, {"arguments", "{}"}}}}})}},
+        json{{"role", "tool"}, {"tool_call_id", "old-call"}, {"name", "run_command"}, {"content", std::string(800, 'x')}},
+        json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({json{{"id", "new-call"}, {"type", "function"}, {"function", {{"name", "run_command"}, {"arguments", "{}"}}}}})}},
+        json{{"role", "tool"}, {"tool_call_id", "new-call"}, {"name", "run_command"}, {"content", "最近工具结果"}}
+    }));
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "ok"}});
+    agent.run("继续", 1);
+    bool old_tool_compacted = false;
+    bool recent_tool_kept = false;
+    for (const json& message : agent.messages()) {
+        if (message.value("role", "") != "tool") continue;
+        const std::string content = message.value("content", "");
+        if (message.value("tool_call_id", "") == "old-call" && content.starts_with("（较早的工具结果已省略")) old_tool_compacted = true;
+        if (message.value("tool_call_id", "") == "new-call" && content == "最近工具结果") recent_tool_kept = true;
+    }
+    check(old_tool_compacted && recent_tool_kept, "单轮内超大工具结果被占位压缩，最近结果保留");
+
     // 历史里没有工具调用也能正常载入
     agent.set_messages(agent.messages());
-    check(agent.messages().size() == 3 && agent.messages().at(0).value("role", "") == "system", "set_messages 重新载入保留消息");
+    check(agent.messages().size() >= 3 && agent.messages().at(0).value("role", "") == "system", "set_messages 重新载入保留消息");
 }
 
 void test_command_executor(const fs::path& base, const fs::path& workspace) {
@@ -887,23 +959,26 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
     check(script.requests.size() == 1, "普通未知程序不再逐次要求审批");
 
     script.answers.push_back({ApprovalDecision::AllowOnce, ""});
-    const json nested_allowed = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-allowed\""}, {"shell", "cmd"}}));
-    check(nested_allowed.value("exit_code", -1) == 0 && nested_allowed.value("stdout", "").find("nested-allowed") != std::string::npos,
-          "嵌套 Shell 经单次授权后执行");
+    const json nested_allowed = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -EncodedCommand VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIABuAGUAcwB0AGUAZAAtAHMAaQBkAGUA"}, {"shell", "cmd"}}));
+    check(nested_allowed.value("exit_code", -1) == 0 && nested_allowed.value("stdout", "").find("nested-side") != std::string::npos,
+          "无法静态展开的嵌套 Shell 经单次授权后执行");
     check(script.requests.size() == 2 && script.requests.back().remember_label.find("powershell") != std::string::npos, "嵌套 Shell 审批附带记住的规则说明");
 
     script.answers.push_back({ApprovalDecision::AllowSession, ""});
-    agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-session\""}, {"shell", "cmd"}});
+    agent.call_tool("run_command", {{"command", "powershell -NoProfile -EncodedCommand VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIABuAGUAcwB0AGUAZAAtAHMAZQBzAHMAaQBvAG4A"}, {"shell", "cmd"}});
     check(permissions.command_rule_matches("powershell") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
     script.answers.clear();
-    const json again = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-again\""}, {"shell", "cmd"}}));
+    const json again = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -EncodedCommand VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIABuAGUAcwB0AGUAZAAtAGEAZwBhAGkAbgA="}, {"shell", "cmd"}}));
+    const json nested_safe = json::parse(agent.call_tool("run_command", {{"command", "cmd /c echo nested-safe"}, {"shell", "cmd"}}));
     check(again.value("exit_code", -1) == 0 && script.requests.size() == 3, "本会话允许后同程序不再询问");
+    check(nested_safe.value("exit_code", -1) == 0 && nested_safe.value("stdout", "").find("nested-safe") != std::string::npos && script.requests.size() == 3,
+          "嵌套 Shell 内普通安全命令直接执行且无需审批");
 
     const fs::path outside_dir = base / L"outside-cwd";
     fs::create_directories(outside_dir);
-    script.answers.push_back({ApprovalDecision::Deny, ""});
+    const int requests_before_outside = static_cast<int>(script.requests.size());
     const json cwd_result = json::parse(agent.call_tool("run_command", {{"command", "dir"}, {"shell", "cmd"}, {"cwd", path_text(outside_dir)}}));
-    check(cwd_result.value("type", "") == "cancelled", "越界工作目录需要授权，拒绝后不执行");
+    check(cwd_result.value("exit_code", -1) == 0 && static_cast<int>(script.requests.size()) == requests_before_outside, "任意目录作为工作目录可直接执行只读命令，无需授权");
 
     permissions.set_mode(PermissionMode::Full);
     const int requests_before = static_cast<int>(script.requests.size());
@@ -914,8 +989,8 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
 
     permissions.set_mode(PermissionMode::Ask);
     script.answers.push_back({ApprovalDecision::Deny, ""});
-    const json ask_again = json::parse(agent.call_tool("run_command", {{"command", "cmd /c echo x"}, {"shell", "cmd"}}));
-    check(ask_again.value("type", "") == "cancelled", "切回 ask 模式后嵌套 Shell 重新需要授权");
+    const json ask_again = json::parse(agent.call_tool("run_command", {{"command", "cmd /c del /s /q redirect-ok.txt"}, {"shell", "cmd"}}));
+    check(ask_again.value("type", "") == "cancelled" && fs::exists(workspace / L"redirect-ok.txt"), "切回 ask 模式后嵌套 Shell 内批量删除仍需授权，拒绝后不删除文件");
 }
 
 void test_session_store(const fs::path& base, const fs::path& workspace) {

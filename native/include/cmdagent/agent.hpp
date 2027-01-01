@@ -28,7 +28,8 @@ public:
     void reload_skills();
     // 只刷新系统提示（例如 MCP 连接或权限变化后），不重新扫描 Skill。
     void refresh_system_prompt();
-    std::string run(const std::string& user_input, int max_iterations = 0);
+    // max_iterations: -1 = 使用配置（默认 0 不限）；0 = 显式不限；正数 = 单轮最大步数。
+    std::string run(const std::string& user_input, int max_iterations = -1);
     // 把当前对话压缩成摘要，替换历史（类似 /compact）。
     std::string compact(const std::string& instructions = "");
     std::string call_tool(const std::string& name, const json& arguments);

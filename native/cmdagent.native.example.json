@@ -30,7 +30,7 @@
     }
   ],
   "agent": {
-    "max_iterations": 16,
+    "max_iterations": 0,
     "max_tool_output_chars": 16000,
     "max_history_chars": 200000
   },

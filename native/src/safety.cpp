@@ -24,8 +24,8 @@ const std::set<std::string>& permission_commands() {
 }
 const std::set<std::string>& system_commands() {
     static const std::set<std::string> values = {
-        "shutdown", "restart-computer", "stop-computer", "stop-process", "kill", "taskkill",
-        "diskpart", "bcdedit", "reg", "reg.exe", "sc", "sc.exe",
+        "shutdown", "restart-computer", "stop-computer",
+        "diskpart", "bcdedit",
         "setx", "setx.exe",
         "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty"
     };
@@ -54,6 +54,72 @@ const std::set<std::string>& file_commands() {
 const std::set<std::string>& shell_executables() {
     static const std::set<std::string> values = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wsl", "bash", "sh"};
     return values;
+}
+
+struct NestedShellInvocation {
+    bool recognized = false; // 识别为可静态检查的嵌套 Shell 调用（cmd /c、powershell -Command、powershell -File 等）
+    bool has_command = false; // 需要递归校验的内部命令
+    std::string shell;
+    std::string command;
+};
+
+std::string join_tokens_from(const std::vector<std::string>& tokens, std::size_t start) {
+    std::string result;
+    for (std::size_t index = start; index < tokens.size(); ++index) {
+        if (!result.empty()) result += " ";
+        result += tokens[index];
+    }
+    return result;
+}
+
+NestedShellInvocation extract_nested_shell_invocation(const std::string& executable, const std::vector<std::string>& tokens) {
+    NestedShellInvocation result;
+    if (executable == "cmd") {
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            if (iequals(tokens[index], "/c") || iequals(tokens[index], "/k")) {
+                const std::string nested_command = join_tokens_from(tokens, index + 1);
+                if (trim(nested_command).empty()) return result;
+                result.recognized = true;
+                result.shell = "cmd";
+                result.command = nested_command;
+                result.has_command = true;
+                return result;
+            }
+        }
+        return result;
+    }
+    if (executable == "powershell" || executable == "pwsh") {
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::string lower = lower_ascii(tokens[index]);
+            if (lower == "-command" || lower == "-c" || lower.starts_with("-command:") || lower.starts_with("-c:")) {
+                std::string nested_command;
+                if (lower.starts_with("-command:") || lower.starts_with("-c:")) {
+                    const std::size_t colon = tokens[index].find(':');
+                    nested_command = tokens[index].substr(colon + 1);
+                    const std::string rest = join_tokens_from(tokens, index + 1);
+                    if (!rest.empty()) nested_command += (nested_command.empty() ? "" : " ") + rest;
+                } else {
+                    nested_command = join_tokens_from(tokens, index + 1);
+                }
+                if (trim(nested_command).empty()) return result;
+                result.recognized = true;
+                result.shell = "powershell";
+                result.command = nested_command;
+                result.has_command = true;
+                return result;
+            }
+            if (lower == "-file" || lower == "-f") {
+                // 运行工作区/本地脚本文件属于常见开发流程，不再因为嵌套 Shell 单独弹审批；
+                // 脚本内部若执行高危命令由用户代码自行负责，与直接在终端执行脚本一致。
+                result.recognized = true;
+                result.shell = "powershell";
+                result.has_command = false;
+                return result;
+            }
+        }
+        return result;
+    }
+    return result;
 }
 bool has_unresolved_dynamic_path(const std::string& token) {
     const std::string lower = lower_ascii(token);
@@ -680,12 +746,44 @@ bool is_bulk_delete(const std::string& /*executable*/, const std::vector<std::st
     return recursive || wildcard || targets == 0 || targets >= 2;
 }
 
+bool system_modification_command(const std::string& executable, const std::vector<std::string>& tokens) {
+    if (system_commands().contains(executable)) return true;
+    if (executable == "reg") {
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::string action = lower_ascii(tokens[index]);
+            if (action == "query" || action == "export") return false;
+            if (action == "add" || action == "delete" || action == "import" || action == "copy" ||
+                action == "restore" || action == "load" || action == "unload" || action == "save") return true;
+        }
+        return false;
+    }
+    if (executable == "sc") {
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::string action = lower_ascii(tokens[index]);
+            if (action == "query" || action == "queryex" || action == "qc" || action == "queryfailure" ||
+                action == "getdisplayname" || action == "getkeyname" || action == "enumdepend") return false;
+            if (!action.empty() && !action.starts_with("-") && !action.starts_with("/")) return true;
+        }
+        return false;
+    }
+    if (executable == "taskkill" || executable == "stop-process" || executable == "kill") {
+        static const std::set<std::string> critical = {
+            "lsass", "csrss", "wininit", "winlogon", "services", "smss", "registry", "dwm", "fontdrvhost"
+        };
+        for (const std::string& token : tokens) {
+            if (critical.contains(canonical_executable(token))) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 } // namespace
 
 CommandValidator::CommandValidator(const CommandPolicy& policy, const WorkspaceManager& workspace, const PermissionManager& permissions)
     : policy_(policy), workspace_(workspace), permissions_(permissions) {
-    for (const std::string& item : policy.allowed_executables) allowed_.insert(lower_ascii(trim(item)));
-    for (const std::string& item : policy.blocked_executables) blocked_.insert(lower_ascii(trim(item)));
+    for (const std::string& item : policy.allowed_executables) allowed_.insert(canonical_executable(item));
+    for (const std::string& item : policy.blocked_executables) blocked_.insert(canonical_executable(item));
 }
 
 ValidationResult CommandValidator::validate(const std::string& command, std::string shell, const fs::path& cwd) const {
@@ -704,6 +802,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
         throw PermissionDenied("命令包含空的连接段，已拒绝执行。");
     }
     auto add_issue = [&](ValidationIssue issue) { append_issue(result.issues, std::move(issue)); };
+    static thread_local int nested_validation_depth = 0;
     bool first_segment = true;
     for (const std::string& segment : segments) {
         const std::vector<std::string> tokens = tokenize(segment, shell);
@@ -716,44 +815,83 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
             result.primary_executable = executable;
             first_segment = false;
         }
+        bool nested_handled = false;
+        if (shell_executables().contains(executable)) {
+            const NestedShellInvocation nested = extract_nested_shell_invocation(executable, tokens);
+            if (nested.recognized) {
+                nested_handled = true;
+                if (nested.has_command) {
+                    if (nested_validation_depth >= 4) {
+                        ValidationIssue issue;
+                        issue.kind = "nested_shell";
+                        issue.message = "嵌套 Shell 层数过深，无法完成静态检查，需要确认";
+                        add_issue(std::move(issue));
+                    } else {
+                        ++nested_validation_depth;
+                        bool inner_ok = true;
+                        ValidationResult inner;
+                        try {
+                            inner = validate(nested.command, nested.shell, cwd);
+                        } catch (const PermissionDenied& error) {
+                            inner_ok = false;
+                            --nested_validation_depth;
+                            ValidationIssue issue;
+                            issue.kind = "nested_shell";
+                            issue.message = "无法解析嵌套 Shell 命令：" + std::string(error.what());
+                            add_issue(std::move(issue));
+                        } catch (...) {
+                            --nested_validation_depth;
+                            throw;
+                        }
+                        if (inner_ok) {
+                            --nested_validation_depth;
+                            for (const ValidationIssue& issue : inner.issues) append_issue(result.issues, issue);
+                            result.risks.insert(result.risks.end(), inner.risks.begin(), inner.risks.end());
+                        }
+                    }
+                }
+            }
+        }
         const bool ruled = permissions_.command_rule_matches(executable);
         if (ruled) {
             // 用户已选择「始终允许」该程序：跳过程序级白名单检查，但仍执行高风险分类、路径与环境变量边界检查。
         } else {
             result.has_unruled_segments = true;
-            if (script_block) {
+            if (script_block && !nested_handled) {
                 ValidationIssue issue;
                 issue.kind = "script_block";
                 issue.message = "检测到未检查的脚本块或高风险 .NET 静态调用";
                 add_issue(std::move(issue));
             }
             bool program_flagged = false;
-            if (blocked_.contains(executable)) {
-                ValidationIssue issue;
-                issue.kind = "blocked_executable";
-                issue.message = "命令 [" + tokens.front() + "] 在 blocked_executables 禁止列表中";
-                add_issue(std::move(issue));
-                program_flagged = true;
-            }
-            if (shell_executables().contains(executable) && !policy_.allow_nested_shell) {
-                ValidationIssue issue;
-                issue.kind = "nested_shell";
-                issue.message = "检测到嵌套 Shell 调用 [" + tokens.front() + "]";
-                add_issue(std::move(issue));
-                program_flagged = true;
-            }
-            if (!program_flagged && !allowed_.contains(executable)) {
-                ValidationIssue issue;
-                issue.kind = "not_allowed";
-                issue.message = "命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
-                issue.requires_approval = false; // 默认 ask 模式按风险审批，不再按白名单逐条拦截普通程序
-                add_issue(std::move(issue));
+            if (!nested_handled) {
+                if (blocked_.contains(executable)) {
+                    ValidationIssue issue;
+                    issue.kind = "blocked_executable";
+                    issue.message = "命令 [" + tokens.front() + "] 在 blocked_executables 禁止列表中";
+                    add_issue(std::move(issue));
+                    program_flagged = true;
+                }
+                if (shell_executables().contains(executable) && !policy_.allow_nested_shell) {
+                    ValidationIssue issue;
+                    issue.kind = "nested_shell";
+                    issue.message = "检测到嵌套 Shell 调用 [" + tokens.front() + "]";
+                    add_issue(std::move(issue));
+                    program_flagged = true;
+                }
+                if (!program_flagged && !allowed_.contains(executable)) {
+                    ValidationIssue issue;
+                    issue.kind = "not_allowed";
+                    issue.message = "命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
+                    issue.requires_approval = false; // 默认 ask 模式按风险审批，不再按白名单逐条拦截普通程序
+                    add_issue(std::move(issue));
+                }
             }
             append_inline_code_issues(executable, tokens, policy_.allow_inline_code, result.issues);
         }
         const auto command_risks = classify_risks(executable, segment, tokens);
         result.risks.insert(result.risks.end(), command_risks.begin(), command_risks.end());
-        if (policy_.restrict_paths_to_workspace) validate_paths(executable, tokens, cwd, result.issues, shell);
+        if (policy_.restrict_paths_to_workspace && !nested_handled) validate_paths(executable, tokens, cwd, result.issues, shell);
     }
     if (shell == "powershell") validate_embedded_commands(command, cwd, 1, result);
     std::vector<Risk> unique;
@@ -984,6 +1122,7 @@ void CommandValidator::validate_embedded_commands(const std::string& command, co
                 ValidationIssue issue;
                 issue.kind = "not_allowed";
                 issue.message = "子表达式中的命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
+                issue.requires_approval = false;
                 add_issue(std::move(issue));
             }
             append_inline_code_issues(executable, tokens, policy_.allow_inline_code, result.issues);
@@ -1011,7 +1150,17 @@ std::string canonical_executable(const std::string& value) {
         cleaned = cleaned.substr(1, cleaned.size() - 2);
     }
     const std::size_t position = cleaned.find_last_of("\\/");
-    return lower_ascii(position == std::string::npos ? cleaned : cleaned.substr(position + 1));
+    std::string name = lower_ascii(position == std::string::npos ? cleaned : cleaned.substr(position + 1));
+    // Windows 可执行文件常带 .exe / .cmd / .bat 后缀；统一成无后缀的命令名，
+    // 避免 curl.exe 与 curl、powershell.exe 与 powershell 被当成两个程序而触发误拦截/规则失效。
+    static const std::vector<std::string> suffixes = {".exe", ".cmd", ".bat", ".com"};
+    for (const std::string& suffix : suffixes) {
+        if (name.size() > suffix.size() && name.ends_with(suffix)) {
+            name.resize(name.size() - suffix.size());
+            break;
+        }
+    }
+    return name;
 }
 
 std::vector<std::string> split_command_chains(const std::string& command, const std::string& shell) {
@@ -1114,7 +1263,7 @@ std::vector<Risk> classify_risks(const std::string& executable, const std::strin
     if (overwrite_commands().contains(executable)) add_risk(risks, "overwrite", "覆盖或移动", "该命令可能覆盖、移动或重命名已有内容。", true);
     if (format_commands().contains(executable)) add_risk(risks, "format", "格式化", "该命令可能清除整个卷上的数据。");
     if (permission_commands().contains(executable)) add_risk(risks, "permission", "权限或所有者修改", "该命令可能改变文件 ACL 或系统权限。");
-    if (system_commands().contains(executable)) add_risk(risks, "system", "系统级修改", "该命令可能修改系统状态、服务、进程或注册表。");
+    if (system_modification_command(executable, tokens)) add_risk(risks, "system", "系统级修改", "该命令可能修改系统状态、服务、进程、环境变量或注册表。");
     if (std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) { return token == ">" || token == ">>"; })) {
         add_risk(risks, "overwrite", "重定向写入", "输出重定向会创建、覆盖或追加文件。", true);
     }

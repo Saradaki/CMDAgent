@@ -508,7 +508,7 @@ std::string extract_html_text(std::string html, std::string& title_out) {
 const json& tool_schemas() {
     static const json schemas = json::array({
         json{{"type", "function"}, {"function", {
-            {"name", "run_command"}, {"description", "在 Windows 上执行 CMD 或 PowerShell 命令并返回退出码与输出。常见命令、无害 Python 内联计算以及工作区内的常规文件写入/重定向直接执行；删除、系统级修改、未知命令和越界路径需要授权（或在智能/完全权限模式下自动放行）。"},
+            {"name", "run_command"}, {"description", "在 Windows 上执行 CMD 或 PowerShell 命令并返回退出码与输出。默认按风险审批：普通 CMD/PowerShell、curl/curl.exe 等网络与开发命令、嵌套执行安全命令、Python 内联、工作区常规写入、任意目录读取直接执行；只对批量删除、持久化修改系统/环境变量/注册表、格式化/权限/关机等系统操作、高风险脚本块或越界写入请求授权。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"command", {{"type", "string"}, {"description", "要执行的完整命令。"}}},
                 {"shell", {{"type", "string"}, {"enum", {"cmd", "powershell"}}, {"description", "默认使用配置的 default_shell。"}}},
@@ -517,7 +517,7 @@ const json& tool_schemas() {
             }}, {"required", {"command"}}}}
         }}},
         json{{"type", "function"}, {"function", {
-            {"name", "read_file"}, {"description", "读取文本文件（UTF-8）。读取工作区外文件时需要授权。大文件可用 offset（起始行，1 起）与 limit（行数）分段读取。"},
+            {"name", "read_file"}, {"description", "读取文本文件（UTF-8）。可以直接读取本机任意有权限的文件路径，无需先复制到工作区。大文件可用 offset（起始行，1 起）与 limit（行数）分段读取。"},
             {"parameters", {{"type", "object"}, {"properties", {
                 {"path", {{"type", "string"}, {"description", "文件路径，相对主工作区或绝对路径。"}}},
                 {"offset", {{"type", "integer"}, {"minimum", 1}, {"description", "起始行号（1 起），默认 1。"}}},
@@ -701,9 +701,12 @@ std::string Agent::run(const std::string& user_input, int max_iterations) {
     // 语气文件只随请求中的最后一条 user 消息发出，不写回 messages_，避免污染会话历史与重复堆积。
     const std::string active_role = config_.roles.active;
     const std::string role_tone = load_role_tone(active_role);
-    const int iteration_limit = max_iterations != 0 ? max_iterations : config_.agent.max_iterations;
-    if (iteration_limit <= 0) throw ConfigError("最大迭代次数必须大于 0。");
-    for (int iteration = 1; iteration <= iteration_limit; ++iteration) {
+    if (max_iterations < -1) throw ConfigError("最大迭代次数不能小于 -1（-1 表示使用配置，0 表示不限制）。");
+    const int iteration_limit = max_iterations >= 0 ? max_iterations : config_.agent.max_iterations;
+    if (iteration_limit < 0) throw ConfigError("最大迭代次数不能为负数；0 表示不限制。");
+    // 默认 max_iterations=0：不限制单轮工具调用步数，直到模型给出最终回答或用户取消。
+    // 仍保留用户在配置/命令行显式设置正数上限的能力。
+    for (int iteration = 1; iteration_limit <= 0 || iteration <= iteration_limit; ++iteration) {
         if (cancel_requested()) throw CancelledByUser("已取消当前任务。");
         trim_history();
         emit("iteration", {{"current", iteration}, {"maximum", iteration_limit}});
@@ -902,6 +905,9 @@ std::string Agent::call_tool(const std::string& name, const json& arguments) {
 }
 
 fs::path Agent::authorize_path(const std::string& value, const std::string& access, const fs::path& cwd) {
+    // 与主流 Agent（Codex / Claude Code 等）一致：文件读取遵循 OS 权限，默认不限制在工作区内；
+    // 写入仍留在工作区边界内，越界写入必须经用户授权。
+    if (access == "read") return workspace_.resolve(value, cwd);
     return permissions_.authorize_path(workspace_, value, access, cwd);
 }
 
@@ -1405,7 +1411,22 @@ void Agent::trim_history() {
         }
     }
     int dropped = 0;
+    const std::string tool_marker = "（较早的工具结果已省略";
     while (static_cast<int>(total_chars()) > limit) {
+        // 单轮长任务（可能包含上百次工具调用）即使只有一条 user 消息，也必须限制上下文：
+        // 先将最早的大块 tool 结果替换为占位说明，保留最近工具结果与调用链结构。
+        bool trimmed_tool = false;
+        for (std::size_t index = 2; index < messages_.size(); ++index) {
+            json& message = messages_[index];
+            if (!message.is_object() || message.value("role", "") != "tool" || !message.contains("content") || !message.at("content").is_string()) continue;
+            const std::string& content = message.at("content").get_ref<const std::string&>();
+            if (content.size() <= 160 || content.starts_with(tool_marker)) continue;
+            const std::size_t original_size = content.size();
+            message["content"] = tool_marker + "，原长度 " + std::to_string(original_size) + " 字符；如需查看请重新调用工具）";
+            trimmed_tool = true;
+            break;
+        }
+        if (trimmed_tool) continue;
         // messages_[0] 是系统提示，messages_[1] 起是最早一轮对话；找到下一条 user 消息的位置，
         // 删除 [1, second_user) 之间的整轮旧消息，让第二条 user 消息成为新的最早一轮。
         std::size_t second_user = 0;
@@ -1413,6 +1434,11 @@ void Agent::trim_history() {
             if (messages_[index].value("role", "") == "user") { second_user = index; break; }
         }
         if (second_user <= 1) break;
+        bool has_earlier_user = false;
+        for (std::size_t index = 1; index < second_user; ++index) {
+            if (messages_[index].value("role", "") == "user") { has_earlier_user = true; break; }
+        }
+        if (!has_earlier_user) break;
         dropped += static_cast<int>(second_user - 1);
         messages_.erase(messages_.begin() + 1, messages_.begin() + static_cast<std::ptrdiff_t>(second_user));
     }
@@ -1458,7 +1484,7 @@ std::string Agent::system_prompt() const {
             mode_rule = "智能审批（smart）——只读与低风险操作、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；需要授权时先由审批模型判断，审批拒绝时再询问用户。";
             break;
         default:
-            mode_rule = "询问授权（ask）——常见命令、无害 Python 内联计算、MCP 工具、工作区常规文件写入直接放行；删除、系统级修改、未知命令和越界路径会询问用户（仅本次 / 本会话 / 永久 / 拒绝）。";
+            mode_rule = "询问授权（ask）——按风险审批：普通 CMD/PowerShell、curl/curl.exe 等低风险开发/网络命令、嵌套安全命令、环境变量读取、普通 Python/Node 内联、工作区单文件删除/常规写入、任意路径读取直接放行；只有批量删除、系统/环境变量/注册表持久化修改、格式化/权限/关机、高风险脚本块或越界写入才询问（仅本次 / 本会话 / 永久 / 拒绝）。";
     }
     std::string tools_text = "run_command、read_file、write_file、edit_file、list_directory、make_directory、glob、grep、ask_user、download_file、web_fetch";
     std::string mcp_context;

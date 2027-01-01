@@ -67,7 +67,8 @@ std::string derive_provider_name(const std::string& base_url);
 std::string normalize_base_url(const std::string& raw, const std::string& context = "base_url");
 
 struct AgentConfig {
-    int max_iterations = 16;
+    // 0 表示不限制单轮工具调用步数（默认）；用户可显式设置正数作为上限。
+    int max_iterations = 0;
     int max_tool_output_chars = 16000;
     int max_history_chars = 200000;
 };
