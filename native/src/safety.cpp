@@ -23,7 +23,12 @@ const std::set<std::string>& permission_commands() {
     return values;
 }
 const std::set<std::string>& system_commands() {
-    static const std::set<std::string> values = {"shutdown", "restart-computer", "stop-computer", "stop-process", "kill", "taskkill", "diskpart", "bcdedit", "reg", "sc"};
+    static const std::set<std::string> values = {
+        "shutdown", "restart-computer", "stop-computer", "stop-process", "kill", "taskkill",
+        "diskpart", "bcdedit", "reg", "reg.exe", "sc", "sc.exe",
+        "setx", "setx.exe",
+        "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty"
+    };
     return values;
 }
 const std::set<std::string>& write_commands() {
@@ -71,6 +76,21 @@ bool contains_risky_script_block(const std::string& command) {
         "getmethod", "getfield", "getproperty", "loadfrom", "loadfile", "begininvoke", "dynamicinvoke",
         "setattributes", "setcreationtime", "setlastwritetime", "encrypt", "decrypt", "open", "create"
     };
+    // 危险 .NET 类型的静态方法调用（[IO.File]::Delete、[IO.Directory]::Move、[Net.WebRequest]::Create 等）一律审批；
+    // 不限脚本块内外，避免直接写 [Environment]::SetEnvironmentVariable / [IO.File]::Delete 绕过。
+    static const std::vector<std::string> risky_static_types = {
+        "io.file]::delete", "io.file]::write", "io.file]::append", "io.file]::create", "io.file]::move",
+        "io.file]::copy", "io.file]::open",
+        "io.directory]::delete", "io.directory]::move", "io.directory]::create",
+        "io.filestream]::", "io.streamreader]::", "io.streamwriter]::",
+        "net.webclient]::", "net.webrequest]::", "net.httpwebrequest]::", "net.sockets.",
+        "diagnostics.process]::start", "diagnostics.process]::kill", "reflection.assembly]::", "activator]::",
+        "environment]::setenvironmentvariable", "io.compression.zipfile]::", "net.mail.smtpclient"
+    };
+    const std::string lower_command = lower_ascii(command);
+    for (const std::string& type : risky_static_types) {
+        if (lower_command.find(type) != std::string::npos) return true;
+    }
     char quote = 0;
     bool escaped = false;
     for (std::size_t index = 0; index < command.size(); ++index) {
@@ -130,17 +150,6 @@ bool contains_risky_script_block(const std::string& command) {
         // `=` 赋值在脚本块内一律谨慎处理；比较运算符是 -eq/-ne/-gt 等，不包含 `=`。
         if (code.find('=') != std::string::npos) return true;
         const std::string lower = lower_ascii(code);
-        // 危险 .NET 类型的静态方法调用（[IO.File]::Move、[IO.Directory]::Move、[Net.WebRequest]::Create 等）一律审批；
-        // 仅匹配具体危险类型，保留 [Math]::Abs、[IO.Path]::Combine、[Convert]:: 等安全用法。
-        static const std::vector<std::string> risky_static_types = {
-            "io.file]::", "io.directory]::", "io.filestream]::", "io.streamreader]::", "io.streamwriter]::",
-            "net.webclient]::", "net.webrequest]::", "net.httpwebrequest]::", "net.sockets.",
-            "diagnostics.process]::", "reflection.assembly]::", "activator]::", "environment]::",
-            "io.compression.zipfile]::", "net.mail.smtpclient"
-        };
-        for (const std::string& type : risky_static_types) {
-            if (lower.find(type) != std::string::npos) return true;
-        }
         // 标识符/命令名检查（同时识别带连字符的 cmdlet，例如 remove-item）。
         for (std::size_t pos = 0; pos < lower.size();) {
             const unsigned char ch = static_cast<unsigned char>(lower[pos]);
@@ -426,25 +435,31 @@ void append_issue(std::vector<ValidationIssue>& issues, ValidationIssue issue) {
     issues.push_back(std::move(issue));
 }
 
+bool inline_code_high_risk(const std::string& raw_code) {
+    const std::string lower = lower_ascii(raw_code);
+    static const std::vector<std::string> patterns = {
+        "rmtree", "removedirs", "os.remove", "os.unlink", "os.rmdir", "os.system", "os.popen",
+        "shutil.move", "shutil.rmtree", "subprocess", "child_process", "execsync", "spawnsync",
+        "process.kill", "taskkill", "stop-process", "stop-computer", "restart-computer",
+        "setx", "setenvironmentvariable", "winreg", "reg add", "reg delete", "reg import",
+        "reg restore", "reg load", "reg unload", "reg copy", "shutdown", "diskpart", "bcdedit",
+        "format-volume", "format c:", "invoke-expression", "downloadstring", "downloadfile",
+        "webclient", "httpwebrequest", "ctypes", "fs.rm(", "fs.rmdir(", "fs.unlink(",
+        "fs.rmsync", "fs.rmdirsync", "fs.unlinksync"
+    };
+    for (const std::string& pattern : patterns) {
+        if (lower.find(pattern) != std::string::npos) return true;
+    }
+    return false;
+}
+
 void append_inline_code_issues(const std::string& executable, const std::vector<std::string>& tokens, bool allow_inline_code, std::vector<ValidationIssue>& issues) {
     if (allow_inline_code) return;
-    bool harmless_python = false;
+    // 默认与商业 Agent 一致：普通内联脚本直接放行；只有出现批量删除、系统/环境变量修改、
+    // 子进程启动或下载执行等高风险特征时才要求确认。
     if (is_python_executable(executable)) {
-        const std::set<std::string> python_options = {"-c", "--command"};
-        harmless_python = is_harmless_python_inline(extract_inline_code(tokens, python_options));
-    }
-    if (harmless_python) return;
-    // python -m 可执行任意模块（如 http.server 暴露工作区、pip install 触发安装脚本），默认要求审批。
-    if (is_python_executable(executable)) {
-        for (std::size_t index = 1; index < tokens.size(); ++index) {
-            if (iequals(tokens[index], "-m")) {
-                ValidationIssue issue;
-                issue.kind = "inline_code";
-                issue.message = "检测到 [" + executable + "] -m 模块执行参数，可能运行任意模块代码";
-                append_issue(issues, std::move(issue));
-                return;
-            }
-        }
+        const std::string code = extract_inline_code(tokens, {"-c", "--command"});
+        if (!code.empty() && !inline_code_high_risk(code)) return;
     }
     static const std::map<std::string, std::set<std::string>> inline_options = {
         {"python", {"-c", "--command"}}, {"python.exe", {"-c", "--command"}}, {"py", {"-c", "--command"}},
@@ -454,24 +469,33 @@ void append_inline_code_issues(const std::string& executable, const std::vector<
     };
     const auto found = inline_options.find(executable);
     if (found == inline_options.end()) return;
+    std::string inline_code;
     for (std::size_t index = 1; index < tokens.size(); ++index) {
         const std::string lowered = lower_ascii(tokens[index]);
-        if (found->second.contains(lowered)) {
-            ValidationIssue issue;
-            issue.kind = "inline_code";
-            issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
-            append_issue(issues, std::move(issue));
-            return;
-        }
+        bool matched = false;
         for (const std::string& option : found->second) {
+            if (lowered == option) {
+                for (std::size_t rest = index + 1; rest < tokens.size(); ++rest) {
+                    if (!inline_code.empty()) inline_code += " ";
+                    inline_code += tokens[rest];
+                }
+                matched = true;
+                break;
+            }
             if (option.size() > 1 && lowered.starts_with(option) && lowered.size() > option.size()) {
-                ValidationIssue issue;
-                issue.kind = "inline_code";
-                issue.message = "检测到 [" + executable + "] 内联代码参数，可能绕过路径检查";
-                append_issue(issues, std::move(issue));
-                return;
+                inline_code = tokens[index].substr(option.size());
+                matched = true;
+                break;
             }
         }
+        if (matched) break;
+    }
+    if (inline_code.empty()) return;
+    if (inline_code_high_risk(inline_code)) {
+        ValidationIssue issue;
+        issue.kind = "inline_code";
+        issue.message = "检测到 [" + executable + "] 内联代码包含批量删除/系统修改/子进程/下载执行等高风险操作，需要确认";
+        append_issue(issues, std::move(issue));
     }
 }
 
@@ -480,6 +504,7 @@ void scan_environment_access(const std::string& command, const std::string& shel
         ValidationIssue issue;
         issue.kind = "environment_access";
         issue.message = message;
+        issue.requires_approval = false; // 只记录环境变量读取；持久化修改由 setx / SetEnvironmentVariable / 注册表规则防护
         append_issue(issues, std::move(issue));
     };
     if (shell == "powershell") {
@@ -630,6 +655,31 @@ std::vector<EmbeddedGroup> extract_powershell_embedded(const std::string& comman
     return groups;
 }
 
+// 只有真正可能造成批量破坏的删除才打断用户：
+// 递归删除、通配符删除、多目标删除，以及管道输入（没有显式单个目标）的删除。
+// 工作区内的单文件/空目录删除默认放行，越界写删仍由路径规则拦截。
+bool is_bulk_delete(const std::string& /*executable*/, const std::vector<std::string>& tokens) {
+    std::size_t head = 0;
+    if (tokens.size() >= 3 && tokens[1] == "=" && tokens[0].starts_with("$")) head = 2;
+    bool recursive = false;
+    bool wildcard = false;
+    std::size_t targets = 0;
+    for (std::size_t index = head + 1; index < tokens.size(); ++index) {
+        const std::string& token = tokens[index];
+        const std::string lower = lower_ascii(token);
+        if (lower == "-recurse" || lower == "-r" || lower == "-rf" || lower == "-fr" || lower == "--recursive" ||
+            lower == "/s" || lower == "-recurse:true") {
+            recursive = true;
+        }
+        if (token.find('*') != std::string::npos || token.find('?') != std::string::npos || token.find(',') != std::string::npos) {
+            wildcard = true;
+        }
+        if (token.starts_with("-") || (token.starts_with("/") && token.size() <= 4)) continue;
+        ++targets;
+    }
+    return recursive || wildcard || targets == 0 || targets >= 2;
+}
+
 } // namespace
 
 CommandValidator::CommandValidator(const CommandPolicy& policy, const WorkspaceManager& workspace, const PermissionManager& permissions)
@@ -666,12 +716,6 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
             result.primary_executable = executable;
             first_segment = false;
         }
-        if (shell == "cmd" && (executable == "set" || executable == "set.exe")) {
-            ValidationIssue issue;
-            issue.kind = "environment_access";
-            issue.message = "检测到 set 命令，可能读取 CMD 环境变量，需要确认";
-            add_issue(std::move(issue));
-        }
         const bool ruled = permissions_.command_rule_matches(executable);
         if (ruled) {
             // 用户已选择「始终允许」该程序：跳过程序级白名单检查，但仍执行高风险分类、路径与环境变量边界检查。
@@ -680,7 +724,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
             if (script_block) {
                 ValidationIssue issue;
                 issue.kind = "script_block";
-                issue.message = "检测到未检查的脚本块 { ... }";
+                issue.message = "检测到未检查的脚本块或高风险 .NET 静态调用";
                 add_issue(std::move(issue));
             }
             bool program_flagged = false;
@@ -702,6 +746,7 @@ ValidationResult CommandValidator::validate(const std::string& command, std::str
                 ValidationIssue issue;
                 issue.kind = "not_allowed";
                 issue.message = "命令 [" + tokens[head] + "] 不在 allowed_executables 允许列表中";
+                issue.requires_approval = false; // 默认 ask 模式按风险审批，不再按白名单逐条拦截普通程序
                 add_issue(std::move(issue));
             }
             append_inline_code_issues(executable, tokens, policy_.allow_inline_code, result.issues);
@@ -735,14 +780,20 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
         if (provider == ProviderKind::environment) {
             ValidationIssue issue;
             issue.kind = "environment_access";
-            issue.message = "检测到读取环境变量 [" + raw_token + "]，需要确认";
+            issue.message = "检测到读取环境变量 [" + raw_token + "]";
+            issue.requires_approval = false; // 读取环境变量不打断；只拦持久化修改
             add_issue(std::move(issue));
             return;
         }
         if (provider == ProviderKind::other) {
+            const std::string lower_exec = lower_ascii(executable);
+            const bool mutating = write_commands().contains(executable) || system_commands().contains(executable) ||
+                lower_exec.starts_with("set-") || lower_exec.starts_with("new-") || lower_exec.starts_with("remove-") ||
+                lower_exec.starts_with("clear-") || lower_exec.starts_with("add-");
             ValidationIssue issue;
             issue.kind = "provider_path";
-            issue.message = "检测到 PowerShell Provider 路径 [" + raw_token + "]，需要确认";
+            issue.message = "检测到 PowerShell Provider 路径 [" + raw_token + "]";
+            issue.requires_approval = mutating;
             add_issue(std::move(issue));
             return;
         }
@@ -773,16 +824,17 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
             }
         }
         const std::string expanded = expand_path_variables(candidate.value);
+        const std::string required = !candidate.access.empty()
+            ? candidate.access
+            : (write_commands().contains(executable) ? "write" : "read");
         if (has_unresolved_dynamic_path(expanded)) {
             ValidationIssue issue;
             issue.kind = "dynamic_path";
             issue.message = "无法静态确认动态路径 [" + raw_token + "]";
+            issue.requires_approval = required == "write";
             add_issue(std::move(issue));
             return;
         }
-        const std::string required = !candidate.access.empty()
-            ? candidate.access
-            : (write_commands().contains(executable) ? "write" : "read");
         const fs::path resolved = workspace_.resolve(expanded, cwd);
         const PathCheck check = workspace_.check_path(resolved, required, cwd);
         if (check.allowed || permissions_.path_allowed(resolved, required)) return;
@@ -800,6 +852,7 @@ void CommandValidator::validate_paths(const std::string& executable, const std::
         issue.message = check.root_denied
             ? "工作区 [" + path_text(check.matched_root) + "] 不允许" + access_label(required) + "：" + path_text(resolved)
             : "路径超出已授权工作区：" + path_text(resolved);
+        issue.requires_approval = required == "write"; // 读取任意路径默认放行；越界写入仍确认
         add_issue(std::move(issue));
     };
 
@@ -1054,7 +1107,10 @@ std::vector<std::string> tokenize(const std::string& segment, const std::string&
 std::vector<Risk> classify_risks(const std::string& executable, const std::string& segment, const std::vector<std::string>& tokens) {
     std::vector<Risk> risks;
     const std::string lowered = lower_ascii(segment);
-    if (delete_commands().contains(executable)) add_risk(risks, "delete", "删除或清空", "该命令可能永久删除文件、目录或清空内容。");
+    if (delete_commands().contains(executable)) {
+        if (is_bulk_delete(executable, tokens)) add_risk(risks, "delete", "批量删除", "递归、通配符、多目标或管道删除可能一次删除大量文件。");
+        else add_risk(risks, "delete", "删除单个文件或目录", "仅删除工作区内的单个目标。", true);
+    }
     if (overwrite_commands().contains(executable)) add_risk(risks, "overwrite", "覆盖或移动", "该命令可能覆盖、移动或重命名已有内容。", true);
     if (format_commands().contains(executable)) add_risk(risks, "format", "格式化", "该命令可能清除整个卷上的数据。");
     if (permission_commands().contains(executable)) add_risk(risks, "permission", "权限或所有者修改", "该命令可能改变文件 ACL 或系统权限。");
@@ -1072,8 +1128,10 @@ std::vector<Risk> classify_risks(const std::string& executable, const std::strin
         if (lowered.find("push") != std::string::npos && (lowered.find("--force") != std::string::npos || lowered.find(" -f") != std::string::npos)) add_risk(risks, "system", "Git 强制推送", "强制推送可能重写远程历史。");
         if (lowered.find("config") != std::string::npos && (lowered.find("--global") != std::string::npos || lowered.find("--system") != std::string::npos)) add_risk(risks, "system", "Git 全局配置", "git config --global/--system 会修改用户或系统级 Git 配置，可能影响后续所有仓库（如 core.sshCommand 可致代码执行）。");
     }
-    if (executable == "robocopy" && std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) { return iequals(token, "/mir"); })) {
-        add_risk(risks, "delete", "镜像同步删除", "robocopy /MIR 会删除目标目录中源不存在的文件，等同于破坏性同步。");
+    if (executable == "robocopy" && std::any_of(tokens.begin(), tokens.end(), [](const std::string& token) {
+            return iequals(token, "/mir") || iequals(token, "/purge");
+        })) {
+        add_risk(risks, "delete", "镜像同步删除", "robocopy /MIR 或 /PURGE 会删除目标目录中源不存在的文件，等同于破坏性同步。");
     }
     return risks;
 }

@@ -12,6 +12,7 @@ struct ValidationIssue {
     std::string rule_dir;     // 允许后写入 path 规则的目录（kind == path）
     bool root_denied = false;
     std::string matched_root;
+    bool requires_approval = true; // false = 仅记录/诊断，不打断用户
 };
 
 struct ValidationResult {

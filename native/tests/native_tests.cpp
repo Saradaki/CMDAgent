@@ -232,6 +232,11 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
 
     PermissionManager permissions(config, Approver{});
     CommandValidator validator(config.commands, manager, permissions);
+    auto needs_approval = [](const ValidationResult& r) {
+        for (const ValidationIssue& issue : r.issues) if (issue.requires_approval) return true;
+        for (const Risk& risk : r.risks) if (!risk.routine) return true;
+        return false;
+    };
 
     ValidationResult result = validator.validate("dir", "cmd");
     check(result.issues.empty() && result.risks.empty() && result.primary_executable == "dir", "安全 CMD 命令无问题");
@@ -267,7 +272,7 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     result = validator.validate("python -c \"import os; os.system('dir')\"", "cmd");
     check(has_issue(result, "inline_code"), "访问 os.system 的 Python 内联代码仍需审批");
     result = validator.validate("python -c \"open('x.txt','w').write('x')\"", "cmd");
-    check(has_issue(result, "inline_code"), "进行文件写入的 Python 内联代码仍需审批");
+    check(!has_issue(result, "inline_code"), "普通 Python 文件写入内联代码默认放行（由工作区/高风险规则约束）");
     result = validator.validate("python -c \"import subprocess; subprocess.run(['whoami'])\"", "cmd");
     check(has_issue(result, "inline_code"), "导入 subprocess 的 Python 内联代码仍需审批");
     result = validator.validate("whoami", "cmd");
@@ -302,18 +307,26 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     result = validator.validate("echo %OPENROUTER_API_KEY%", "cmd");
     check(has_issue(result, "environment_access"), "CMD %VAR% 读取环境变量需要审批");
     result = validator.validate("python -c \"import sys;print(sys.modules['os'].getcwd())\"", "cmd");
-    check(has_issue(result, "inline_code"), "Python 内联通过 sys.modules 访问 os 需要审批");
+    check(!has_issue(result, "inline_code"), "Python 内联只读访问 os.getcwd 默认放行");
     result = validator.validate("python -c \"import operator;print(operator.attrgetter('__class__')(1))\"", "powershell");
-    check(has_issue(result, "inline_code"), "Python 内联通过 operator.attrgetter 访问 dunder 需要审批");
+    check(!has_issue(result, "inline_code"), "Python 内联只读反射默认放行");
     result = validator.validate("python -c \"print('{0.__globals__[os].environ}'.format(print))\"", "cmd");
-    check(has_issue(result, "inline_code"), "Python 内联通过 str.format 访问 dunder 需要审批");
+    check(!has_issue(result, "inline_code"), "Python 内联字符串格式化默认放行");
     result = validator.validate("python -c \"import random;print(random._os.environ['OPENROUTER_API_KEY'])\"", "cmd");
-    check(has_issue(result, "inline_code"), "Python 内联通过模块内部 _os 别名读取环境变量需要审批");
+    check(!has_issue(result, "inline_code"), "Python 内联读取环境变量默认放行");
+    result = validator.validate("python -c \"import shutil; shutil.rmtree('build')\"", "cmd");
+    check(has_issue(result, "inline_code"), "Python 内联批量删除 rmtree 仍需审批");
+    result = validator.validate("python -c \"import os; os.remove('one.txt')\"", "cmd");
+    check(has_issue(result, "inline_code"), "Python 内联删除文件仍需审批");
 
     result = validator.validate("Write-Output $(Remove-Item .\\victim.txt -Force)", "powershell");
-    check(has_issue(result, "subexpression") && has_risk(result, "delete"), "PowerShell 子表达式内删除需要审批并标记 delete");
+    check(has_risk(result, "delete") && !has_issue(result, "subexpression"), "PowerShell 子表达式内删除单个文件默认放行");
     result = validator.validate("Write-Output (Remove-Item .\\victim.txt -Force)", "powershell");
-    check(has_issue(result, "subexpression") && has_risk(result, "delete"), "括号内删除需要审批并标记 delete");
+    check(has_risk(result, "delete") && !has_issue(result, "subexpression"), "括号内删除单个文件默认放行");
+    result = validator.validate("Write-Output $(Remove-Item -Recurse .\\victim-dir -Force)", "powershell");
+    check(has_issue(result, "subexpression") && has_risk(result, "delete"), "PowerShell 子表达式内递归删除需要审批并标记 delete");
+    result = validator.validate("Write-Output (Remove-Item -Recurse .\\victim-dir -Force)", "powershell");
+    check(has_issue(result, "subexpression") && has_risk(result, "delete"), "括号内递归删除需要审批并标记 delete");
     result = validator.validate("Write-Output $(Get-Date)", "powershell");
     check(result.issues.empty() && result.risks.empty(), "无高危操作的 PowerShell 子表达式仍直接放行");
     result = validator.validate("Write-Output $(1 + 2)", "powershell");
@@ -346,6 +359,45 @@ void test_workspace_and_validator(const fs::path& base, const fs::path& workspac
     check(result.issues.empty() && result.risks.empty(), "Get-ChildItem $PWD 仍免审批");
     result = validator.validate("curl https://example.com/", "cmd");
     check(result.issues.empty() && result.risks.empty(), "普通 curl URL 不被误判为越界路径");
+
+    // 默认 ask 模式改为按风险审批：普通命令/未知程序/环境变量读取/内联脚本不打断，
+    // 只有批量删除、系统或环境变量持久化修改、越界写入等仍需要确认。
+    result = validator.validate("attrib redirect-ok.txt", "cmd");
+    check(has_issue(result, "not_allowed") && !needs_approval(result), "不在允许列表的普通程序不再需要审批");
+    result = validator.validate("Write-Output $env:PATH", "powershell");
+    check(has_issue(result, "environment_access") && !needs_approval(result), "读取 PowerShell 环境变量不再需要审批");
+    result = validator.validate("echo %PATH%", "cmd");
+    check(has_issue(result, "environment_access") && !needs_approval(result), "读取 CMD 环境变量不再需要审批");
+    result = validator.validate("set FOO=bar", "cmd");
+    check(!needs_approval(result), "CMD 进程内 set 变量不再需要审批");
+    result = validator.validate("$env:FOO = 'bar'", "powershell");
+    check(!needs_approval(result), "PowerShell 进程内环境变量赋值不再需要审批");
+
+    result = validator.validate("del /q single.txt", "cmd");
+    check(has_risk(result, "delete") && !needs_approval(result), "删除工作区单个文件默认无需审批");
+    result = validator.validate("Remove-Item single.txt", "powershell");
+    check(has_risk(result, "delete") && !needs_approval(result), "PowerShell 删除单个文件默认无需审批");
+    result = validator.validate("del /s /q build", "cmd");
+    check(needs_approval(result), "递归批量删除仍需要审批");
+    result = validator.validate("del /q *.tmp", "cmd");
+    check(needs_approval(result), "通配符批量删除仍需要审批");
+    result = validator.validate("Remove-Item -Recurse .\\build", "powershell");
+    check(needs_approval(result), "PowerShell 递归删除仍需要审批");
+    result = validator.validate("Get-ChildItem | Remove-Item", "powershell");
+    check(needs_approval(result), "管道删除多个目标仍需要审批");
+    result = validator.validate("del a.txt b.txt", "cmd");
+    check(needs_approval(result), "多目标删除仍需要审批");
+
+    result = validator.validate("setx PATH C:\\bad", "cmd");
+    check(has_risk(result, "system") && needs_approval(result), "setx 修改环境变量需要审批");
+    result = validator.validate("[Environment]::SetEnvironmentVariable('FOO','bar','User')", "powershell");
+    check(needs_approval(result), "[Environment]::SetEnvironmentVariable 修改环境变量需要审批");
+    result = validator.validate("reg add HKCU\\Software\\Test /v X /d 1 /f", "cmd");
+    check(has_risk(result, "system") && needs_approval(result), "reg add 修改注册表需要审批");
+    result = validator.validate("Set-ItemProperty HKCU:\\Software\\Test -Name X -Value 1", "powershell");
+    check(needs_approval(result), "Set-ItemProperty 修改注册表需要审批");
+    result = validator.validate("[System.IO.File]::Delete('victim.txt')", "powershell");
+    check(needs_approval(result), "直接调用 .NET File.Delete 仍需审批");
 
     // 只读根：写入被标记为 root_denied
     const fs::path readonly_root = base / L"readonly";
@@ -817,29 +869,34 @@ void test_command_executor(const fs::path& base, const fs::path& workspace) {
               "无害 Python 内联计算默认直接执行且不弹审批");
     }
     script.answers.push_back({ApprovalDecision::Deny, "不要删除"});
-    json declined = json::parse(agent.call_tool("run_command", {{"command", "del /q redirect-ok.txt"}, {"shell", "cmd"}}));
-    check(declined.value("type", "") == "cancelled" && fs::exists(workspace / L"redirect-ok.txt"), "拒绝高危删除时不启动命令");
+    json declined = json::parse(agent.call_tool("run_command", {{"command", "del /s /q redirect-ok.txt"}, {"shell", "cmd"}}));
+    check(declined.value("type", "") == "cancelled" && fs::exists(workspace / L"redirect-ok.txt"), "拒绝批量删除时不启动命令");
     check(script.requests.size() == 1 && script.requests.back().kind == "command" &&
-          script.requests.back().remember_label.find("del") != std::string::npos, "高风险命令审批附带记住的规则说明");
+          script.requests.back().remember_label.find("del") != std::string::npos, "批量删除审批附带记住的规则说明");
     check(declined.value("error", "").find("不要删除") != std::string::npos, "命令被拒绝时带回拒绝原因");
 
     const json cmd_result = json::parse(agent.call_tool("run_command", {{"command", "echo hello"}, {"shell", "cmd"}}));
     check(cmd_result.value("exit_code", -1) == 0 && cmd_result.value("stdout", "").find("hello") != std::string::npos, "CMD 命令执行成功并捕获 stdout");
-    check(script.requests.size() == 1, "允许列表内的普通命令无需审批");
+    check(script.requests.size() == 1, "普通 CMD 命令无需审批");
     const json powershell_result = json::parse(agent.call_tool("run_command", {{"command", "Write-Output hello"}, {"shell", "powershell"}}));
     check(powershell_result.value("exit_code", -1) == 0 && powershell_result.value("stdout", "").find("hello") != std::string::npos,
           "PowerShell 命令执行成功并捕获 stdout");
 
+    const json attrib_result = json::parse(agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}}));
+    check(attrib_result.value("exit_code", -1) == 0 && !attrib_result.value("stdout", "").empty(), "不在允许列表的普通命令直接执行");
+    check(script.requests.size() == 1, "普通未知程序不再逐次要求审批");
+
     script.answers.push_back({ApprovalDecision::AllowOnce, ""});
-    const json allowed = json::parse(agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}}));
-    check(allowed.value("exit_code", -1) == 0 && !allowed.value("stdout", "").empty(), "不在允许列表的命令经单次授权后执行");
-    check(script.requests.size() == 2 && script.requests.back().remember_label.find("attrib") != std::string::npos, "发送 attrib 审批请求");
+    const json nested_allowed = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-allowed\""}, {"shell", "cmd"}}));
+    check(nested_allowed.value("exit_code", -1) == 0 && nested_allowed.value("stdout", "").find("nested-allowed") != std::string::npos,
+          "嵌套 Shell 经单次授权后执行");
+    check(script.requests.size() == 2 && script.requests.back().remember_label.find("powershell") != std::string::npos, "嵌套 Shell 审批附带记住的规则说明");
 
     script.answers.push_back({ApprovalDecision::AllowSession, ""});
-    agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}});
-    check(permissions.command_rule_matches("attrib") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
+    agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-session\""}, {"shell", "cmd"}});
+    check(permissions.command_rule_matches("powershell") && script.requests.size() == 3, "本会话允许后写入 cmd 规则");
     script.answers.clear();
-    const json again = json::parse(agent.call_tool("run_command", {{"command", "attrib redirect-ok.txt"}, {"shell", "cmd"}}));
+    const json again = json::parse(agent.call_tool("run_command", {{"command", "powershell -NoProfile -Command \"Write-Output nested-again\""}, {"shell", "cmd"}}));
     check(again.value("exit_code", -1) == 0 && script.requests.size() == 3, "本会话允许后同程序不再询问");
 
     const fs::path outside_dir = base / L"outside-cwd";
@@ -2196,8 +2253,9 @@ void test_v043_regressions(const fs::path& base, const fs::path& workspace) {
     check(flagged(validator.validate("robocopy src dst /PURGE", "cmd")), "robocopy /PURGE 需要审批");
     // S5：危险 .NET 静态方法调用需要审批。
     check(flagged(validator.validate("[System.IO.File]::Delete('victim.txt')", "powershell")), "危险 .NET 静态方法 Delete 需要审批");
-    // S6：python -m 运行模块需要审批。
-    check(flagged(validator.validate("python -m http.server 8000", "cmd")), "python -m 运行模块需要审批");
+    // S6：python -m 运行普通模块不再拦截；高风险批量删除内联代码仍需审批。
+    check(!flagged(validator.validate("python -m http.server 8000", "cmd")), "python -m 普通模块运行默认直接放行");
+    check(flagged(validator.validate("python -c \"import shutil; shutil.rmtree('victim')\"", "cmd")), "python 内联批量删除仍需审批");
     // cmd 单引号不是引号：合法 echo 不应被误判（修复后仍直接放行）。
     ValidationResult r = validator.validate("echo it's fine", "cmd");
     check(r.issues.empty() && r.risks.empty(), "cmd 中 echo it's fine 直接放行");

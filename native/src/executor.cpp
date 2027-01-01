@@ -245,14 +245,20 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
                 pending_risks.push_back(risk);
             }
         }
+        std::vector<ValidationIssue> pending_issues;
+        for (const ValidationIssue& issue : validation.issues) {
+            // 默认 ask 模式按风险审批：普通未知程序、环境变量读取、无害内联代码等不打断；
+            // 越界写入、批量删除、系统/注册表修改、嵌套 Shell 等仍需要确认。
+            if (issue.requires_approval) pending_issues.push_back(issue);
+        }
         const bool confirm_all = config_.commands.confirm_all_commands && validation.has_unruled_segments;
-        if (!validation.issues.empty() || !pending_risks.empty() || confirm_all) {
+        if (!pending_issues.empty() || !pending_risks.empty() || confirm_all) {
             PermissionRequest request;
             request.kind = "command";
             request.title = "执行命令";
             request.detail = "[" + shell + "] " + command + "\n工作目录：" + path_text(working_directory);
             bool command_level = confirm_all || !pending_risks.empty();
-            for (const ValidationIssue& issue : validation.issues) {
+            for (const ValidationIssue& issue : pending_issues) {
                 request.reasons.push_back(issue.message);
                 if (issue.kind != "path") command_level = true;
             }
@@ -264,7 +270,7 @@ ExecutionResult CommandExecutor::execute(const std::string& command, std::string
                 rules.push_back("cmd:" + validation.primary_executable);
                 labels.push_back("以 " + validation.primary_executable + " 开头的命令");
             }
-            for (const ValidationIssue& issue : validation.issues) {
+            for (const ValidationIssue& issue : pending_issues) {
                 if (issue.kind != "path" || issue.rule_dir.empty()) continue;
                 const std::string rule = "path:" + issue.access + ":" + issue.rule_dir;
                 if (std::find(rules.begin(), rules.end(), rule) != rules.end()) continue;

@@ -101,7 +101,7 @@ QA mock server 已启动：
 - 发送包含 **“工具”** 的任务：模型第一次返回调用 `mcp__remote__echo`（需先添加名为 `remote` 的 HTTP MCP 服务）。
 - 发送包含 **“过期工具”** 的任务：调用 `mcp__remote__expire`，触发服务端 404，验证客户端自动重新 `initialize` 并重试。
 - 发送包含 **“计算”** 的任务：调用 `run_command` 执行 `python -c "print(40+2)"`，用于验证默认权限下无害 Python 内联计算直接放行（不弹审批，工具结果含 `42`）。
-- 发送包含 **“待审批”** 的任务：调用 `run_command` 执行 `attrib`（不在默认允许列表），用于验证审批面板与 `y/s/a/n`；管道/脚本测试时在下一行输入 `y` 即可。
+- 发送包含 **“待审批”** 的任务：调用 `run_command` 执行 `cmd /c echo nested`（嵌套 Shell）或批量删除，用于验证审批面板与 `y/s/a/n`；管道/脚本测试时在下一行输入 `y` 即可。
 - 发送包含 **“cmd原生”** 的任务：模型调用 `run_command(shell="cmd")` 自动执行 `echo CMD-NATIVE-OK`，用于验证原生 CMD 自动编写并执行（预期输出 `CMD-NATIVE-OK`、退出码 0）。
 - 发送包含 **“ps原生”** 的任务：模型调用 `run_command(shell="powershell")` 自动执行 `Write-Output 'PS-NATIVE-OK'`，用于验证原生 Windows PowerShell 自动编写并执行（预期输出 `PS-NATIVE-OK`、退出码 0）。
 - 其他普通消息：返回普通流式回复，带思考过程与用量。
@@ -186,13 +186,14 @@ QA mock server 已启动：
 | MOD-12 | `/setup` 修改 Base URL/Key/模型并保存 | 当前会话下一次请求立即生效；`/status` 显示新配置；配置文件中 `api` 快照与 `providers` 一致 |
 | MOD-13 | 在 mock 服务停止时执行 `/models` | 显示该供应商请求失败提示，但仍展示预置模型；不崩溃，可切换回其他可用供应商 |
 | MOD-14 | `/provider` 交互面板连续执行 `s` 切换、Enter 编辑、`a` 新增、`d` 删除 | 每次操作完成后面板自动重绘并保持打开，不需要重复输入命令；只有 `q`/Esc 才退出 |
+| MOD-15 | `/model` 面板连续切换两个模型；`/setup` 保存后输入 `r` 再修改 | `/model` 选择后留在面板内可继续切换，`q`/回车退出；`/setup` 输入 `r` 继续修改，回车退出 |
 
 ### 4.4 PERM：权限、审批与工作区
 
 | 编号 | 步骤 | 期望结果 |
 | --- | --- | --- |
 | PERM-01 | `/mode` 查看；`/mode ask`（默认） | 显示当前模式及三种模式说明 |
-| PERM-02 | 在 ask 模式让模型写入工作区外路径或执行未授权命令（可用真实模型或 mock 扩展；也可通过审批用例验证） | 弹出授权面板，包含操作详情、风险原因、选项 `y` 本次 / `s` 本会话 / `a` 永久 / `n` 拒绝 |
+| PERM-02 | 在 ask 模式让模型写入工作区外路径或执行高风险命令（如 `del /s /q build`、`setx`、越界写文件） | 弹出授权面板，包含操作详情、风险原因、选项 `y` 本次 / `s` 本会话 / `a` 永久 / `n` 拒绝；普通 CMD/PowerShell、未知低风险程序、环境变量读取不弹审批 |
 | PERM-03 | 选择 `y` 后同会话再次执行同类操作 | 本次放行；再次执行仍会询问（单次授权不持久） |
 | PERM-04 | 选择 `s` 后同会话再次执行；退出重开新会话测试 | 仅当前会话内免询问；新会话恢复询问 |
 | PERM-05 | 选择 `a` 后检查 `/permissions` 与配置文件，再测试 `remove` / `clear-always` | 永久规则写入配置；`/permissions` 可见且可删除/清空 |
@@ -205,12 +206,12 @@ QA mock server 已启动：
 | PERM-12 | 执行 `!dir`（`!` 本地命令直达） | 直接执行本地命令，不走模型也不触发审批；输出退出码与耗时 |
 | PERM-13 | 默认 ask 模式输入 `/permissions` | 明确显示“默认放行：MCP 工具=直接通过；工作区已有文件覆盖=直接通过”，以及规则语法和两个确认开关说明 |
 | PERM-14 | 默认 ask 模式发送包含“计算”的任务（mock 会调用 `python -c "print(40+2)"`） | 不弹审批直接执行，工具结果 `exit_code=0`、`stdout` 含 `42`，模型总结计算完成 |
-| PERM-15 | 让模型执行 `python -c "import os; os.system('dir')"` 或 `python -c "open('x.txt','w').write('x')"` | 仍命中 `inline_code` 弹出审批；拒绝后不执行 |
+| PERM-15 | 让模型执行 `python -c "import os; os.system('dir')"` 或 `python -c "import shutil; shutil.rmtree('victim')"` | 仍命中 `inline_code` 弹出审批；拒绝后不执行。普通 `python -c "import os; print(os.listdir('.'))"`、`open('x.txt','w')` 默认直接执行 |
 | PERM-16 | 默认 ask 模式发送“请调用工具”（`remote` 已添加且 `confirm_mcp_tools` 未开启） | 不弹审批，直接调用 MCP 并返回 `HTTP-ECHO: hello` |
 | PERM-17 | 将 `permissions.confirm_mcp_tools` 与 `permissions.confirm_overwrite` 设为 `true` 后分别重试 MCP 工具调用与覆盖已有文件 | MCP 调用弹出审批（`y/s/a/n` 规则生效）；覆盖已有文件弹出 `overwrite` 审批，拒绝后原文件不变 |
 | PERM-18 | 默认配置下让模型 `write_file` 覆盖/追加工作区已有文件；再用 shell 执行 `echo x > out.txt`、`Set-Content -Path out.txt -Value y` | 均直接执行无需审批；`/undo` 可恢复被覆盖文件；写入工作区外路径仍触发越界授权 |
 | PERM-19 | ask 模式执行 `Get-ChildItem \| ForEach-Object { $_.Name }`、`$files = Get-ChildItem -Name`；再执行 `Get-ChildItem \| ForEach-Object { Remove-Item $_.FullName }` | 前两条直接执行不弹审批；含 `Remove-Item` 的脚本块弹出审批 |
-| PERM-20 | 删除工作区文件（`del /q x.txt` 或 `Remove-Item x.txt`）与执行 `git reset --hard` | 仍弹出高危审批；拒绝后文件/仓库未被修改 |
+| PERM-20 | 批量删除工作区文件（`del /s /q build`、`Remove-Item -Recurse build`、`Remove-Item *.tmp`）与执行 `git reset --hard`；再执行单文件删除 `del /q x.txt`、`setx` / `reg add` | 批量删除、系统/环境变量/注册表修改仍弹高风险审批，拒绝后文件/仓库未修改；单文件删除在工作区内默认直接执行 |
 | PERM-21 | 旧版默认配置（`allowed_executables` 恰为旧默认 62 项）首次用 0.4.2（或此前旧版）启动；以及自定义过允许列表的配置启动 | 旧默认列表自动升级，`whoami`、`Get-Process`、`python3` 等直接放行；自定义列表保持不变 |
 | PERM-22 | 用管道/重定向输入执行需要审批的操作（如 mock 触发词“待审批”，stdin 非控制台） | 不挂起等待按键；自动拒绝并提示“非交互模式（stdin 不是交互控制台）已自动拒绝；可预置 always_allow 规则或使用 --mode full”；操作未执行，随后可正常 `/exit` |
 

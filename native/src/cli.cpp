@@ -2011,65 +2011,69 @@ void print_sessions(const SessionStore& store, const std::string& current_id) {
 }
 
 // 模型面板（独立窗口 / 内联共用）：展示当前与最近使用的模型，支持按序号、[供应商] 模型名、模型 ID 或 ?关键词 切换。
+// 选择成功后保持在面板内继续切换，只有回车、q 或 quit 才退出。
 void print_model_panel(AppConfig& config) {
-    out_line("当前模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()));
-    out_line(dim("当前供应商：") + config.api.provider + dim("（已配置 " + std::to_string(config.providers.size()) + " 个供应商，/provider 切换）"));
-    const std::vector<std::string>& recent = config.api.recent_models;
-    if (recent.size() > 1) {
-        out_line(dim("最近使用："));
-        const std::string current = config.active_model_label();
-        for (std::size_t index = 0; index < recent.size(); ++index) {
-            out_line("  " + std::to_string(index + 1) + ". " + recent[index] + (iequals(recent[index], current) ? green("  ← 当前") : ""));
-        }
-    }
-    out_line(dim("输入序号或模型（支持 [供应商] 模型名 / 供应商:模型名 / 模型ID；?关键词 搜索全部供应商模型；回车退出）。"));
-    std::string answer;
-    if (!prompt_line(cyan("模型> "), answer)) return;
-    answer = trim(answer);
-    if (answer.empty()) return;
-    if (answer.starts_with("?")) {
-        const std::string query = trim(answer.substr(1));
-        try {
-            std::vector<std::string> fetch_errors;
-            std::vector<std::string> fetch_notices;
-            const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors, &fetch_notices);
-            print_model_fetch_report(fetch_errors, fetch_notices);
-            const std::vector<ModelEntry> models = filter_model_entries(all, query, 30);
-            if (models.empty()) { out_line(yellow("未找到匹配的模型。")); return; }
-            out_line(bold("搜索结果") + dim("（" + std::to_string(models.size()) + " 个）") + "：");
-            for (std::size_t index = 0; index < models.size(); ++index) {
-                std::string row = "  " + std::to_string(index + 1) + ". " + format_model_label(models[index].provider, models[index].id);
-                if (!models[index].owned_by.empty()) row += dim("  · " + models[index].owned_by);
-                const std::string reasoning_suffix = model_row_reasoning_suffix(config, models[index]);
-                if (!reasoning_suffix.empty()) row += dim(reasoning_suffix);
-                out_line(row);
+    while (true) {
+        out_line("当前模型：" + bold(config.active_model_label()) + dim(reasoning_choices_suffix()));
+        out_line(dim("当前供应商：") + config.api.provider + dim("（已配置 " + std::to_string(config.providers.size()) + " 个供应商，/provider 切换）"));
+        const std::vector<std::string>& recent = config.api.recent_models;
+        if (recent.size() > 1) {
+            out_line(dim("最近使用："));
+            const std::string current = config.active_model_label();
+            for (std::size_t index = 0; index < recent.size(); ++index) {
+                out_line("  " + std::to_string(index + 1) + ". " + recent[index] + (iequals(recent[index], current) ? green("  ← 当前") : ""));
             }
-            std::string pick;
-            if (!prompt_line(cyan("选择序号或输入模型（回车取消）："), pick)) return;
-            pick = trim(pick);
-            if (pick.empty()) return;
-            if (is_digits(pick)) {
-                const std::size_t index = safe_stoul(pick);
-                if (index >= 1 && index <= models.size()) { select_model(config, models[index - 1].provider, models[index - 1].id); return; }
-                out_line(red("无效序号。"));
-                return;
-            }
-            select_model(config, pick);
-        } catch (const std::exception& error) {
-            out_line(red("搜索失败：") + error.what());
         }
-        return;
+        out_line(dim("输入序号或模型（支持 [供应商] 模型名 / 供应商:模型名 / 模型ID；?关键词 搜索全部供应商模型；回车或 q 退出）。"));
+        std::string answer;
+        if (!prompt_line(cyan("模型> "), answer)) return;
+        answer = trim(answer);
+        if (answer.empty() || iequals(answer, "q") || iequals(answer, "quit") || iequals(answer, "exit")) return;
+        if (answer.starts_with("?")) {
+            const std::string query = trim(answer.substr(1));
+            try {
+                std::vector<std::string> fetch_errors;
+                std::vector<std::string> fetch_notices;
+                const std::vector<ModelEntry> all = collect_model_entries(config, fetch_errors, &fetch_notices);
+                print_model_fetch_report(fetch_errors, fetch_notices);
+                const std::vector<ModelEntry> models = filter_model_entries(all, query, 30);
+                if (models.empty()) { out_line(yellow("未找到匹配的模型。")); continue; }
+                out_line(bold("搜索结果") + dim("（" + std::to_string(models.size()) + " 个）") + "：");
+                for (std::size_t index = 0; index < models.size(); ++index) {
+                    std::string row = "  " + std::to_string(index + 1) + ". " + format_model_label(models[index].provider, models[index].id);
+                    if (!models[index].owned_by.empty()) row += dim("  · " + models[index].owned_by);
+                    const std::string reasoning_suffix = model_row_reasoning_suffix(config, models[index]);
+                    if (!reasoning_suffix.empty()) row += dim(reasoning_suffix);
+                    out_line(row);
+                }
+                std::string pick;
+                if (!prompt_line(cyan("选择序号或输入模型（回车取消）："), pick)) return;
+                pick = trim(pick);
+                if (pick.empty() || iequals(pick, "q") || iequals(pick, "quit") || iequals(pick, "exit")) continue;
+                if (is_digits(pick)) {
+                    const std::size_t index = safe_stoul(pick);
+                    if (index >= 1 && index <= models.size()) select_model(config, models[index - 1].provider, models[index - 1].id);
+                    else out_line(red("无效序号。"));
+                } else {
+                    select_model(config, pick);
+                }
+            } catch (const std::exception& error) {
+                out_line(red("搜索失败：") + error.what());
+            }
+            continue;
+        }
+        if (is_digits(answer)) {
+            const std::size_t index = safe_stoul(answer);
+            if (index >= 1 && index <= recent.size()) select_model(config, recent[index - 1]);
+            else out_line(red("无效序号，请输入 1-" + std::to_string(recent.size()) + "，或直接输入模型 ID。"));
+            continue;
+        }
+        select_model(config, answer);
     }
-    if (is_digits(answer)) {
-        const std::size_t index = safe_stoul(answer);
-        if (index >= 1 && index <= recent.size()) { select_model(config, recent[index - 1]); return; }
-        out_line(red("无效序号，请输入 1-" + std::to_string(recent.size()) + "，或直接输入模型 ID。"));
-        return;
-    }
-    select_model(config, answer);
 }
 
 void interactive_setup(AppConfig& config) {
+    while (true) {
     out_line(bold("快速设置") + dim("（直接回车保留当前值）"));
     ProviderConfig* provider = config.find_provider(config.api.provider);
     std::string value;
@@ -2146,6 +2150,11 @@ void interactive_setup(AppConfig& config) {
     }
     if (config.persist()) out_line(green("✓ ") + "配置已保存：" + path_text(config.path));
     else out_line(yellow("配置保存失败，本次运行仍使用新设置。"));
+    std::string again;
+    if (!prompt_line(cyan("继续修改？输入 r 继续，回车/其他退出："), again)) return;
+    again = trim(again);
+    if (!iequals(again, "r") && !iequals(again, "retry") && !iequals(again, "y") && !iequals(again, "yes")) return;
+    }
 }
 
 // 交互式新增供应商：可连续多次添加，所有供应商共存于配置文件的 providers 列表中。
