@@ -293,6 +293,7 @@ json OpenAIClient::request_chat(const json& initial_payload, const ChatCallbacks
         request.body = body;
         request.timeout_seconds = config_.timeout;
         request.max_body_bytes = 96 * 1024 * 1024;
+        request.follow_redirects = false; // 认证请求不自动跟随重定向，防止 Authorization 头被转发到其他站点
         std::istringstream header_lines(headers);
         std::string line;
         while (std::getline(header_lines, line)) {
@@ -437,6 +438,8 @@ json OpenAIClient::request_json(const std::string& method, const std::string& en
         options.headers = headers;
         options.body = body;
         options.timeout_seconds = config_.timeout;
+        options.max_body_bytes = 16 * 1024 * 1024;
+        options.follow_redirects = false;
         const HttpResult result = http_request(options);
         if (result.cancelled) throw CancelledByUser("已取消请求。");
         if (!result.ok) {

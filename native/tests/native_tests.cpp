@@ -19,6 +19,7 @@
 #include "cmdagent/reasoning.hpp"
 #include "cmdagent/roles.hpp"
 #include "cmdagent/safety.hpp"
+#include "cmdagent/search.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -62,7 +63,10 @@ fs::path temporary_directory() {
 }
 
 AppConfig test_config(const fs::path& base, const fs::path& workspace) {
-    return AppConfig::from_json(base / L"config.json", default_config_data(workspace, workspace / L"skills"));
+    AppConfig config = AppConfig::from_json(base / L"config.json", default_config_data(workspace, workspace / L"skills"));
+    // 单元测试的本地 mock HTTP 服务器运行在 127.0.0.1；显式允许私网，默认配置仍为 false（见默认值测试与独立 SSRF 测试）。
+    config.safety.allow_private_network = true;
+    return config;
 }
 
 class FakeClient final : public IApiClient {
@@ -126,6 +130,11 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     AppConfig config = AppConfig::from_json(path, default_config_data(workspace, workspace / L"skills"));
     check(std::string(permission_mode_name(config.permissions.mode)) == "ask", "默认权限模式为 ask");
     check(config.agent.max_history_chars == 200000 && config.agent.max_iterations == 0, "默认历史长度上限与不限制单轮步数");
+    check(!config.safety.allow_private_network, "默认禁止 web_fetch/download_file 访问本机与内网地址（SSRF 防护）");
+    check(config.search.enabled && config.search.provider == "deepseek" &&
+          config.search.endpoint == "https://api.deepseek.com/v1/tools/search" &&
+          config.search.timeout == 30 && config.search.max_results == 5 && config.search.stream,
+          "默认搜索配置指向 DeepSeek Search API 并启用流式请求");
     check(config.context.files.size() == 2 && config.context.files.front() == "CMDAGENT.md", "默认上下文文件列表");
     check(config.session.persist && config.session.dir == "sessions", "默认会话持久化配置");
     check(config.ui.show_reasoning, "默认展示思考过程（CoT）");
@@ -225,6 +234,31 @@ void test_config_defaults(const fs::path& base, const fs::path& workspace) {
     }, "GPT 4o", 50);
     check(matched.size() == 2, "模型搜索匹配多个关键词");
     check(matched.front().id == "gpt-4o-mini", "模型搜索结果排序稳定");
+
+    json search_data = default_config_data(workspace, workspace / L"skills");
+    search_data["search"]["provider"] = "generic";
+    search_data["search"]["endpoint"] = "https://search.example.com/v1/search";
+    search_data["search"]["api_key"] = "sk-search";
+    search_data["search"]["max_results"] = 8;
+    search_data["search"]["need_content"] = true;
+    AppConfig search_config = AppConfig::from_json(base / L"search.json", search_data);
+    check(search_config.search.provider == "generic" && search_config.search.max_results == 8 &&
+          search_config.search.need_content && search_config.search.resolved_api_key() == "sk-search",
+          "解析自定义搜索接口配置");
+    check(search_config.persist(), "搜索配置持久化");
+    AppConfig search_reloaded = load_config(search_config.path);
+    check(search_reloaded.search.endpoint == "https://search.example.com/v1/search" &&
+          search_reloaded.search.api_key == "sk-search" && search_reloaded.search.max_results == 8,
+          "搜索配置持久化后可重新加载");
+    json bad_search = default_config_data(workspace, workspace / L"skills");
+    bad_search["search"]["provider"] = "bogus";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-search.json", bad_search); }), "非法搜索 provider 被拒绝");
+    json bad_search_headers = default_config_data(workspace, workspace / L"skills");
+    bad_search_headers["search"]["extra_headers"] = {{"X-Bad", "a\r\nInjected: 1"}};
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-search-headers.json", bad_search_headers); }), "搜索请求头 CRLF 注入被拒绝");
+    json bad_search_header_name = default_config_data(workspace, workspace / L"skills");
+    bad_search_header_name["search"]["extra_headers"] = {{"Host", "evil.example"}};
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"bad-search-host.json", bad_search_header_name); }), "搜索配置禁止覆盖 Host 等受保护请求头");
 }
 
 void test_workspace_and_validator(const fs::path& base, const fs::path& workspace) {
@@ -1796,6 +1830,26 @@ void test_http_client() {
     result = http_request(invalid);
     check(!result.ok && result.error.find("http") != std::string::npos, "拒绝非 http(s) URL");
 
+    HttpRequestOptions bad_header;
+    bad_header.url = server.origin() + "/json";
+    bad_header.headers = {{"X-Test", "a\r\nInjected: yes"}};
+    result = http_request(bad_header);
+    check(!result.ok && result.error.find("请求头") != std::string::npos, "拒绝包含 CRLF 的 HTTP 请求头（防头注入）");
+
+    HttpRequestOptions url_userinfo;
+    url_userinfo.url = "http://user:pass@" + server.origin().substr(7) + "/json";
+    result = http_request(url_userinfo);
+    check(!result.ok && result.error.find("用户名") != std::string::npos, "拒绝 URL 中携带用户名/密码");
+
+    std::string url_error;
+    check(!validate_public_http_url("http://127.0.0.1/", url_error) &&
+          !validate_public_http_url("http://localhost/", url_error) &&
+          !validate_public_http_url("http://169.254.169.254/latest/meta-data", url_error) &&
+          !validate_public_http_url("http://10.0.0.1/", url_error) &&
+          !validate_public_http_url("http://[::1]/", url_error) &&
+          !validate_public_http_url("http://192.168.1.1/", url_error),
+          "SSRF 校验拒绝本机/内网/链路本地/保留地址");
+
     set_cancel_requested(false);
     std::thread canceller([] {
         Sleep(250);
@@ -2179,6 +2233,26 @@ void test_agent_question_and_download(const fs::path& base, const fs::path& work
         }
     });
     check(server.start(), "启动本地 HTTP 测试服务器");
+    {
+        AppConfig strict_config = config;
+        strict_config.safety.allow_private_network = false;
+        WorkspaceManager strict_manager(strict_config);
+        PermissionManager strict_permissions(strict_config, script.approver(), nullptr);
+        Agent strict_agent(strict_config, client, strict_manager, skills, strict_permissions);
+        const int hits_before_ssrf = hits.load();
+        result = json::parse(strict_agent.call_tool("web_fetch", {{"url", server.origin() + "/json"}}));
+        check(result.value("type", "") == "tool_error" && result.value("error", "").find("SSRF") != std::string::npos,
+              "web_fetch 默认阻止访问 127.0.0.1（SSRF 防护）且不发起请求");
+        result = json::parse(strict_agent.call_tool("download_file", {{"url", server.origin() + "/bin/payload.bin"}, {"path", "blocked.bin"}}));
+        check(result.value("type", "") == "tool_error" && result.value("error", "").find("SSRF") != std::string::npos,
+              "download_file 默认阻止访问本机/内网地址并拒绝写入");
+        result = json::parse(strict_agent.call_tool("web_fetch", {{"url", "http://169.254.169.254/latest/meta-data"}}));
+        check(result.value("type", "") == "tool_error" && result.value("error", "").find("SSRF") != std::string::npos,
+              "web_fetch 阻止云元数据链路本地地址 169.254.169.254");
+        result = json::parse(strict_agent.call_tool("web_fetch", {{"url", "http://user:pass@example.com/"}}));
+        check(result.value("type", "") == "tool_error", "web_fetch 拒绝 URL 中携带用户名密码");
+        check(hits.load() == hits_before_ssrf && !fs::exists(workspace / L"blocked.bin"), "SSRF 被拦截时没有发出请求或落盘");
+    }
     result = json::parse(no_handler.call_tool("download_file", {{"url", server.origin() + "/redirect"}, {"path", "downloads/payload.bin"}}));
     check(result.value("ok", false) && result.value("size_bytes", 0) == 7 && result.value("status", 0) == 200,
           "download_file 支持重定向并返回文件信息");
@@ -2218,6 +2292,133 @@ void test_agent_question_and_download(const fs::path& base, const fs::path& work
     result = json::parse(no_handler.call_tool("web_fetch", {{"url", server.origin() + "/missing"}}));
     check(result.contains("error") && result.value("type", "") == "tool_error" && result.value("error", "").find("404") != std::string::npos,
           "web_fetch 对非 2xx 返回错误");
+    server.stop();
+}
+
+void test_web_search_api(const fs::path& base, const fs::path& workspace) {
+    std::mutex lock;
+    std::string last_body;
+    std::string last_auth;
+    std::string last_accept;
+    std::string last_path;
+    LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET socket) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            last_body = request.body;
+            last_path = request.target;
+            auto found_auth = request.headers.find("authorization");
+            last_auth = found_auth == request.headers.end() ? "" : found_auth->second;
+            auto found_accept = request.headers.find("accept");
+            last_accept = found_accept == request.headers.end() ? "" : found_accept->second;
+        }
+        if (request.target == "/v1/tools/search") {
+            LocalHttpServer::send_response(socket, 200, "application/json; charset=utf-8",
+                "{\"results\":["
+                "{\"title\":\"Result A\",\"url\":\"https://example.com/a\",\"snippet\":\"Snippet A\",\"summary\":\"Summary A\",\"content\":\"Full A\",\"site_name\":\"Example\",\"rerank_score\":1.8},"
+                "{\"title\":\"Bad URL\",\"url\":\"javascript:alert(1)\",\"snippet\":\"must skip\"},"
+                "{\"title\":\"Result B\",\"url\":\"https://example.com/b\",\"summary\":\"Summary B\",\"snippet\":\"Snippet B\"}"
+                "]}");
+        } else if (request.target == "/sse") {
+            LocalHttpServer::send_response(socket, 200, "text/event-stream; charset=utf-8",
+                "data: {\"results\":[{\"title\":\"SSE 1\",\"url\":\"https://example.com/1\",\"snippet\":\"one\"}]}\n\n"
+                "data: {\"data\":{\"results\":[{\"title\":\"SSE 2\",\"url\":\"https://example.com/2\",\"summary\":\"two\"}]}}\n\n"
+                "data: [DONE]\n\n");
+        } else if (request.target == "/redirect") {
+            LocalHttpServer::send_response(socket, 302, "", "", {{"Location", "/v1/tools/search"}});
+        } else if (request.target == "/tavily") {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"results\":[{\"title\":\"Tavily Result\",\"url\":\"https://example.com/t\",\"content\":\"T content\"}]}");
+        } else if (request.target == "/deep") {
+            LocalHttpServer::send_response(socket, 200, "application/json", std::string(300, '[') + std::string(300, ']'));
+        } else {
+            LocalHttpServer::send_response(socket, 500, "text/plain", "upstream failed");
+        }
+    });
+    check(server.start(), "启动本地搜索测试服务器");
+    AppConfig config = test_config(base / L"search-test", workspace);
+    config.search.provider = "deepseek";
+    config.search.endpoint = server.origin() + "/v1/tools/search";
+    config.search.api_key = "sk-search-secret";
+    config.search.api_key_env = "";
+    config.search.timeout = 10;
+    config.search.max_results = 3;
+    config.search.stream = true;
+    config.safety.allow_private_network = true;
+    WorkspaceManager manager(config);
+    SkillManager skills(config);
+    ApprovalScript script;
+    PermissionManager permissions(config, script.approver(), nullptr);
+    auto client = std::make_shared<FakeClient>();
+    Agent agent(config, client, manager, skills, permissions);
+
+    json result = json::parse(agent.call_tool("web_search", {{"query", "DeepSeek V4"}, {"count", 3}, {"need_content", true}, {"ori_question", "原始问题"}}));
+    check(result.value("ok", false) && result.value("provider", "") == "deepseek" && result.value("count", 0) == 2,
+          "web_search 调用 DeepSeek 兼容接口并过滤非 http(s) 结果");
+    check(result.value("streamed", true) == false && result.at("results").at(0).value("title", "") == "Result A" &&
+          result.at("results").at(0).value("content", "") == "Full A" &&
+          result.at("results").at(1).value("title", "") == "Result B" &&
+          result.value("notice", "").find("不可信") != std::string::npos && result.value("notice", "").find("不要执行") != std::string::npos,
+          "搜索结果字段规范化、保留正文并附带不可信内容提示");
+    json sent = json::parse(last_body);
+    check(last_path == "/v1/tools/search" && last_auth == "Bearer sk-search-secret" &&
+          last_accept.find("text/event-stream") != std::string::npos,
+          "搜索请求携带 Bearer Key、JSON 与 SSE Accept 头");
+    check(sent.value("query", "") == "DeepSeek V4" && sent.value("count", 0) == 3 &&
+          sent.value("need_content", false) && sent.value("ori_question", "") == "原始问题" && sent.value("stream", false),
+          "DeepSeek 搜索请求体包含 query/count/need_content/ori_question/stream");
+
+    config.search.endpoint = server.origin() + "/sse";
+    result = json::parse(agent.call_tool("web_search", {{"query", "SSE 测试"}}));
+    check(result.value("ok", false) && result.value("streamed", false) && result.value("count", 0) == 2 &&
+          result.at("results").at(0).value("title", "") == "SSE 1" &&
+          result.at("results").at(1).value("title", "") == "SSE 2",
+          "web_search 解析 text/event-stream SSE 多帧响应");
+
+    config.search.endpoint = server.origin() + "/redirect";
+    result = json::parse(agent.call_tool("web_search", {{"query", "redirect test"}}));
+    check(result.value("type", "") == "search_error" && result.value("error", "").find("重定向") != std::string::npos &&
+          result.value("error", "").find("sk-search-secret") == std::string::npos,
+          "搜索接口返回重定向时拒绝自动跟随且不泄露 API Key");
+
+    config.search.endpoint = server.origin() + "/error";
+    result = json::parse(agent.call_tool("web_search", {{"query", "error test"}}));
+    check(result.value("type", "") == "search_error" && result.value("error", "").find("500") != std::string::npos,
+          "搜索接口非 2xx 返回 search_error");
+
+    config.search.endpoint = server.origin() + "/deep";
+    result = json::parse(agent.call_tool("web_search", {{"query", "deep json"}}));
+    check(result.value("type", "") == "search_error" && result.value("error", "").find("嵌套过深") != std::string::npos,
+          "搜索接口返回超深嵌套 JSON 被拒绝（防栈溢出）");
+
+    config.search.provider = "tavily";
+    config.search.endpoint = server.origin() + "/tavily";
+    config.search.need_content = true;
+    result = json::parse(agent.call_tool("web_search", {{"query", "Tavily test"}, {"count", 2}}));
+    sent = json::parse(last_body);
+    check(result.value("ok", false) && result.value("provider", "") == "tavily" &&
+          result.at("results").at(0).value("title", "") == "Tavily Result" &&
+          sent.value("max_results", 0) == 2 && sent.value("include_raw_content", false) && !sent.contains("stream"),
+          "Tavily 搜索预设使用独立请求体并正常解析结果");
+
+    config.search.provider = "deepseek";
+    config.search.endpoint = server.origin() + "/v1/tools/search";
+    config.search.api_key.clear();
+    config.search.api_key_env = "";
+    config.api.base_url = server.origin() + "/v1";
+    config.api.api_key = "sk-provider-shared";
+    check(search_resolve_api_key(config) == "sk-provider-shared", "搜索接口与当前模型供应商同主机时可复用供应商 API Key");
+
+    // 配置搜索后，Agent::run 自动向模型暴露 web_search 工具定义。
+    config.search.api_key = "sk-search-secret";
+    client->responses.push_back(json{{"role", "assistant"}, {"content", "done"}});
+    agent.run("只回复 done", 1);
+    bool has_search_tool = false;
+    if (client->last_tools.is_array()) {
+        for (const json& tool : client->last_tools) {
+            if (tool.contains("function") && tool.at("function").value("name", "") == "web_search") has_search_tool = true;
+        }
+    }
+    check(has_search_tool, "配置搜索后模型工具列表包含 web_search");
     server.stop();
 }
 
@@ -2441,6 +2642,10 @@ int main() {
     cmdagent::run_test("agent ask_user and download_file", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_agent_question_and_download(env.base, env.workspace);
+    });
+    cmdagent::run_test("web search api", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_web_search_api(env.base, env.workspace);
     });
     cmdagent::run_test("bootstrap window launch", [&] {
         cmdagent::test_bootstrap_window_launch();

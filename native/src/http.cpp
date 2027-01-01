@@ -1,8 +1,11 @@
 #include "cmdagent/http.hpp"
 
 #include <winhttp.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 
@@ -18,6 +21,15 @@ struct ParsedUrl {
 
 bool parse_http_url(const std::string& url, ParsedUrl& out, std::string& error) {
     if (url.empty()) { error = "URL 不能为空。"; return false; }
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7F) { error = "URL 不能包含空白或控制字符。"; return false; }
+    }
+    const std::size_t scheme_sep = url.find("://");
+    if (scheme_sep != std::string::npos) {
+        const std::size_t authority_end = url.find_first_of("/?#", scheme_sep + 3);
+        const std::string authority = url.substr(scheme_sep + 3, (authority_end == std::string::npos ? url.size() : authority_end) - (scheme_sep + 3));
+        if (authority.find('@') != std::string::npos) { error = "URL 不允许包含用户名或密码。"; return false; }
+    }
     std::wstring wide;
     try { wide = wide_from_utf8(url); } catch (const std::exception&) { error = "URL 编码无效。"; return false; }
     URL_COMPONENTSW components{};
@@ -45,6 +57,98 @@ bool parse_http_url(const std::string& url, ParsedUrl& out, std::string& error) 
     if (out.path.empty()) out.path = L"/";
     out.port = components.nPort;
     if (out.port == 0) out.port = out.secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+    return true;
+}
+
+bool is_non_public_ipv4(const unsigned char* b) {
+    const unsigned int a = b[0], c = b[1], d = b[2];
+    if (a == 0 || a == 10 || a == 127) return true; // 0/8, 10/8, loopback
+    if (a == 100 && c >= 64 && c <= 127) return true; // CGNAT 100.64/10
+    if (a == 169 && c == 254) return true; // link-local
+    if (a == 172 && c >= 16 && c <= 31) return true; // 172.16/12
+    if (a == 192 && c == 168) return true; // 192.168/16
+    if (a == 192 && c == 0 && (d == 0 || d == 2)) return true; // 192.0.0/24, 192.0.2/24
+    if (a == 192 && c == 88 && d == 99) return true; // 6to4 relay
+    if (a == 198 && (c == 18 || c == 19)) return true; // benchmarking 198.18/15
+    if (a == 198 && c == 51 && d == 100) return true; // TEST-NET-2
+    if (a == 203 && c == 0 && d == 113) return true; // TEST-NET-3
+    if (a >= 224) return true; // multicast + reserved + broadcast
+    return false;
+}
+
+bool is_non_public_ipv6(const unsigned char* b) {
+    bool all_zero_prefix = true;
+    for (int i = 0; i < 10; ++i) if (b[i] != 0) { all_zero_prefix = false; break; }
+    // :: and ::1
+    if (all_zero_prefix && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 && b[14] == 0 && (b[15] <= 1)) return true;
+    // IPv4-mapped ::ffff:0:0/96
+    if (all_zero_prefix && b[10] == 0xff && b[11] == 0xff) return is_non_public_ipv4(b + 12);
+    // NAT64 64:ff9b::/96
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) return is_non_public_ipv4(b + 12);
+    if ((b[0] & 0xfe) == 0xfc) return true; // fc00::/7 unique local
+    if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+    if (b[0] == 0xff) return true; // ff00::/8 multicast
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) return true; // 2001:db8::/32 doc
+    return false;
+}
+
+bool ip_address_is_non_public(const sockaddr* address) {
+    if (!address) return true;
+    if (address->sa_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(address);
+        const auto* b = reinterpret_cast<const unsigned char*>(&sin->sin_addr);
+        return is_non_public_ipv4(b);
+    }
+    if (address->sa_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(address);
+        return is_non_public_ipv6(sin6->sin6_addr.s6_addr);
+    }
+    return true;
+}
+
+bool host_resolves_to_public_address(std::wstring host, std::string& error) {
+    while (!host.empty() && (host.front() == L'[' || host.back() == L']')) {
+        if (host.front() == L'[') host.erase(host.begin());
+        else host.pop_back();
+    }
+    if (host.empty()) { error = "缺少主机名"; return false; }
+    const std::string host_utf8 = lower_ascii(utf8_from_wide(host));
+    if (host_utf8 == "localhost" || host_utf8.ends_with(".localhost")) {
+        error = "目标是本机地址 [" + host_utf8 + "]";
+        return false;
+    }
+    static std::once_flag wsa_once;
+    static int wsa_error = 0;
+    std::call_once(wsa_once, [] {
+        WSADATA data{};
+        wsa_error = WSAStartup(MAKEWORD(2, 2), &data);
+    });
+    if (wsa_error != 0) {
+        error = "无法初始化网络地址解析";
+        return false;
+    }
+    addrinfoW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfoW* result = nullptr;
+    const int rc = GetAddrInfoW(host.c_str(), nullptr, &hints, &result);
+    if (rc != 0 || !result) {
+        error = "无法解析主机名 [" + host_utf8 + "]";
+        return false;
+    }
+    bool public_found = false;
+    bool blocked = false;
+    for (addrinfoW* item = result; item; item = item->ai_next) {
+        if (ip_address_is_non_public(item->ai_addr)) blocked = true;
+        else public_found = true;
+    }
+    FreeAddrInfoW(result);
+    if (blocked || !public_found) {
+        error = "目标主机 [" + host_utf8 + "] 解析到本机、内网、链路本地或保留地址";
+        return false;
+    }
     return true;
 }
 
@@ -256,6 +360,13 @@ std::string http_url_encode(const std::string& value) {
     return result;
 }
 
+bool validate_public_http_url(const std::string& url, std::string& error) {
+    ParsedUrl parts;
+    if (!parse_http_url(url, parts, error)) return false;
+    if (!host_resolves_to_public_address(parts.host, error)) return false;
+    return true;
+}
+
 HttpResult http_request(const HttpRequestOptions& options) {
     HttpResult result;
     if (cancel_requested()) {
@@ -313,7 +424,19 @@ HttpResult http_request(const HttpRequestOptions& options) {
 
     std::string header_text;
     bool has_accept_encoding = false;
+    auto header_name_char = [](unsigned char c) {
+        return std::isalnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+               c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+    };
     for (const auto& [name, value] : options.headers) {
+        bool valid_name = !name.empty();
+        for (unsigned char c : name) if (!header_name_char(c)) { valid_name = false; break; }
+        const std::string lower_name = lower_ascii(name);
+        if (!valid_name || lower_name == "host" || lower_name == "content-length" || lower_name == "transfer-encoding" ||
+            value.find_first_of("\r\n\0") != std::string::npos) {
+            result.error = "HTTP 请求头包含非法字符或受保护头。";
+            return result;
+        }
         if (iequals(name, "Accept-Encoding")) has_accept_encoding = true;
         header_text += name + ": " + value + "\r\n";
     }

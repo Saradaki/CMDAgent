@@ -224,6 +224,7 @@ struct McpManager::Impl {
         options.url = state.config.url;
         options.timeout_seconds = std::max(1, (timeout_ms + 999) / 1000);
         options.max_body_bytes = 16 * 1024 * 1024;
+        options.follow_redirects = false; // 防止带自定义认证头的 MCP 请求被重定向泄露
         options.headers.emplace_back("Content-Type", "application/json");
         options.headers.emplace_back("Accept", "application/json, text/event-stream");
         if (!is_initialize && !state.session_id.empty()) options.headers.emplace_back("Mcp-Session-Id", state.session_id);
@@ -363,6 +364,7 @@ struct McpManager::Impl {
             options.method = "DELETE";
             options.url = state.config.url;
             options.timeout_seconds = std::min(std::max(1, state.config.timeout), 5);
+            options.follow_redirects = false;
             options.headers.emplace_back("Mcp-Session-Id", state.session_id);
             if (!state.protocol_version.empty()) options.headers.emplace_back("MCP-Protocol-Version", state.protocol_version);
             for (const auto& [raw_key, raw_value] : state.config.headers) {

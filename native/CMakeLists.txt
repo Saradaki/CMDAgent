@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CMDAgentNative VERSION 0.5.0 LANGUAGES CXX)
+project(CMDAgentNative VERSION 0.5.1 LANGUAGES CXX)
 
 # 仅支持 64 位（x64）：已彻底舍弃 32 位构建。
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -29,6 +29,7 @@ set(CMDAGENT_SOURCES
     src/roles.cpp
     src/mcp.cpp
     src/http.cpp
+    src/search.cpp
 )
 
 add_library(cmdagent_native_lib ${CMDAGENT_SOURCES})
@@ -36,7 +37,7 @@ target_include_directories(cmdagent_native_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
-target_link_libraries(cmdagent_native_lib PUBLIC winhttp)
+target_link_libraries(cmdagent_native_lib PUBLIC winhttp ws2_32)
 if(MSVC)
     target_compile_options(cmdagent_native_lib PUBLIC /W4 /permissive- /utf-8)
 else()

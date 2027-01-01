@@ -98,9 +98,28 @@ struct CommandPolicy {
     std::vector<std::string> environment_allowlist;
 };
 
+struct SearchConfig {
+    bool enabled = true;
+    // deepseek | tavily | generic
+    std::string provider = "deepseek";
+    std::string endpoint;
+    std::string api_key;
+    std::string api_key_env = "DEEPSEEK_API_KEY";
+    int timeout = 30;
+    int max_results = 5;
+    bool need_content = false;
+    // 请求流式响应（SSE / text/event-stream）；不支持流式的接口会忽略该字段并返回 JSON。
+    bool stream = true;
+    std::map<std::string, std::string> extra_headers;
+    std::string resolved_api_key() const;
+};
+
 struct SafetyConfig {
     std::string confirmation_text = "YES";
     std::vector<std::string> confirm_categories = {"delete", "overwrite", "format", "permission", "system"};
+    // 安全默认：web_fetch/download_file 禁止访问本机、内网、链路本地与保留地址，防止 SSRF / 云元数据泄露。
+    // 如确有内网抓取需求，可在配置中显式设置 safety.allow_private_network=true。
+    bool allow_private_network = false;
 };
 
 struct PermissionConfig {
@@ -168,6 +187,7 @@ struct AppConfig {
     json data;
     ApiConfig api;
     std::vector<ProviderConfig> providers;
+    SearchConfig search;
     AgentConfig agent;
     std::vector<WorkspaceRoot> workspaces;
     CommandPolicy commands;

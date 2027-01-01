@@ -25,7 +25,7 @@ const std::set<std::string>& permission_commands() {
 const std::set<std::string>& system_commands() {
     static const std::set<std::string> values = {
         "shutdown", "restart-computer", "stop-computer",
-        "diskpart", "bcdedit",
+        "diskpart", "bcdedit", "vssadmin", "wbadmin", "cipher", "fsutil", "schtasks",
         "setx", "setx.exe",
         "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty"
     };
@@ -747,7 +747,31 @@ bool is_bulk_delete(const std::string& /*executable*/, const std::vector<std::st
 }
 
 bool system_modification_command(const std::string& executable, const std::vector<std::string>& tokens) {
-    if (system_commands().contains(executable)) return true;
+    if (system_commands().contains(executable)) {
+        if (executable == "schtasks") {
+            // schtasks /query 只读；创建/修改/删除/运行计划任务是系统持久化操作。
+            for (std::size_t index = 1; index < tokens.size(); ++index) {
+                const std::string action = lower_ascii(tokens[index]);
+                if (action == "/query" || action == "/?" || action == "-query") return false;
+            }
+        }
+        return true;
+    }
+    if (executable == "net") {
+        std::string action;
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::string lower = lower_ascii(tokens[index]);
+            if (!lower.empty() && !lower.starts_with("-") && !lower.starts_with("/")) { action = lower; break; }
+        }
+        const std::string all = lower_ascii(join_tokens_from(tokens, 1));
+        if (action == "user" || action == "localgroup" || action == "group") {
+            if (all.find(" /add") != std::string::npos || all.find(" /delete") != std::string::npos ||
+                all.find(" /active:") != std::string::npos || all.find(" /password") != std::string::npos) return true;
+        }
+        if ((action == "start" || action == "stop" || action == "pause" || action == "continue") ||
+            action == "share" || action == "use" || action == "accounts") return true;
+        return false;
+    }
     if (executable == "reg") {
         for (std::size_t index = 1; index < tokens.size(); ++index) {
             const std::string action = lower_ascii(tokens[index]);

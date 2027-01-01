@@ -395,6 +395,16 @@ std::string ProviderConfig::resolved_api_key() const {
     return "";
 }
 
+std::string SearchConfig::resolved_api_key() const {
+    const std::string configured = trim(api_key);
+    if (!configured.empty()) return configured;
+    if (!trim(api_key_env).empty()) {
+        const auto value = environment_value(trim(api_key_env));
+        if (value && !trim(*value).empty()) return trim(*value);
+    }
+    return "";
+}
+
 std::string ProviderConfig::reasoning_default_for(const std::string& model) const {
     const std::string key = trim(model);
     if (key.empty()) return "";
@@ -678,6 +688,21 @@ bool AppConfig::persist() {
     json provider_array = json::array();
     for (const ProviderConfig& provider : providers) provider_array.push_back(provider_to_json(provider));
     data["providers"] = std::move(provider_array);
+    if (!data.contains("safety") || !data.at("safety").is_object()) data["safety"] = json::object();
+    data["safety"]["confirmation_text"] = safety.confirmation_text;
+    data["safety"]["confirm_categories"] = safety.confirm_categories;
+    data["safety"]["allow_private_network"] = safety.allow_private_network;
+    if (!data.contains("search") || !data.at("search").is_object()) data["search"] = json::object();
+    data["search"]["enabled"] = search.enabled;
+    data["search"]["provider"] = search.provider;
+    data["search"]["endpoint"] = search.endpoint;
+    data["search"]["api_key"] = search.api_key;
+    data["search"]["api_key_env"] = search.api_key_env;
+    data["search"]["timeout"] = search.timeout;
+    data["search"]["max_results"] = search.max_results;
+    data["search"]["need_content"] = search.need_content;
+    data["search"]["stream"] = search.stream;
+    data["search"]["extra_headers"] = search.extra_headers;
     if (!data.contains("permissions") || !data.at("permissions").is_object()) data["permissions"] = json::object();
     data["permissions"]["mode"] = permission_mode_name(permissions.mode);
     data["permissions"]["always_allow"] = permissions.always_allow;
@@ -943,7 +968,47 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     const auto& safety = section(input, "safety");
     result.safety.confirmation_text = safety.value("confirmation_text", "YES");
     result.safety.confirm_categories = safety.value("confirm_categories", std::vector<std::string>{"delete", "overwrite", "format", "permission", "system"});
+    result.safety.allow_private_network = safety.value("allow_private_network", false);
     if (result.safety.confirmation_text.empty()) throw ConfigError("safety.confirmation_text 不能为空。");
+
+    const auto& search = section(input, "search");
+    result.search.enabled = search.value("enabled", true);
+    result.search.provider = lower_ascii(trim(search.value("provider", "deepseek")));
+    if (result.search.provider != "deepseek" && result.search.provider != "tavily" && result.search.provider != "generic") {
+        throw ConfigError("search.provider 仅支持 deepseek、tavily 或 generic。");
+    }
+    const std::string default_endpoint = result.search.provider == "deepseek" ? "https://api.deepseek.com/v1/tools/search" :
+        (result.search.provider == "tavily" ? "https://api.tavily.com/search" : "");
+    const std::string raw_endpoint = trim(search.value("endpoint", ""));
+    if (raw_endpoint.empty()) {
+        if (default_endpoint.empty()) throw ConfigError("search.provider=generic 时必须配置 search.endpoint。");
+        result.search.endpoint = default_endpoint;
+    } else {
+        result.search.endpoint = normalize_base_url(raw_endpoint, "search.endpoint");
+        const std::size_t sep = result.search.endpoint.find("://");
+        const std::size_t end = result.search.endpoint.find_first_of("/?#", sep + 3);
+        const std::string authority = result.search.endpoint.substr(sep + 3, (end == std::string::npos ? result.search.endpoint.size() : end) - (sep + 3));
+        if (authority.find('@') != std::string::npos) throw ConfigError("search.endpoint 不允许包含用户名或密码。");
+    }
+    result.search.api_key = search.value("api_key", "");
+    result.search.api_key_env = search.contains("api_key_env") ? search.value("api_key_env", "") :
+        (result.search.provider == "deepseek" ? "DEEPSEEK_API_KEY" : (result.search.provider == "tavily" ? "TAVILY_API_KEY" : ""));
+    result.search.timeout = positive_int(search, "timeout", 30, "search.timeout");
+    if (result.search.timeout > 600) throw ConfigError("search.timeout 不能超过 600 秒。");
+    result.search.max_results = positive_int(search, "max_results", 5, "search.max_results");
+    if (result.search.max_results > 50) throw ConfigError("search.max_results 不能超过 50。");
+    result.search.need_content = search.value("need_content", false);
+    result.search.stream = search.value("stream", true);
+    result.search.extra_headers = string_map(search.value("extra_headers", json::object()), "search.extra_headers");
+    for (const auto& [name, value] : result.search.extra_headers) {
+        if (trim(name).empty() || name.find_first_of("\r\n:\0") != std::string::npos || value.find_first_of("\r\n\0") != std::string::npos) {
+            throw ConfigError("search.extra_headers 包含非法字符。");
+        }
+        const std::string lower_name = lower_ascii(trim(name));
+        if (lower_name == "host" || lower_name == "content-length" || lower_name == "transfer-encoding") {
+            throw ConfigError("search.extra_headers 不允许设置受保护请求头：" + name);
+        }
+    }
 
     const auto& permissions = section(input, "permissions");
     const std::string mode_text = permissions.value("mode", "ask");
@@ -1287,7 +1352,10 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
                       {"confirm_all_commands", false}, {"default_timeout", 60}, {"max_timeout", 600},
                       {"restrict_paths_to_workspace", true}, {"allow_nested_shell", false}, {"allow_inline_code", false},
                       {"allow_script_blocks", false}, {"environment", json::object()}}},
-        {"safety", {{"confirmation_text", "YES"}, {"confirm_categories", {"delete", "overwrite", "format", "permission", "system"}}}},
+        {"safety", {{"confirmation_text", "YES"}, {"confirm_categories", {"delete", "overwrite", "format", "permission", "system"}}, {"allow_private_network", false}}},
+        {"search", {{"enabled", true}, {"provider", "deepseek"}, {"endpoint", "https://api.deepseek.com/v1/tools/search"},
+                    {"api_key", ""}, {"api_key_env", "DEEPSEEK_API_KEY"}, {"timeout", 30}, {"max_results", 5},
+                    {"need_content", false}, {"stream", true}, {"extra_headers", json::object()}}},
         {"permissions", {{"mode", "ask"}, {"smart_model", ""}, {"always_allow", json::array()},
                          {"confirm_overwrite", false}, {"confirm_mcp_tools", false}}},
         {"context", {{"files", {"CMDAGENT.md", "AGENTS.md"}}, {"max_file_chars", 8000}}},

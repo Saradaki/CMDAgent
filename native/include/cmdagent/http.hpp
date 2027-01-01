@@ -37,6 +37,10 @@ struct HttpResult {
 // 用户取消时返回 cancelled=true（error 中也带说明）。
 HttpResult http_request(const HttpRequestOptions& options);
 
+// SSRF 防护：解析 URL 主机名（含 DNS 解析）并拒绝本机回环、内网、链路本地、组播、保留与文档地址。
+// allow_private_network=true 时由调用方跳过该检查（用于测试或用户显式允许内网访问）。
+bool validate_public_http_url(const std::string& url, std::string& error);
+
 // URL 查询参数编码工具（供 API 客户端复用）。
 std::string http_url_encode(const std::string& value);
 

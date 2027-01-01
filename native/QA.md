@@ -1,6 +1,6 @@
-# CMDAgent Native 0.5.0 完整 QA 测试文档
+# CMDAgent Native 0.5.1 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.5.0`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64；体验改善更新：无限步数、风险审批、嵌套 Shell 递归检查、任意路径读取）
+- 被测版本：`CMDAgent Native 0.5.1`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64；新增 HTTP/SSE 搜索 API 与 SSRF/头注入安全加固）
 - 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
 - 文档更新：2026-12-27
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
@@ -218,6 +218,11 @@ QA mock server 已启动：
 | PERM-24 | ask 模式执行 `cmd /c dir`、`powershell -NoProfile -Command "Write-Output hello"`、`powershell -File script.ps1`；再执行 `cmd /c del /s /q build`、`powershell -Command "Remove-Item -Recurse build"` | 前三条安全内部命令直接放行；后两条递归/批量删除弹出审批 |
 | PERM-25 | ask 模式执行 `reg query HKCU\Software\Test`、`sc query wuauserv`、`taskkill /PID 999999`；再执行 `taskkill /F /IM lsass.exe`、`reg delete`、`sc stop` | 仅查询/普通开发进程直接放行；关键系统进程、注册表删除和服务状态修改弹审批 |
 | PERM-26 | 读取工作区外文件（`read_file`、`list_directory`、`glob`、`grep`）与在任意目录执行只读 `run_command` | 默认直接执行无需授权；写入工作区外路径仍需要授权 |
+| SEARCH-01 | 配置 `search.provider=deepseek`、`api_key`（或 `DEEPSEEK_API_KEY`）后执行 `/search 关键词` 或在对话中让模型使用 `web_search` | 请求 `POST /v1/tools/search` 携带 Bearer Key、query/count/need_content/stream；返回标题、url、snippet、summary 等，并附“不可信内容”提示 |
+| SEARCH-02 | 将搜索端点指向返回 `text/event-stream` 的 SSE 服务（多帧 data / [DONE]、data.results 嵌套结果） | 自动解析多帧结果，返回 `streamed=true` 与合并后的 results；`/search status` 显示已配置 |
+| SEARCH-03 | 搜索端点返回 302 重定向、HTTP 500、超深嵌套 JSON、非 http(s) 结果链接；配置请求头含 CRLF 或 `Host` | 302 被拒绝且错误中不出现 API Key；500/深嵌套返回明确错误；非 http(s) 链接被过滤；配置阶段拒绝非法请求头 |
+| SEC-01 | 默认配置下 `web_fetch` / `download_file` 访问 `127.0.0.1`、`localhost`、`169.254.169.254`、`10.x`、`192.168.x`、`[::1]`、带用户名密码 URL | 返回 SSRF/URL 安全错误且不发起请求、不落盘；设置 `safety.allow_private_network=true` 才允许内网测试服务器 |
+| SEC-02 | 向 `http_request` 传入含 `\r\n` 的请求头或 `Host`/`Content-Length`/`Transfer-Encoding` | 直接报“请求头包含非法字符或受保护头”，不发送请求 |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
 

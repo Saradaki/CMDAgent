@@ -29,6 +29,18 @@
       "models": ["deepseek-chat", "deepseek-reasoner"]
     }
   ],
+  "search": {
+    "enabled": true,
+    "provider": "deepseek",
+    "endpoint": "https://api.deepseek.com/v1/tools/search",
+    "api_key": "",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "timeout": 30,
+    "max_results": 5,
+    "need_content": false,
+    "stream": true,
+    "extra_headers": {}
+  },
   "agent": {
     "max_iterations": 0,
     "max_tool_output_chars": 16000,
@@ -85,7 +97,8 @@
   },
   "safety": {
     "confirmation_text": "YES",
-    "confirm_categories": ["delete", "overwrite", "format", "permission", "system"]
+    "confirm_categories": ["delete", "overwrite", "format", "permission", "system"],
+    "allow_private_network": false
   },
   "skills": {
     "paths": ["skills"],

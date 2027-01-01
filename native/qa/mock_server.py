@@ -21,6 +21,7 @@
     “cmd原生”   调用 run_command(shell="cmd") 执行 echo CMD-NATIVE-OK（验证模型自动编写并执行 CMD）
     “ps原生”    调用 run_command(shell="powershell") 执行 Write-Output 'PS-NATIVE-OK'（验证自动编写并执行 PowerShell）
     “curl测试”  调用 run_command(shell="cmd") 执行 curl.exe --version（验证 .exe 规范化后普通 curl.exe 不再审批）
+    “搜索测试”  调用内置 web_search 工具查询“CMDAgent 搜索测试”（需 search 配置指向本服务 /v1/tools/search）
     其他         普通流式回复（包含思考过程与用量）
 
 注意：终端请保持运行本脚本的窗口不要关闭；日志直接打印在本窗口，方便核对请求头与会话。
@@ -94,10 +95,33 @@ class Handler(BaseHTTPRequestHandler):
             payload = None
         if self.path.startswith("/v1/chat/completions"):
             self.handle_chat(payload)
+        elif self.path == "/v1/tools/search":
+            self.handle_search(payload)
         elif self.path == "/mcp":
             self.handle_mcp(payload)
         else:
             self.send_json(404, {"error": "not found"})
+
+    # ---------------- 模拟搜索 API ----------------
+    def handle_search(self, payload):
+        query = payload.get("query", "") if isinstance(payload, dict) else ""
+        count = payload.get("count", 1) if isinstance(payload, dict) else 1
+        try:
+            count = max(1, min(int(count), 5))
+        except Exception:
+            count = 1
+        results = []
+        for index in range(count):
+            results.append({
+                "title": "模拟搜索结果 %d：%s" % (index + 1, query),
+                "url": "https://example.com/mock-%d" % (index + 1),
+                "snippet": "这是模拟搜索摘要：%s" % query,
+                "summary": "这是模拟搜索长摘要：%s" % query,
+                "content": "模拟网页正文：%s" % query if payload.get("need_content") else "",
+                "site_name": "Mock Search",
+                "rerank_score": 2.1 - index * 0.1,
+            })
+        self.send_json(200, {"results": results})
 
     # ---------------- OpenAI 兼容模型 API ----------------
     def handle_chat(self, payload):
@@ -136,12 +160,16 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
-        if ("过期工具" in last_user or "工具" in last_user or "计算" in last_user or "待审批" in last_user or "cmd原生" in last_user or "ps原生" in last_user or "curl测试" in last_user) and not tool_results:
+        if ("过期工具" in last_user or "工具" in last_user or "计算" in last_user or "待审批" in last_user or "cmd原生" in last_user or "ps原生" in last_user or "curl测试" in last_user or "搜索测试" in last_user) and not tool_results:
             want_expire = "过期工具" in last_user
             if want_expire:
                 tool_name = "mcp__remote__expire"
                 tool_args = "{}"
                 call_id = "call_expire"
+            elif "搜索测试" in last_user:
+                tool_name = "web_search"
+                tool_args = json.dumps({"query": "CMDAgent 搜索测试", "count": 2}, ensure_ascii=False)
+                call_id = "call_web_search"
             elif "curl测试" in last_user:
                 tool_name = "run_command"
                 tool_args = json.dumps({"command": "curl.exe --version", "shell": "cmd"}, ensure_ascii=False)

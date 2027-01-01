@@ -35,7 +35,7 @@ using json = nlohmann::json;
 static_assert(sizeof(void*) == 8, "CMDAgent 仅支持 64 位（x64）构建，已彻底舍弃 32 位。");
 
 // 全局版本号：HTTP User-Agent、MCP clientInfo、CLI 横幅等统一引用，避免多处硬编码不一致。
-inline constexpr const char* kAppVersion = "0.5.0";
+inline constexpr const char* kAppVersion = "0.5.1";
 
 class AgentError : public std::runtime_error {
 public:

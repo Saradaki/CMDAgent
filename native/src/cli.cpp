@@ -14,6 +14,7 @@
 #include "cmdagent/prompts.hpp"
 #include "cmdagent/reasoning.hpp"
 #include "cmdagent/roles.hpp"
+#include "cmdagent/search.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -2810,6 +2811,7 @@ const char* repl_help() {
            "  /status                      查看当前会话、模型、权限、工作区与用量\n"
            "  /usage | /cost               查看本次运行与最近一轮的 token 用量明细\n"
            "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
+           "  /search [关键词|status]      查看或直接测试已配置的搜索 API（默认 DeepSeek Search API，支持 SSE 流式响应）\n"
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
            "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；无参数面板支持 ↑/↓ 选择、Enter 编辑；add 新增、edit 编辑、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
@@ -4080,6 +4082,38 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 browse_models(config, argument);
             } catch (const std::exception& error) {
                 out_line(red("错误：") + error.what());
+            }
+            return true;
+        }
+        if (command == "/search") {
+            if (trim(argument).empty() || iequals(trim(argument), "status")) {
+                const std::string key = search_resolve_api_key(config);
+                out_line(bold("搜索接口") + dim("（" + config.search.provider + "）") + "：" + config.search.endpoint);
+                out_line(dim("状态：") + (search_is_configured(config) ? green("已配置") : yellow("未配置 API Key 或已禁用")) +
+                         dim(" · Key=" + std::string(key.empty() ? "未设置" : "已设置（值隐藏）") +
+                             " · 最多返回=" + std::to_string(config.search.max_results) +
+                             " · need_content=" + std::string(config.search.need_content ? "true" : "false") +
+                             " · stream=" + std::string(config.search.stream ? "true" : "false")));
+                out_line(dim("用法：/search <关键词> 直接测试搜索；模型可在对话中通过 web_search 工具调用。"));
+                return true;
+            }
+            try {
+                SearchRequest request;
+                request.query = argument;
+                const json result = execute_web_search(config, request);
+                out_line(green("✓ ") + "搜索完成：" + result.value("provider", "") + dim(" · 流式=" + std::string(result.value("streamed", false) ? "是" : "否") +
+                         " · " + std::to_string(result.value("count", 0)) + " 条结果"));
+                const json& results = result.contains("results") && result.at("results").is_array() ? result.at("results") : json::array();
+                for (std::size_t index = 0; index < results.size(); ++index) {
+                    const json& item = results[index];
+                    out_line("  " + std::to_string(index + 1) + ". " + bold(item.value("title", "")));
+                    if (!item.value("url", "").empty()) out_line("     " + dim(item.value("url", "")));
+                    const std::string summary = item.value("snippet", "").empty() ? item.value("summary", "") : item.value("snippet", "");
+                    if (!summary.empty()) out_line("     " + summary);
+                }
+                if (!result.value("answer", "").empty()) out_line(dim("摘要：") + result.value("answer", ""));
+            } catch (const std::exception& error) {
+                out_line(red("搜索失败：") + error.what());
             }
             return true;
         }
