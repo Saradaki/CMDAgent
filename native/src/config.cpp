@@ -990,9 +990,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
     const std::string default_endpoint = search_template->endpoint;
     const std::string raw_endpoint = trim(search.value("endpoint", ""));
     if (raw_endpoint.empty()) {
-        if (default_endpoint.empty()) {
-            throw ConfigError("search.provider=" + search_template->id + " 时必须配置 search.endpoint。");
-        }
+        // 需要用户填写端点的模板（SearXNG / generic）允许先保存空端点，此时显示“未配置”而不是让配置无法加载。
         result.search.endpoint = default_endpoint;
     } else {
         result.search.endpoint = normalize_base_url(raw_endpoint, "search.endpoint");

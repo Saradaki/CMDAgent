@@ -2469,6 +2469,14 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
         bad_template["search"]["provider"] = "unknown-provider";
         check(throws_config_error([&]() { AppConfig::from_json(base / L"search-bad.json", bad_template); }),
               "配置拒绝未知搜索服务商并提示可用模板");
+        json incomplete_template = template_data;
+        incomplete_template["search"]["provider"] = "searxng";
+        incomplete_template["search"]["endpoint"] = "";
+        AppConfig incomplete_config = AppConfig::from_json(base / L"search-incomplete.json", incomplete_template);
+        check(incomplete_config.search.provider == "searxng" && incomplete_config.search.endpoint.empty() && !search_is_configured(incomplete_config),
+              "需填端点的模板可先保存空端点（不会导致配置无法加载），状态为未配置");
+        check(incomplete_config.persist() && load_config(incomplete_config.path).search.provider == "searxng",
+              "空端点模板配置可持久化并重新加载");
     }
     AppConfig config = test_config(base / L"search-test", workspace);
     config.search.provider = "deepseek";
