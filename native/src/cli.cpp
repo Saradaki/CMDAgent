@@ -1026,11 +1026,11 @@ bool is_loopback_base_url(const std::string& base_url) {
     if (!authority.empty() && authority.front() == '[') {
         const std::size_t end = authority.find(']');
         const std::string host = end == std::string::npos ? authority.substr(1) : authority.substr(1, end - 1);
-        return host == "::1";
+        return is_loopback_host(host);
     }
     const std::size_t colon = authority.find(':');
     const std::string host = colon == std::string::npos ? authority : authority.substr(0, colon);
-    return host == "localhost" || host == "0.0.0.0" || host.starts_with("127.") || host.ends_with(".localhost");
+    return host == "0.0.0.0" || is_loopback_host(host);
 }
 
 // 并发拉取所有已配置供应商的模型列表（每个供应商用各自 Base URL / API Key）。

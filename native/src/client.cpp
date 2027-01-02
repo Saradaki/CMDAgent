@@ -226,8 +226,8 @@ bool base_url_is_loopback(const std::string& base_url) {
         const std::size_t colon = host.rfind(':');
         if (colon != std::string::npos) host = host.substr(0, colon);
     }
-    if (host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "0.0.0.0") return true;
-    return host.starts_with("127.");
+    if (host == "0.0.0.0") return true;
+    return is_loopback_host(host);
 }
 
 } // namespace

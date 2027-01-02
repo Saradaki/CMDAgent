@@ -474,8 +474,7 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     }
     if (!api_key.empty() && lower_ascii(endpoint).starts_with("http://")) {
         const std::string host = search_url_host(endpoint);
-        const bool loopback = host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "[::1]" || host.starts_with("127.");
-        if (!loopback) throw AgentError("带 API Key 的搜索接口必须使用 https://，拒绝通过明文 HTTP 发送密钥。");
+        if (!is_loopback_host(host)) throw AgentError("带 API Key 的搜索接口必须使用 https://，拒绝通过明文 HTTP 发送密钥。");
     }
 
     HttpRequestOptions options;
@@ -554,13 +553,17 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
         options.headers.push_back({trim(name), value});
     }
 
+    std::vector<std::string> secrets;
+    if (!api_key.empty()) secrets.push_back(api_key);
+    for (const auto& [name, value] : config.search.extra_headers) secrets.push_back(value);
+
     SseCollector sse;
     options.on_chunk = [&](const std::string& chunk) { sse.feed(chunk); };
     const HttpResult result = http_request(options);
     if (result.cancelled || cancel_requested()) throw CancelledByUser("已取消搜索。");
     if (!result.ok) {
         if (sse.too_large_no_newline()) throw AgentError("搜索响应格式异常：单个 SSE 事件超过限制。");
-        throw AgentError("搜索请求失败：" + (result.error.empty() ? "网络错误" : result.error));
+        throw AgentError("搜索请求失败：" + redact_secrets_text(result.error.empty() ? "网络错误" : result.error, secrets));
     }
     if (result.status == 301 || result.status == 302 || result.status == 303 || result.status == 307 || result.status == 308) {
         throw AgentError("搜索接口返回重定向（HTTP " + std::to_string(result.status) + "），为防止 API Key 泄露已拒绝自动跟随。");
@@ -568,6 +571,7 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     if (result.status < 200 || result.status >= 300) {
         std::string snippet = trim(result.body.substr(0, 300));
         for (char& ch : snippet) if (ch == '\r' || ch == '\n') ch = ' ';
+        snippet = redact_secrets_text(snippet, secrets);
         throw AgentError("搜索接口返回 HTTP " + std::to_string(result.status) + (snippet.empty() ? "" : " · " + snippet));
     }
     sse.finish();
@@ -591,7 +595,7 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
             const json payload = json::parse(result.body);
             collect_search_payload(payload, candidates, answer, text_acc, need_content, fallback_url_prefix);
         } catch (const json::exception& error) {
-            throw AgentError(std::string("搜索接口返回了无法解析的 JSON：") + error.what());
+            throw AgentError(redact_secrets_text(std::string("搜索接口返回了无法解析的 JSON：") + error.what(), secrets));
         }
     }
     if (candidates.empty() && !trim(text_acc).empty()) {
@@ -628,6 +632,11 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     };
     output["count"] = output["results"].size();
     if (!answer.empty()) output["answer"] = safe_text(answer, 4000);
+    // 服务端/搜索内容若回显 API Key 或自定义认证头取值，统一脱敏后再交给模型与会话存储。
+    redact_secrets_json(output["results"], secrets);
+    if (output.contains("answer") && output["answer"].is_string()) {
+        output["answer"] = redact_secrets_text(output["answer"].get<std::string>(), secrets);
+    }
     return output;
 }
 

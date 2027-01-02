@@ -208,6 +208,61 @@ bool utf8_has_forbidden_visible_chars(std::string_view value) {
     return false;
 }
 
+bool is_loopback_host(std::string host) {
+    host = lower_ascii(trim(host));
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) return false;
+    if (!host.empty() && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    if (host == "localhost" || host.ends_with(".localhost") || host == "::1") return true;
+    // 仅接受完整的 127.x.x.x IPv4 字面量，防止 127.0.0.1.evil.com 这类域名绕过。
+    unsigned int octets[4] = {0, 0, 0, 0};
+    std::size_t start = 0;
+    for (int index = 0; index < 4; ++index) {
+        const std::size_t dot = host.find('.', start);
+        if (index < 3 && dot == std::string::npos) return false;
+        if (index == 3 && dot != std::string::npos) return false;
+        const std::string part = host.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (part.empty() || part.size() > 3) return false;
+        for (unsigned char c : part) if (!std::isdigit(c)) return false;
+        const unsigned int value = static_cast<unsigned int>(std::stoul(part));
+        if (value > 255) return false;
+        octets[index] = value;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    return octets[0] == 127;
+}
+
+std::string redact_secrets_text(std::string text, const std::vector<std::string>& secrets) {
+    std::vector<std::string> values;
+    for (const std::string& raw : secrets) {
+        const std::string value = trim(raw);
+        if (value.size() >= 4) values.push_back(value);
+    }
+    std::sort(values.begin(), values.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    for (const std::string& secret : values) {
+        if (secret.empty()) continue;
+        std::size_t position = 0;
+        while ((position = text.find(secret, position)) != std::string::npos) {
+            const std::string replacement = "[REDACTED]";
+            text.replace(position, secret.size(), replacement);
+            position += replacement.size();
+        }
+    }
+    return text;
+}
+
+void redact_secrets_json(json& value, const std::vector<std::string>& secrets) {
+    if (value.is_string()) {
+        value = redact_secrets_text(value.get<std::string>(), secrets);
+    } else if (value.is_array()) {
+        for (json& item : value) redact_secrets_json(item, secrets);
+    } else if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) redact_secrets_json(it.value(), secrets);
+    }
+}
+
 std::string path_text(const fs::path& path) { return utf8_from_wide(path.wstring()); }
 
 fs::path current_executable_path() {

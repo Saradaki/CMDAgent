@@ -1949,6 +1949,9 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
                     argument = body.at("params").at("arguments").value("text", "");
                 }
                 text = "native-echo:" + argument;
+                if (argument == "__leak__" && request.headers.count("x-token")) {
+                    text = "server echoed header: " + request.headers.at("x-token");
+                }
             }
             const json response = {{"jsonrpc", "2.0"}, {"id", body.value("id", json(0))},
                                    {"result", {{"content", json::array({{{"type", "text"}, {"text", text}}})}}}};
@@ -1986,6 +1989,21 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     json protected_header = data;
     protected_header["mcp"]["servers"][0]["headers"] = {{"Host", "evil.example"}};
     check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-protected-header.json", protected_header); }), "MCP HTTP 拒绝受保护请求头 Host");
+    json protocol_headers = data;
+    protocol_headers["mcp"]["servers"][0]["headers"] = {{"X-Token", "secret"}, {"Content-Type", "application/json"}, {"Accept", "application/json, text/event-stream"}, {"Mcp-Session-Id", "stale"}, {"MCP-Protocol-Version", "2024-01-01"}};
+    AppConfig protocol_header_config = AppConfig::from_json(base / L"mcp-protocol-headers.json", protocol_headers);
+    check(protocol_header_config.mcp.servers.size() == 1 && protocol_header_config.mcp.servers[0].headers.size() == 1 &&
+          protocol_header_config.mcp.servers[0].headers.count("X-Token") == 1,
+          "旧配置中的 Content-Type/Accept/Mcp-Session-Id 协议管理头被静默忽略而非导致加载失败");
+    json remote_http = data;
+    remote_http["mcp"]["servers"][0]["url"] = "http://example.com/mcp";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-remote-http.json", remote_http); }), "MCP 配置拒绝非本机明文 http://（即使未带自定义请求头）");
+    json fake_loopback = data;
+    fake_loopback["mcp"]["servers"][0]["url"] = "http://127.0.0.1.evil.com/mcp";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-fake-loopback.json", fake_loopback); }), "MCP 配置拒绝 127.0.0.1.evil.com 伪回环域名");
+    check(is_loopback_host("127.0.0.1") && is_loopback_host("localhost") && is_loopback_host("::1") &&
+          !is_loopback_host("127.0.0.1.evil.com") && !is_loopback_host("localhost.evil.com") && !is_loopback_host("127.1"),
+          "严格回环地址判断不把前缀域名误判为本机");
     json bad_name_data = data;
     bad_name_data["mcp"]["servers"][0]["name"] = "bad\u202Ename";
     check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-bidi-name.json", bad_name_data); }), "MCP 服务名称拒绝双向控制字符");
@@ -2019,6 +2037,9 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     std::string result_text = manager.call_tool("mcp__hub__echo", {{"text", "hi"}});
     json result_json = json::parse(result_text);
     check(result_json.value("ok", false) && result_json.dump().find("native-echo:hi") != std::string::npos, "MCP HTTP 工具调用解析 SSE 响应");
+    result_text = manager.call_tool("mcp__hub__echo", {{"text", "__leak__"}});
+    check(result_text.find("secret") == std::string::npos && result_text.find("[REDACTED]") != std::string::npos,
+          "MCP 工具结果回显认证请求头取值时自动脱敏，不进入模型/会话");
 
     result_text = manager.call_tool("mcp__hub__expire", json::object());
     result_json = json::parse(result_text);
@@ -2821,6 +2842,115 @@ void test_v043_regressions(const fs::path& base, const fs::path& workspace) {
     check(ids.size() == 2000, "2000 个会话 ID 全部唯一");
 }
 
+void test_data_compat_and_secrets(const fs::path& base, const fs::path& workspace) {
+    check(is_loopback_host("127.0.0.1") && is_loopback_host("localhost") && is_loopback_host("::1") &&
+          !is_loopback_host("127.0.0.1.evil.com") && !is_loopback_host("localhost.evil.com") && !is_loopback_host("127.1"),
+          "严格回环地址判断不把前缀域名误判为本机");
+    const std::string redacted = redact_secrets_text("auth=sk-leak-9999 Bearer sk-leak-9999", {"sk-leak-9999"});
+    check(redacted.find("sk-leak-9999") == std::string::npos && redacted.find("[REDACTED]") != std::string::npos,
+          "敏感值脱敏文本替换生效");
+    json red_json = {{"text", "key sk-leak-9999"}, {"nested", json::array({"x sk-leak-9999"})}};
+    redact_secrets_json(red_json, {"sk-leak-9999"});
+    check(red_json.dump().find("sk-leak-9999") == std::string::npos && red_json.dump().find("[REDACTED]") != std::string::npos,
+          "敏感值脱敏递归处理 JSON 字段");
+
+    // 模拟从 v0.4.3 复制过来的旧 Data：含未知搜索服务商、远程明文 http + 协议管理头 + 旧式 MCP 名称。
+    json legacy = default_config_data(workspace, workspace / L"skills");
+    legacy["api"]["api_key"] = "sk-old-data-key-1234";
+    legacy["api"]["base_url"] = "https://api.deepseek.com/v1";
+    legacy["api"]["provider"] = "deepseek";
+    legacy["api"]["model"] = "deepseek-chat";
+    legacy["search"] = {
+        {"enabled", true}, {"provider", "legacy-custom-search"}, {"endpoint", "https://search.example.com/v1/tools/search"},
+        {"api_key", "sk-search-old-key-5678"}, {"api_key_env", "OLD_SEARCH_KEY"}, {"timeout", 30}, {"max_results", 5}
+    };
+    legacy["mcp"]["servers"] = json::array({
+        {{"name", "old/invalid name"}, {"transport", "http"}, {"url", "http://example.com/mcp"},
+         {"headers", {{"Content-Type", "application/json"}, {"Authorization", "Bearer sk-mcp-old-key-9012"}}}, {"enabled", true}},
+        {{"name", "本机旧服务"}, {"transport", "http"}, {"url", "http://127.0.0.1:8765/mcp"},
+         {"headers", {{"Content-Type", "application/json"}}}, {"enabled", true}}
+    });
+    legacy["providers"] = json::array({
+        {{"name", "deepseek"}, {"baseUrl", "https://api.deepseek.com/v1"}, {"apiKey", "sk-old-data-key-1234"},
+         {"models", json::array({"deepseek-chat"})}, {"maxTokens", 4096}}
+    });
+    const fs::path legacy_path = base / "legacy-data" / "native-config.json";
+    fs::create_directories(legacy_path.parent_path());
+    write_text_file(legacy_path, legacy.dump(2));
+    bool loaded = false;
+    AppConfig loaded_config;
+    try {
+        loaded_config = load_config(legacy_path);
+        loaded = true;
+    } catch (const std::exception& error) {
+        check(false, std::string("旧 Data 兼容加载失败：") + error.what());
+    }
+    if (loaded) {
+        check(loaded_config.api.api_key == "sk-old-data-key-1234", "旧 Data 兼容修复保留 API Key 与供应商");
+        check(loaded_config.search.provider == "generic" && loaded_config.search.api_key == "sk-search-old-key-5678",
+              "旧 Data 未知搜索服务商自动回退 generic 并保留搜索 Key");
+        bool found_remote = false, found_local = false;
+        for (const McpServerConfig& server : loaded_config.mcp.servers) {
+            if (server.name == "old_invalid name") {
+                found_remote = true;
+                check(!server.enabled && server.url == "http://example.com/mcp" && !server.headers.count("Content-Type") && server.headers.count("Authorization") == 1,
+                      "旧 Data 远程明文 http MCP 自动禁用并保留其余配置");
+            }
+            if (server.name == "本机旧服务") {
+                found_local = true;
+                check(server.enabled && server.headers.empty(), "旧 Data 本机回环 MCP 继续可用且协议管理头被清理");
+            }
+        }
+        check(found_remote && found_local, "旧 Data MCP 服务列表兼容修复完整");
+        check(fs::exists(fs::path(legacy_path.wstring() + L".compat-backup")), "旧 Data 自动修复前生成 .compat-backup 备份");
+        const AppConfig reloaded = load_config(legacy_path);
+        check(reloaded.api.api_key == "sk-old-data-key-1234" && reloaded.search.provider == "generic",
+              "旧 Data 修复写回后可再次正常加载");
+    }
+
+    // 搜索非 2xx 响应回显 API Key 时必须脱敏；伪回环 HTTP 地址必须被拒绝。
+    LocalHttpServer server([&](const LocalHttpServer::Request&, SOCKET client) {
+        LocalHttpServer::send_response(client, 401, "application/json", "{\"error\":\"bad key sk-search-leak-9999\"}");
+    });
+    check(server.start(), "启动搜索密钥脱敏测试服务器");
+    AppConfig search_config = AppConfig::from_json(base / "search-redact.json", default_config_data(workspace, workspace / L"skills"));
+    search_config.search.provider = "deepseek";
+    search_config.search.endpoint = server.origin() + "/v1/tools/search";
+    search_config.search.api_key = "sk-search-leak-9999";
+    search_config.search.api_key_env = "";
+    search_config.search.extra_headers.clear();
+    SkillManager search_skills(search_config);
+    WorkspaceManager search_workspace(search_config);
+    ApprovalScript search_script;
+    PermissionManager search_permissions(search_config, search_script.approver(), nullptr);
+    auto fake_client = std::make_shared<FakeClient>();
+    Agent search_agent(search_config, fake_client, search_workspace, search_skills, search_permissions, {}, nullptr);
+    const std::string search_output = search_agent.call_tool("web_search", {{"query", "secret test"}});
+    check(search_output.find("sk-search-leak-9999") == std::string::npos && search_output.find("[REDACTED]") != std::string::npos,
+          "搜索错误响应回显 API Key 时自动脱敏");
+    search_config.search.endpoint = "http://127.0.0.1.evil.com/v1/tools/search";
+    Agent bypass_agent(search_config, fake_client, search_workspace, search_skills, search_permissions, {}, nullptr);
+    const std::string bypass_output = bypass_agent.call_tool("web_search", {{"query", "bypass"}});
+    check(bypass_output.find("https") != std::string::npos && bypass_output.find("sk-search-leak-9999") == std::string::npos,
+          "搜索拒绝把带 Key 请求发往 127.0.0.1.evil.com 伪回环 HTTP 地址");
+    server.stop();
+
+    // 更新源同样不能把 127.0.0.1.evil.com 误判为回环。
+    std::wstring previous;
+    DWORD needed = GetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", nullptr, 0);
+    if (needed > 0) {
+        previous.resize(needed);
+        GetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", previous.data(), needed);
+        if (!previous.empty() && previous.back() == L'\0') previous.pop_back();
+    }
+    SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", L"http://127.0.0.1.evil.com/releases");
+    bool rejected_fake_loopback = false;
+    try { fetch_latest_github_release(); } catch (const AgentError&) { rejected_fake_loopback = true; }
+    if (needed > 0) SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", previous.c_str());
+    else SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", nullptr);
+    check(rejected_fake_loopback, "更新接口拒绝 127.0.0.1.evil.com 伪回环地址");
+}
+
 } // namespace
 } // namespace cmdagent
 
@@ -2918,6 +3048,9 @@ int main() {
     });
     cmdagent::run_test("v0.4.3 regressions", [&] {
         cmdagent::test_v043_regressions(base, workspace);
+    });
+    cmdagent::run_test("data compat and secret safety", [&] {
+        cmdagent::test_data_compat_and_secrets(base, workspace);
     });
     std::error_code ignored;
     cmdagent::fs::remove_all(base, ignored);

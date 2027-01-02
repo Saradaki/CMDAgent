@@ -1111,7 +1111,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                         const std::string value = it.value().get<std::string>();
                         try {
                             const std::string valid_key = validate_mcp_header(key, value);
-                            server.headers[valid_key] = value;
+                            if (!valid_key.empty()) server.headers[valid_key] = value;
                         } catch (const ConfigError& error) {
                             throw ConfigError("MCP 服务 " + server.name + " 的 " + error.what());
                         }
@@ -1119,7 +1119,15 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                 }
                 if (http_like) {
                     try {
-                        server.url = normalize_mcp_server_url(server.url, server.name, !server.headers.empty());
+                        const std::string normalized_url = normalize_base_url(server.url, "MCP 服务 " + server.name + " 的 url");
+                        const std::size_t scheme_pos = normalized_url.find("://");
+                        const std::string rest = scheme_pos == std::string::npos ? normalized_url : normalized_url.substr(scheme_pos + 3);
+                        const std::string authority = rest.substr(0, rest.find_first_of("/?#"));
+                        if (authority.find('@') != std::string::npos) {
+                            throw ConfigError("MCP 服务 " + server.name + " 的 url 不允许包含用户名或密码。");
+                        }
+                        // 已禁用的旧服务保留地址但不发送请求；启用的非本机 http URL 必须走 https。
+                        server.url = item.value("enabled", true) ? normalize_mcp_server_url(normalized_url, server.name, !server.headers.empty()) : normalized_url;
                     } catch (const ConfigError& error) {
                         throw ConfigError(error.what());
                     }
@@ -1393,12 +1401,561 @@ json default_config_data(const fs::path& workspace, const fs::path& skill_path) 
     };
 }
 
+namespace {
+
+std::string config_short_hash(const std::string& value) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : value) {
+        hash ^= static_cast<std::uint64_t>(c);
+        hash *= 1099511628211ULL;
+    }
+    char buffer[17] = {};
+    std::snprintf(buffer, sizeof(buffer), "%08llx", static_cast<unsigned long long>(hash & 0xFFFFFFFFULL));
+    return buffer;
+}
+
+std::string sanitize_config_mcp_name(const std::string& raw, const std::string& fallback) {
+    std::string value = trim(raw);
+    if (value.empty()) value = trim(fallback);
+    if (value.empty()) value = "mcp-server";
+    if (!utf8_is_valid(value) || utf8_has_forbidden_visible_chars(value)) {
+        return "mcp-" + config_short_hash(value);
+    }
+    for (char& ch : value) {
+        if (ch == '/' || ch == '\\') ch = '_';
+    }
+    value = trim(value);
+    if (value.empty()) value = "mcp-server";
+    if (value.size() > 120) {
+        bool truncated = false;
+        value = utf8_prefix(value, 30, truncated) + "-" + config_short_hash(raw);
+    }
+    return value;
+}
+
+std::string config_url_host(const std::string& url) {
+    const std::size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    std::string authority = url.substr(scheme + 3);
+    const std::size_t end = authority.find_first_of("/?#");
+    if (end != std::string::npos) authority = authority.substr(0, end);
+    const std::size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    if (!authority.empty() && authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        return close == std::string::npos ? authority : authority.substr(0, close + 1);
+    }
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string::npos) authority = authority.substr(0, colon);
+    return authority;
+}
+
+void repair_bool_field(json& object, const char* key, bool fallback, bool& changed) {
+    if (!object.contains(key)) return;
+    if (!object.at(key).is_boolean()) { object[key] = fallback; changed = true; }
+}
+
+void repair_int_field(json& object, const char* key, int minimum, int fallback, bool& changed) {
+    if (!object.contains(key)) return;
+    const json& value = object.at(key);
+    if (!value.is_number_integer() || value.get<long long>() < minimum || value.get<long long>() > INT_MAX) {
+        object[key] = fallback;
+        changed = true;
+    }
+}
+
+void repair_string_field(json& object, const char* key, const std::string& fallback, bool allow_empty, bool& changed) {
+    if (!object.contains(key)) return;
+    if (!object.at(key).is_string()) { object[key] = fallback; changed = true; return; }
+    if (!allow_empty && trim(object.at(key).get<std::string>()).empty()) { object[key] = fallback; changed = true; }
+}
+
+void repair_string_array_field(json& object, const char* key, const std::vector<std::string>& fallback, bool& changed) {
+    if (!object.contains(key)) return;
+    if (!object.at(key).is_array()) { object[key] = fallback; changed = true; return; }
+    json cleaned = json::array();
+    bool local_changed = false;
+    for (const json& item : object.at(key)) {
+        if (item.is_string()) cleaned.push_back(item.get<std::string>());
+        else local_changed = true;
+    }
+    if (local_changed) { object[key] = std::move(cleaned); changed = true; }
+}
+
+void repair_string_map_field(json& object, const char* key, bool& changed) {
+    if (!object.contains(key)) return;
+    if (!object.at(key).is_object()) { object[key] = json::object(); changed = true; return; }
+    json cleaned = json::object();
+    bool local_changed = false;
+    for (auto it = object.at(key).begin(); it != object.at(key).end(); ++it) {
+        if (it.value().is_string()) cleaned[it.key()] = it.value().get<std::string>();
+        else local_changed = true;
+    }
+    if (local_changed) { object[key] = std::move(cleaned); changed = true; }
+}
+
+// 旧版（如 v0.4.3）Data 迁移兼容修复：只修复会导致当前版本拒绝加载的字段，不改动用户业务数据；原文件会先备份。
+bool repair_legacy_config_data(json& data) {
+    if (!data.is_object()) return false;
+    const json original = data;
+    bool changed = false;
+
+    // ---- 顶层段落类型 ----
+    for (const char* name : {"api", "agent", "commands", "safety", "search", "permissions", "context", "session", "ui", "skills", "roles", "mcp"}) {
+        if (data.contains(name) && !data.at(name).is_object()) { data[name] = json::object(); changed = true; }
+    }
+    if (data.contains("providers") && !data.at("providers").is_array() && !data.at("providers").is_object()) {
+        data.erase("providers");
+        changed = true;
+    }
+
+    // ---- api 段 ----
+    if (data.contains("api") && data.at("api").is_object()) {
+        json& api = data["api"];
+        repair_string_field(api, "api_key", "", true, changed);
+        repair_string_field(api, "api_key_env", "CMDAGENT_API_KEY", true, changed);
+        repair_string_field(api, "model", "gpt-4o-mini", false, changed);
+        repair_int_field(api, "timeout", 1, 120, changed);
+        repair_int_field(api, "max_tokens", 1, 4096, changed);
+        repair_int_field(api, "max_retries", 0, 2, changed);
+        repair_string_map_field(api, "extra_headers", changed);
+        repair_string_array_field(api, "recent_models", {}, changed);
+        if (api.contains("temperature") && !api.at("temperature").is_number() && !api.at("temperature").is_null()) {
+            api["temperature"] = 0.2;
+            changed = true;
+        }
+        if (!api.contains("base_url") || !api.at("base_url").is_string()) { api["base_url"] = "https://api.openai.com/v1"; changed = true; }
+        try { api["base_url"] = normalize_base_url(api.at("base_url").get<std::string>(), "api.base_url"); }
+        catch (const std::exception&) { api["base_url"] = "https://api.openai.com/v1"; changed = true; }
+    }
+
+    // ---- providers ----
+    auto repair_provider = [&](json& item, const std::string& fallback_name) -> bool {
+        if (!item.is_object()) return false;
+        bool local = false;
+        auto migrate_key = [&](const char* camel, const char* snake) {
+            if (!item.contains(camel)) return;
+            if (!item.contains(snake)) item[snake] = item[camel];
+            item.erase(camel);
+            local = true;
+        };
+        migrate_key("apiKey", "api_key");
+        migrate_key("apiKeyEnv", "api_key_env");
+        migrate_key("maxTokens", "max_tokens");
+        migrate_key("maxRetries", "max_retries");
+        migrate_key("extraHeaders", "extra_headers");
+        migrate_key("lastModel", "last_model");
+        migrate_key("reasoningDefaults", "reasoning_defaults");
+        migrate_key("baseUrl", "base_url");
+        std::string name;
+        for (const char* key : {"name", "id", "provider"}) {
+            if (item.contains(key) && item.at(key).is_string()) { name = trim(item.at(key).get<std::string>()); break; }
+        }
+        if (name.empty()) name = trim(fallback_name);
+        for (char& ch : name) if (ch == '[' || ch == ']') ch = '_';
+        name = trim(name);
+        if (name.empty()) name = "default";
+        if (!item.contains("name") || !item.at("name").is_string() || item.at("name").get<std::string>() != name) { item["name"] = name; local = true; }
+        std::string raw_url;
+        for (const char* key : {"base_url", "baseUrl"}) {
+            if (item.contains(key) && item.at(key).is_string()) { raw_url = trim(item.at(key).get<std::string>()); break; }
+        }
+        try { raw_url = normalize_base_url(raw_url, "provider.base_url"); }
+        catch (const std::exception&) { return false; }
+        if (!item.contains("base_url") || !item.at("base_url").is_string() || item.at("base_url").get<std::string>() != raw_url) { item["base_url"] = raw_url; local = true; }
+        if (item.contains("temperature") && !item.at("temperature").is_number() && !item.at("temperature").is_null()) { item["temperature"] = nullptr; local = true; }
+        repair_string_field(item, "api_key", "", true, local);
+        repair_string_field(item, "api_key_env", "", true, local);
+        repair_string_field(item, "last_model", "", true, local);
+        repair_int_field(item, "timeout", 1, 120, local);
+        repair_int_field(item, "max_tokens", 1, 4096, local);
+        repair_int_field(item, "max_retries", 0, 2, local);
+        repair_string_map_field(item, "extra_headers", local);
+        repair_string_array_field(item, "models", {}, local);
+        if (item.contains("temperature") && !item.at("temperature").is_number() && !item.at("temperature").is_null()) { item["temperature"] = nullptr; local = true; }
+        if (item.contains("reasoning_defaults") && !item.at("reasoning_defaults").is_object()) { item["reasoning_defaults"] = json::object(); local = true; }
+        if (item.contains("reasoning_defaults") && item.at("reasoning_defaults").is_object()) {
+            for (auto it = item["reasoning_defaults"].begin(); it != item["reasoning_defaults"].end();) {
+                const std::optional<std::string> effort = it.value().is_string()
+                    ? parse_reasoning_effort(it.value().get<std::string>(), true) : std::nullopt;
+                if (!effort.has_value()) { it = item["reasoning_defaults"].erase(it); local = true; }
+                else ++it;
+            }
+        }
+        if (local) changed = true;
+        return true;
+    };
+    auto repair_provider_container = [&](json& node, bool array_mode) {
+        if (array_mode) {
+            json cleaned = json::array();
+            std::set<std::string> seen;
+            for (json item : node) {
+                if (!repair_provider(item, "")) { changed = true; continue; }
+                std::string name = item.value("name", "default");
+                std::string lower = lower_ascii(name);
+                int suffix = 2;
+                while (seen.contains(lower)) {
+                    item["name"] = name + "-" + std::to_string(suffix++);
+                    lower = lower_ascii(item.at("name").get<std::string>());
+                    changed = true;
+                }
+                seen.insert(lower);
+                cleaned.push_back(std::move(item));
+            }
+            if (cleaned.empty()) { data.erase("providers"); changed = true; }
+            else if (cleaned != node) { node = std::move(cleaned); changed = true; }
+            return;
+        }
+        const bool single = node.contains("base_url") || node.contains("baseUrl");
+        if (single) {
+            json item = node;
+            if (!repair_provider(item, "")) { data.erase("providers"); changed = true; }
+            else if (item != node) { node = std::move(item); changed = true; }
+            return;
+        }
+        std::set<std::string> seen;
+        for (auto it = node.begin(); it != node.end();) {
+            json item = it.value();
+            if (!repair_provider(item, it.key())) { it = node.erase(it); changed = true; continue; }
+            std::string name = item.value("name", "default");
+            std::string lower = lower_ascii(name);
+            int suffix = 2;
+            while (seen.contains(lower)) { item["name"] = name + "-" + std::to_string(suffix++); lower = lower_ascii(item.at("name").get<std::string>()); changed = true; }
+            seen.insert(lower);
+            if (item != it.value()) { it.value() = std::move(item); changed = true; }
+            ++it;
+        }
+    };
+    if (data.contains("providers")) {
+        if (data.at("providers").is_array()) repair_provider_container(data["providers"], true);
+        else if (data.at("providers").is_object()) repair_provider_container(data["providers"], false);
+    }
+
+    // ---- agent / workspaces ----
+    if (data.contains("agent") && data.at("agent").is_object()) {
+        json& agent = data["agent"];
+        repair_int_field(agent, "max_iterations", 0, 0, changed);
+        repair_int_field(agent, "max_tool_output_chars", 1, 16000, changed);
+        repair_int_field(agent, "max_history_chars", 0, 200000, changed);
+    }
+    if (!data.contains("workspaces") || !data.at("workspaces").is_array() || data.at("workspaces").empty()) {
+        data["workspaces"] = json::array({json{{"path", "."}, {"read", true}, {"write", true}}});
+        changed = true;
+    } else {
+        json cleaned = json::array();
+        for (json item : data["workspaces"]) {
+            if (!item.is_object()) { changed = true; continue; }
+            std::string path_text_value;
+            if (item.contains("path") && item.at("path").is_string()) path_text_value = trim(item.at("path").get<std::string>());
+            if (path_text_value.empty()) { changed = true; continue; }
+            bool local = path_text_value != item.at("path").get<std::string>();
+            item["path"] = path_text_value;
+            if (item.contains("read") && !item.at("read").is_boolean()) { item["read"] = true; local = true; }
+            if (item.contains("write") && !item.at("write").is_boolean()) { item["write"] = false; local = true; }
+            if (local) changed = true;
+            cleaned.push_back(std::move(item));
+        }
+        if (cleaned.empty()) { cleaned = json::array({json{{"path", "."}, {"read", true}, {"write", true}}}); changed = true; }
+        data["workspaces"] = std::move(cleaned);
+    }
+
+    // ---- commands ----
+    if (data.contains("commands") && data.at("commands").is_object()) {
+        json& commands = data["commands"];
+        repair_string_field(commands, "default_shell", "cmd", false, changed);
+        if (commands.contains("default_shell") && commands.at("default_shell").is_string()) {
+            std::string shell = lower_ascii(commands.at("default_shell").get<std::string>());
+            if (shell != "cmd" && shell != "powershell") shell = "cmd";
+            if (shell != commands.at("default_shell").get<std::string>()) { commands["default_shell"] = shell; changed = true; }
+        }
+        repair_string_array_field(commands, "allowed_shells", {"cmd", "powershell"}, changed);
+        if (commands.contains("allowed_shells") && commands.at("allowed_shells").is_array()) {
+            const std::string def = commands.value("default_shell", "cmd");
+            bool has_default = false;
+            for (const json& item : commands.at("allowed_shells")) if (item.is_string() && iequals(item.get<std::string>(), def)) has_default = true;
+            if (!has_default) {
+                commands["allowed_shells"].push_back(def);
+                changed = true;
+            }
+        }
+        repair_string_array_field(commands, "allowed_executables", default_allowed_executables(), changed);
+        repair_string_array_field(commands, "blocked_executables", default_blocked_executables(), changed);
+        repair_string_array_field(commands, "environment_allowlist", {}, changed);
+        for (const char* key : {"confirm_all_commands", "restrict_paths_to_workspace", "allow_nested_shell", "allow_inline_code", "allow_script_blocks", "restrict_environment"}) {
+            repair_bool_field(commands, key, false, changed);
+        }
+        repair_int_field(commands, "default_timeout", 1, 60, changed);
+        repair_int_field(commands, "max_timeout", 1, 600, changed);
+        if (commands.contains("max_timeout") && commands.contains("default_timeout") &&
+            commands.at("max_timeout").is_number_integer() && commands.at("default_timeout").is_number_integer() &&
+            commands.at("max_timeout").get<int>() < commands.at("default_timeout").get<int>()) {
+            commands["max_timeout"] = std::max(600, commands.at("default_timeout").get<int>());
+            changed = true;
+        }
+        repair_string_map_field(commands, "environment", changed);
+    }
+
+    // ---- safety ----
+    if (data.contains("safety") && data.at("safety").is_object()) {
+        json& safety = data["safety"];
+        repair_string_field(safety, "confirmation_text", "YES", false, changed);
+        repair_string_array_field(safety, "confirm_categories", {"delete", "overwrite", "format", "permission", "system"}, changed);
+        repair_bool_field(safety, "allow_private_network", false, changed);
+    }
+
+    // ---- search ----
+    if (data.contains("search") && data.at("search").is_object()) {
+        json& search = data["search"];
+        repair_bool_field(search, "enabled", true, changed);
+        repair_bool_field(search, "need_content", false, changed);
+        repair_bool_field(search, "stream", true, changed);
+        repair_int_field(search, "timeout", 1, 30, changed);
+        repair_int_field(search, "max_results", 1, 5, changed);
+        if (search.contains("timeout") && search.at("timeout").is_number_integer() && search.at("timeout").get<int>() > 600) { search["timeout"] = 600; changed = true; }
+        if (search.contains("max_results") && search.at("max_results").is_number_integer() && search.at("max_results").get<int>() > 50) { search["max_results"] = 50; changed = true; }
+        std::string endpoint = search.contains("endpoint") && search.at("endpoint").is_string() ? trim(search.at("endpoint").get<std::string>()) : "";
+        if (search.contains("endpoint") && !search.at("endpoint").is_string()) { search["endpoint"] = ""; changed = true; }
+        if (!endpoint.empty()) {
+            try {
+                const std::string normalized = normalize_base_url(endpoint, "search.endpoint");
+                if (config_url_host(normalized).empty()) throw ConfigError("bad host");
+                const std::size_t scheme = normalized.find("://");
+                const std::size_t stop = normalized.find_first_of("/?#", scheme + 3);
+                const std::string authority = normalized.substr(scheme + 3, (stop == std::string::npos ? normalized.size() : stop) - (scheme + 3));
+                if (authority.find('@') != std::string::npos) throw ConfigError("userinfo");
+                if (normalized != endpoint) { search["endpoint"] = normalized; changed = true; }
+            } catch (const std::exception&) { search["endpoint"] = ""; changed = true; endpoint.clear(); }
+        }
+        std::string raw_provider = search.contains("provider") && search.at("provider").is_string() ? trim(search.at("provider").get<std::string>()) : "deepseek";
+        const SearchProviderTemplate* tpl = find_search_provider_template(raw_provider.empty() ? "deepseek" : raw_provider);
+        if (!tpl) {
+            // 旧配置/手写配置中未知的搜索服务商：有自定义端点则回退 generic，否则回退 deepseek，保证配置可加载。
+            const std::string fallback_id = endpoint.empty() ? "deepseek" : "generic";
+            search["provider"] = fallback_id;
+            changed = true;
+            tpl = find_search_provider_template(fallback_id);
+        } else if (search.contains("provider") && search.at("provider").is_string() && search.at("provider").get<std::string>() != tpl->id) {
+            search["provider"] = tpl->id;
+            changed = true;
+        }
+        repair_string_field(search, "api_key", "", true, changed);
+        if (!search.contains("api_key_env") || !search.at("api_key_env").is_string()) {
+            search["api_key_env"] = tpl ? tpl->api_key_env : "";
+            changed = true;
+        }
+        if (search.contains("extra_headers") && search.at("extra_headers").is_object()) {
+            json cleaned = json::object();
+            for (auto it = search.at("extra_headers").begin(); it != search.at("extra_headers").end(); ++it) {
+                if (!it.value().is_string()) { changed = true; continue; }
+                const std::string value = it.value().get<std::string>();
+                try {
+                    const std::string key = validate_mcp_header(it.key(), value);
+                    if (!key.empty()) cleaned[key] = value;
+                    else changed = true;
+                } catch (const ConfigError&) { changed = true; }
+            }
+            if (cleaned != search.at("extra_headers")) { search["extra_headers"] = std::move(cleaned); changed = true; }
+        } else if (search.contains("extra_headers")) {
+            search["extra_headers"] = json::object();
+            changed = true;
+        }
+    }
+
+    // ---- permissions / context / session / ui / skills / roles ----
+    if (data.contains("permissions") && data.at("permissions").is_object()) {
+        json& p = data["permissions"];
+        if (!p.contains("mode") || !p.at("mode").is_string() || !parse_permission_mode(p.at("mode").get<std::string>()).has_value()) {
+            p["mode"] = "ask"; changed = true;
+        }
+        repair_string_field(p, "smart_model", "", true, changed);
+        repair_string_array_field(p, "always_allow", {}, changed);
+        repair_bool_field(p, "confirm_overwrite", false, changed);
+        repair_bool_field(p, "confirm_mcp_tools", false, changed);
+    }
+    if (data.contains("context") && data.at("context").is_object()) {
+        repair_string_array_field(data["context"], "files", {"CMDAGENT.md", "AGENTS.md"}, changed);
+        repair_int_field(data["context"], "max_file_chars", 1, 8000, changed);
+    }
+    if (data.contains("session") && data.at("session").is_object()) {
+        repair_bool_field(data["session"], "persist", true, changed);
+        repair_string_field(data["session"], "dir", "sessions", false, changed);
+    }
+    if (data.contains("ui") && data.at("ui").is_object()) {
+        repair_bool_field(data["ui"], "show_reasoning", true, changed);
+        repair_bool_field(data["ui"], "command_window", false, changed);
+    }
+    if (data.contains("skills") && data.at("skills").is_object()) {
+        repair_string_array_field(data["skills"], "paths", {"skills"}, changed);
+        repair_int_field(data["skills"], "max_chars_per_skill", 1, 16000, changed);
+        repair_int_field(data["skills"], "max_total_chars", 1, 40000, changed);
+    }
+    if (data.contains("roles") && data.at("roles").is_object()) {
+        repair_string_field(data["roles"], "active", "", true, changed);
+    }
+
+    // ---- MCP ----
+    if (data.contains("mcp") && data.at("mcp").is_object()) {
+        json& mcp = data["mcp"];
+        if (mcp.contains("servers") && !mcp.at("servers").is_null()) {
+            json& servers = mcp["servers"];
+            auto repair_server = [&](json& item, const std::string& fallback_name) -> bool {
+                if (!item.is_object()) return false;
+                bool local = false;
+                std::string raw_name = item.contains("name") && item.at("name").is_string() ? item.at("name").get<std::string>() : fallback_name;
+                std::string clean_name = sanitize_config_mcp_name(raw_name, fallback_name);
+                if (!item.contains("name") || !item.at("name").is_string() || item.at("name").get<std::string>() != clean_name) { item["name"] = clean_name; local = true; }
+                if (item.contains("transport") && !item.at("transport").is_string()) { item["transport"] = ""; local = true; }
+                std::string transport = item.contains("transport") && item.at("transport").is_string() ? lower_ascii(trim(item.at("transport").get<std::string>())) : "";
+                if (transport == "sse") {
+                    if (item.contains("command") && item.at("command").is_string() && !trim(item.at("command").get<std::string>()).empty()) transport = "stdio";
+                    else if (item.contains("url") && item.at("url").is_string() && !trim(item.at("url").get<std::string>()).empty()) transport = "http";
+                    else return false;
+                    item["transport"] = transport; local = true;
+                }
+                if (transport == "https" || transport == "streamable-http") { transport = "http"; item["transport"] = transport; local = true; }
+                if (!transport.empty() && transport != "stdio" && transport != "http") { item["transport"] = ""; transport.clear(); local = true; }
+                if (item.contains("url") && !item.at("url").is_string()) { item.erase("url"); local = true; }
+                std::string url = item.contains("url") && item.at("url").is_string() ? trim(item.at("url").get<std::string>()) : "";
+                std::string command = item.contains("command") && item.at("command").is_string() ? trim(item.at("command").get<std::string>()) : "";
+                if (!url.empty()) {
+                    const std::string lower_url = lower_ascii(url);
+                    if (!lower_url.starts_with("http://") && !lower_url.starts_with("https://")) {
+                        if (!command.empty()) { item.erase("url"); url.clear(); local = true; }
+                        else return false;
+                    } else {
+                        const std::string original_url = url;
+                        try {
+                            const std::string normalized = normalize_base_url(url, "MCP url");
+                            const std::size_t scheme = normalized.find("://");
+                            const std::size_t stop = normalized.find_first_of("/?#", scheme + 3);
+                            const std::string authority = normalized.substr(scheme + 3, (stop == std::string::npos ? normalized.size() : stop) - (scheme + 3));
+                            if (authority.find('@') != std::string::npos) throw ConfigError("userinfo");
+                            url = normalized;
+                            if (url != original_url) { item["url"] = url; local = true; }
+                        } catch (const std::exception&) {
+                            if (!command.empty()) { item.erase("url"); url.clear(); local = true; }
+                            else return false;
+                        }
+                    }
+                }
+                if (url.empty() && command.empty()) return false;
+                if (!url.empty()) {
+                    if (transport.empty()) { transport = "http"; item["transport"] = "http"; local = true; }
+                } else {
+                    if (transport == "http") { item["transport"] = "stdio"; transport = "stdio"; local = true; }
+                }
+                if (item.contains("headers")) {
+                    if (!item.at("headers").is_object()) { item["headers"] = json::object(); local = true; }
+                    else {
+                        json cleaned = json::object();
+                        for (auto it = item["headers"].begin(); it != item["headers"].end(); ++it) {
+                            if (!it.value().is_string()) { local = true; continue; }
+                            try {
+                                const std::string valid_key = validate_mcp_header(it.key(), it.value().get<std::string>());
+                                if (!valid_key.empty()) cleaned[valid_key] = it.value();
+                                else local = true;
+                            } catch (const ConfigError&) { local = true; }
+                        }
+                        if (cleaned != item.at("headers")) { item["headers"] = std::move(cleaned); local = true; }
+                    }
+                }
+                if (item.contains("args")) {
+                    if (!item.at("args").is_array() && !item.at("args").is_string()) { item["args"] = json::array(); local = true; }
+                    else if (item.at("args").is_array()) {
+                        json cleaned = json::array();
+                        for (const json& arg : item.at("args")) if (arg.is_string()) cleaned.push_back(arg); else local = true;
+                        if (cleaned != item.at("args")) { item["args"] = std::move(cleaned); local = true; }
+                    }
+                }
+                if (item.contains("env")) {
+                    if (!item.at("env").is_object()) { item["env"] = json::object(); local = true; }
+                    else {
+                        json cleaned = json::object();
+                        for (auto it = item["env"].begin(); it != item["env"].end(); ++it) {
+                            if (it.value().is_string()) cleaned[it.key()] = it.value(); else local = true;
+                        }
+                        if (cleaned != item.at("env")) { item["env"] = std::move(cleaned); local = true; }
+                    }
+                }
+                if (item.contains("cwd") && !item.at("cwd").is_string()) { item["cwd"] = ""; local = true; }
+                repair_bool_field(item, "enabled", true, local);
+                repair_int_field(item, "timeout", 1, 30, local);
+                // 旧配置中的远程明文 http MCP 服务：自动禁用而不是导致整个配置无法加载，同时也防止凭证明文发送。
+                if (!url.empty() && lower_ascii(url).starts_with("http://") && !is_loopback_host(config_url_host(url))) {
+                    if (!item.contains("enabled") || item.at("enabled").get<bool>()) { item["enabled"] = false; local = true; }
+                }
+                if (local) changed = true;
+                return true;
+            };
+            if (servers.is_array()) {
+                json cleaned = json::array();
+                std::set<std::string> seen;
+                for (json item : servers) {
+                    if (!repair_server(item, "")) { changed = true; continue; }
+                    std::string name = item.value("name", "mcp-server");
+                    std::string lower = lower_ascii(name);
+                    int suffix = 2;
+                    while (seen.contains(lower)) { item["name"] = name + "-" + std::to_string(suffix++); lower = lower_ascii(item.at("name").get<std::string>()); changed = true; }
+                    seen.insert(lower);
+                    cleaned.push_back(std::move(item));
+                }
+                if (cleaned != servers) { servers = std::move(cleaned); changed = true; }
+            } else if (servers.is_object()) {
+                std::set<std::string> seen;
+                for (auto it = servers.begin(); it != servers.end();) {
+                    json item = it.value();
+                    if (!repair_server(item, it.key())) { it = servers.erase(it); changed = true; continue; }
+                    std::string name = item.value("name", "mcp-server");
+                    std::string lower = lower_ascii(name);
+                    int suffix = 2;
+                    while (seen.contains(lower)) { item["name"] = name + "-" + std::to_string(suffix++); lower = lower_ascii(item.at("name").get<std::string>()); changed = true; }
+                    seen.insert(lower);
+                    if (item != it.value()) { it.value() = std::move(item); changed = true; }
+                    ++it;
+                }
+            } else {
+                servers = json::array();
+                changed = true;
+            }
+        }
+    }
+
+    return changed || data != original;
+}
+
+} // namespace
+
 AppConfig load_config(const fs::path& path) {
     if (!fs::is_regular_file(path)) throw ConfigError("原生配置文件不存在：" + path_text(path));
+    std::string text;
+    json data;
     try {
-        return AppConfig::from_json(path, json::parse(read_text_file(path)));
+        text = read_text_file(path);
+        data = json::parse(text);
     } catch (const json::exception& error) {
         throw ConfigError("原生配置 JSON 无效：" + std::string(error.what()));
+    }
+    try {
+        return AppConfig::from_json(path, data);
+    } catch (const std::exception& first_error) {
+        json repaired = data;
+        if (repair_legacy_config_data(repaired)) {
+            try {
+                AppConfig config = AppConfig::from_json(path, repaired);
+                // 保留一份原始配置备份，避免自动兼容修复不可逆。
+                const fs::path backup = fs::path(path.wstring() + L".compat-backup");
+                std::error_code backup_error;
+                if (!fs::exists(backup, backup_error)) {
+                    try { write_text_file(backup, text); } catch (const std::exception&) {}
+                }
+                try { config.persist(); } catch (const std::exception&) {}
+                return config;
+            } catch (const std::exception& second_error) {
+                // 修复后仍无法解析：同时给出原始错误与修复后错误，便于定位旧 Data 中剩余的不兼容字段。
+                throw ConfigError("原生配置无法解析：" + std::string(first_error.what()) + "；兼容修复后仍失败：" + second_error.what());
+            }
+        }
+        throw ConfigError("原生配置无法解析：" + std::string(first_error.what()));
     }
 }
 

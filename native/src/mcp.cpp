@@ -191,10 +191,7 @@ bool is_protected_header(const std::string& lower_name) {
 }
 
 bool is_loopback_mcp_host(const std::string& raw_host) {
-    std::string host = lower_ascii(raw_host);
-    while (!host.empty() && host.back() == '.') host.pop_back();
-    if (!host.empty() && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
-    return host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "0.0.0.0" || host.starts_with("127.");
+    return is_loopback_host(raw_host);
 }
 
 std::string url_host(const std::string& url) {
@@ -269,13 +266,14 @@ std::string normalize_mcp_server_name(const std::string& raw) {
 }
 
 std::string normalize_mcp_server_url(const std::string& raw, const std::string& server_name, bool has_custom_headers) {
+    (void)has_custom_headers;
     std::string url = normalize_base_url(raw, "MCP 服务 " + server_name + " 的 url");
     if (authority_part(url).find('@') != std::string::npos) {
         throw ConfigError("MCP 服务 " + server_name + " 的 url 不允许包含用户名或密码。");
     }
     const std::string lower = lower_ascii(url);
-    if (lower.starts_with("http://") && has_custom_headers && !is_loopback_mcp_host(url_host(url))) {
-        throw ConfigError("MCP 服务 " + server_name + " 使用非本机 http:// 且配置了自定义请求头；为防止凭证明文泄露必须使用 https://。");
+    if (lower.starts_with("http://") && !is_loopback_mcp_host(url_host(url))) {
+        throw ConfigError("MCP 服务 " + server_name + " 使用非本机 http:// 地址；为避免 API Key/自定义认证头明文泄露，必须使用 https://（仅本机回环地址允许 http://）。");
     }
     return url;
 }
@@ -293,7 +291,8 @@ std::string validate_mcp_header(const std::string& name, const std::string& valu
         throw ConfigError("MCP header 不允许设置受保护请求头：" + trimmed_name);
     }
     if (is_protocol_managed_header(lower)) {
-        throw ConfigError("MCP header 不允许覆盖协议自动管理的请求头：" + trimmed_name);
+        // 协议自动生成的头（Content-Type/Accept/Mcp-Session-Id/MCP-Protocol-Version）静默忽略，兼容旧配置与用户手写配置。
+        return "";
     }
     return trimmed_name;
 }
@@ -377,6 +376,30 @@ struct McpManager::Impl {
         return nullptr;
     }
 
+    // 配置在请求头/env/args 中的凭据一旦被服务端错误回显，不能进入错误信息、模型上下文或会话文件。
+    std::vector<std::string> secret_values(const McpServerConfig& config) const {
+        std::vector<std::string> secrets;
+        for (const auto& [key, value] : config.headers) secrets.push_back(value);
+        for (const auto& [key, value] : config.env) secrets.push_back(value);
+        for (const std::string& arg : config.args) {
+            const std::size_t eq = arg.find('=');
+            if (eq != std::string::npos && eq + 1 < arg.size()) secrets.push_back(arg.substr(eq + 1));
+        }
+        return secrets;
+    }
+
+    std::string redact(const ServerState& state, std::string text) const {
+        std::vector<std::string> secrets = secret_values(state.config);
+        if (!state.session_id.empty()) secrets.push_back(state.session_id);
+        return redact_secrets_text(std::move(text), secrets);
+    }
+
+    void redact_state_json(const ServerState& state, json& value) const {
+        std::vector<std::string> secrets = secret_values(state.config);
+        if (!state.session_id.empty()) secrets.push_back(state.session_id);
+        redact_secrets_json(value, secrets);
+    }
+
     const McpToolInfo* find_tool(const std::string& exposed_name) const {
         for (const ServerState& state : servers) {
             if (!state.running) continue;
@@ -403,7 +426,7 @@ struct McpManager::Impl {
         for (const auto& [raw_key, raw_value] : state.config.headers) {
             try {
                 const std::string key = validate_mcp_header(raw_key, raw_value);
-                options.headers.emplace_back(key, raw_value);
+                if (!key.empty()) options.headers.emplace_back(key, raw_value);
             } catch (const ConfigError&) {
                 continue; // 配置加载/add_server 已校验；这里兜底跳过非法/受保护头。
             }
@@ -423,7 +446,7 @@ struct McpManager::Impl {
         const HttpResult response = http_request(make_http_options(state, message, method == "initialize", timeout_ms));
         if (response.cancelled) throw CancelledByUser("已取消等待 MCP 服务响应。");
         if (!response.ok) {
-            throw AgentError("MCP 服务“" + state.config.name + "”HTTP 请求失败（" + method + "）：" + response.error);
+            throw AgentError(redact(state, "MCP 服务“" + state.config.name + "”HTTP 请求失败（" + method + "）：" + response.error));
         }
         if (method == "initialize" && response.status >= 200 && response.status < 300) {
             const std::string session = trim(response.header("Mcp-Session-Id"));
@@ -444,7 +467,7 @@ struct McpManager::Impl {
         }
         if (response.status < 200 || response.status >= 300) {
             std::string detail;
-            if (!trim(response.body).empty()) detail = "：" + truncate_utf8(response.body, 500);
+            if (!trim(response.body).empty()) detail = "：" + truncate_utf8(redact(state, response.body), 500);
             throw AgentError("MCP 服务“" + state.config.name + "”HTTP " + method + " 失败：HTTP " + std::to_string(response.status) + detail);
         }
         const bool is_notification = !message.contains("id") || message.at("id").is_null();
@@ -471,7 +494,7 @@ struct McpManager::Impl {
                     incoming_messages.push_back(std::move(parsed));
                 }
             } catch (const json::exception& error) {
-                throw AgentError("MCP 服务“" + state.config.name + "”返回的不是有效 JSON（" + method + "）：" + std::string(error.what()));
+                throw AgentError(redact(state, "MCP 服务“" + state.config.name + "”返回的不是有效 JSON（" + method + "）：" + std::string(error.what())));
             }
         }
         const long long expected_id = message.at("id").get<long long>();
@@ -484,6 +507,7 @@ struct McpManager::Impl {
                 const json& err = incoming.at("error");
                 std::string detail = err.is_object() ? err.value("message", dump_json(err)) : dump_json(err);
                 if (err.is_object() && err.contains("code")) detail = "[" + dump_json(err.at("code")) + "] " + detail;
+                detail = redact(state, detail);
                 throw AgentError("MCP 服务“" + state.config.name + "”返回错误（" + method + "）：" + detail);
             }
             if (incoming.contains("result")) return incoming.at("result");
@@ -497,7 +521,7 @@ struct McpManager::Impl {
         if (!params.is_null()) message["params"] = params;
         const HttpResult response = http_request(make_http_options(state, message, false, timeout_ms));
         if (response.cancelled) throw CancelledByUser("已取消等待 MCP 服务响应。");
-        if (!response.ok) throw AgentError("MCP 服务“" + state.config.name + "”HTTP 通知失败（" + method + "）：" + response.error);
+        if (!response.ok) throw AgentError(redact(state, "MCP 服务“" + state.config.name + "”HTTP 通知失败（" + method + "）：" + response.error));
         if (response.status < 200 || response.status >= 300) {
             throw AgentError("MCP 服务“" + state.config.name + "”HTTP 通知失败（" + method + "）：HTTP " + std::to_string(response.status));
         }
@@ -557,7 +581,7 @@ struct McpManager::Impl {
             for (const auto& [raw_key, raw_value] : state.config.headers) {
                 try {
                     const std::string key = validate_mcp_header(raw_key, raw_value);
-                    options.headers.emplace_back(key, raw_value);
+                    if (!key.empty()) options.headers.emplace_back(key, raw_value);
                 } catch (const ConfigError&) {
                     continue;
                 }
@@ -798,7 +822,7 @@ struct McpManager::Impl {
                 if (available > 0) continue;
                 drain_stderr(state);
                 error = "MCP 服务“" + state.config.name + "”已退出。";
-                if (!state.stderr_tail.empty()) error += "\nstderr：" + trim(state.stderr_tail);
+                if (!state.stderr_tail.empty()) error += "\nstderr：" + trim(redact(state, state.stderr_tail));
                 return ReadResult::Closed;
             }
             if (std::chrono::steady_clock::now() >= deadline) return ReadResult::Timeout;
@@ -814,7 +838,7 @@ struct McpManager::Impl {
         json message = {{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
         if (!params.is_null()) message["params"] = params;
         std::string error;
-        if (!write_message(state, message, error)) throw AgentError(error);
+        if (!write_message(state, message, error)) throw AgentError(redact(state, error));
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
         while (true) {
@@ -827,8 +851,9 @@ struct McpManager::Impl {
                 throw AgentError("MCP 请求超时（" + state.config.name + " / " + method + "，超过 " + std::to_string(timeout_ms / 1000) + " 秒）。");
             }
             if (status == ReadResult::Closed || status == ReadResult::Error) {
-                state.error = error;
-                throw AgentError(error);
+                const std::string safe_error = redact(state, error);
+                state.error = safe_error;
+                throw AgentError(safe_error);
             }
             if (!json_nesting_safe(line)) {
                 state.error = "MCP 服务“" + state.config.name + "”返回的 JSON 嵌套过深，已拒绝解析。";
@@ -860,6 +885,7 @@ struct McpManager::Impl {
                 const json& err = incoming.at("error");
                 std::string detail = err.is_object() ? err.value("message", dump_json(err)) : dump_json(err);
                 if (err.is_object() && err.contains("code")) detail = "[" + dump_json(err.at("code")) + "] " + detail;
+                detail = redact(state, detail);
                 throw AgentError("MCP 服务“" + state.config.name + "”返回错误（" + method + "）：" + detail);
             }
             if (incoming.contains("result")) return incoming.at("result");
@@ -875,14 +901,15 @@ struct McpManager::Impl {
         json message = {{"jsonrpc", "2.0"}, {"method", method}};
         if (!params.is_null()) message["params"] = params;
         std::string error;
-        if (!write_message(state, message, error)) throw AgentError(error);
+        if (!write_message(state, message, error)) throw AgentError(redact(state, error));
     }
 
     bool start_state(ServerState& state, std::string* out_error, int timeout_override_ms = 0) {
         state.last_attempt = std::chrono::steady_clock::now();
         state.has_attempt = true;
         auto fail = [&](const std::string& message) {
-            state.error = message;
+            const std::string safe_message = redact(state, message);
+            state.error = safe_message;
             if (state.config.is_http()) {
                 state.session_id.clear();
                 state.tools.clear();
@@ -891,7 +918,7 @@ struct McpManager::Impl {
                 close_handles(state, true);
                 state.tools.clear();
             }
-            if (out_error) *out_error = message;
+            if (out_error) *out_error = safe_message;
             return false;
         };
         const bool http_transport = state.config.is_http();
@@ -943,7 +970,7 @@ struct McpManager::Impl {
                             if (base.size() > 60) base.resize(60);
                             info.exposed_name = base + "_" + std::to_string(suffix++);
                         }
-                        info.description = truncate_utf8(sanitize_display_text(item.value("description", ""), 4000), 2000);
+                        info.description = truncate_utf8(redact(state, sanitize_display_text(item.value("description", ""), 4000)), 2000);
                         if (item.contains("inputSchema") && item.at("inputSchema").is_object()) {
                             info.input_schema = item.at("inputSchema");
                         } else if (item.contains("input_schema") && item.at("input_schema").is_object()) {
@@ -951,6 +978,7 @@ struct McpManager::Impl {
                         } else {
                             info.input_schema = {{"type", "object"}, {"properties", json::object()}};
                         }
+                        redact_state_json(state, info.input_schema);
                         if (info.input_schema.is_object() && !info.input_schema.contains("type")) {
                             info.input_schema["type"] = "object";
                         }
@@ -1013,7 +1041,7 @@ struct McpManager::Impl {
             close_handles(state, true);
             state.tools.clear();
         }
-        state.error = message;
+        state.error = redact(state, message);
         state.last_attempt = std::chrono::steady_clock::now();
         state.has_attempt = true;
     }
@@ -1159,7 +1187,7 @@ std::string McpManager::call_tool(const std::string& exposed_name, const json& a
         result = impl_->send_request(*state, "tools/call", params, timeout_ms);
     } catch (const AgentError& error) {
         if (state->process && WaitForSingleObject(state->process, 0) == WAIT_OBJECT_0) {
-            const std::string message = std::string(error.what()) + "（MCP 服务进程已退出，工具列表已失效）";
+            const std::string message = impl_->redact(*state, std::string(error.what()) + "（MCP 服务进程已退出，工具列表已失效）");
             impl_->close_handles(*state, true);
             state->tools.clear();
             state->error = message;
@@ -1192,13 +1220,18 @@ std::string McpManager::call_tool(const std::string& exposed_name, const json& a
         content = dump_json(result.at("structuredContent"), 2);
         saw_structured = true;
     }
+    // 服务端可能在工具结果中回显请求头/env；返回给模型和写入会话前统一脱敏。
+    content = impl_->redact(*state, content);
     bool is_error = false;
     if (result.is_object()) {
         if (result.contains("isError") && result.at("isError").is_boolean()) is_error = result.at("isError").get<bool>();
         if (result.contains("is_error") && result.at("is_error").is_boolean()) is_error = result.at("is_error").get<bool>();
     }
     json output = {{"ok", !is_error}, {"server", server_name}, {"tool", tool_name}, {"is_error", is_error}, {"content", content}};
-    if (result.is_object() && result.contains("structuredContent")) output["structured_content"] = result.at("structuredContent");
+    if (result.is_object() && result.contains("structuredContent")) {
+        output["structured_content"] = result.at("structuredContent");
+        impl_->redact_state_json(*state, output["structured_content"]);
+    }
     if (!saw_structured && content.empty()) output["content"] = "（MCP 工具没有返回文本内容）";
     return dump_json(output, 2);
 }
@@ -1268,7 +1301,8 @@ bool McpManager::add_server(const McpServerConfig& server, std::string* error) {
     std::map<std::string, std::string> validated_headers;
     for (const auto& [key, value] : normalized.headers) {
         try {
-            validated_headers[validate_mcp_header(key, value)] = value;
+            const std::string valid_key = validate_mcp_header(key, value);
+            if (!valid_key.empty()) validated_headers[valid_key] = value;
         } catch (const ConfigError& exception) {
             return fail(exception.what());
         }
@@ -1276,7 +1310,7 @@ bool McpManager::add_server(const McpServerConfig& server, std::string* error) {
     normalized.headers = validated_headers;
     if (!normalized.url.empty()) {
         try {
-            normalized.url = normalize_mcp_server_url(normalized.url, normalized.name, !normalized.headers.empty());
+            normalized.url = normalize_mcp_server_url(normalized.url, normalized.name, normalized.enabled && !normalized.headers.empty());
         } catch (const ConfigError& exception) {
             return fail(exception.what());
         }

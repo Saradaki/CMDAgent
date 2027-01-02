@@ -71,6 +71,12 @@ std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& t
 // 严格校验 UTF-8；并检测 C0/C1 控制字符、双向文本控制、零宽字符等不适合出现在名称/终端输出中的字符。
 bool utf8_is_valid(std::string_view value);
 bool utf8_has_forbidden_visible_chars(std::string_view value);
+// 严格判断主机名是否为回环地址：localhost/*.localhost/::1/127.0.0.0/8 纯 IPv4 字面量；
+// 不会把 "127.0.0.1.evil.com" 之类域名误判为 loopback。
+bool is_loopback_host(std::string host);
+// 将文本/JSON 中出现的敏感值（API Key、认证请求头取值等）替换为占位符，防止服务端回显进入终端/模型上下文/会话。
+std::string redact_secrets_text(std::string text, const std::vector<std::string>& secrets);
+void redact_secrets_json(json& value, const std::vector<std::string>& secrets);
 std::string path_text(const fs::path& path);
 fs::path current_executable_path();
 std::string windows_last_error(const std::string& prefix, DWORD error = GetLastError());

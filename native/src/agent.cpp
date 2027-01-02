@@ -177,7 +177,7 @@ std::string validate_download_url(const std::string& raw) {
         } else {
             const std::size_t colon = host_part.rfind(':');
             if (colon != std::string::npos) host_part = host_part.substr(0, colon);
-            is_local = host_part == "localhost" || host_part.ends_with(".localhost") || host_part.starts_with("127.");
+            is_local = is_loopback_host(host_part);
             if (!is_local) {
                 // 仅当确为 IPv4 私网地址（10.x / 192.168.x）时才默认 http。
                 std::vector<std::string> octets;
@@ -222,7 +222,7 @@ bool url_is_loopback(const std::string& url) {
     }
     const std::size_t colon = host.rfind(':');
     if (colon != std::string::npos) host = host.substr(0, colon);
-    return host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.");
+    return is_loopback_host(host);
 }
 
 std::string resolve_redirect_url(const std::string& base, const std::string& raw_location) {

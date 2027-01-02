@@ -101,12 +101,6 @@ std::string url_host(const std::string& url) {
     return lower_ascii(authority);
 }
 
-bool is_loopback_host(const std::string& host) {
-    std::string value = host;
-    if (!value.empty() && value.front() == '[' && value.back() == ']') value = value.substr(1, value.size() - 2);
-    return value == "localhost" || value.ends_with(".localhost") || value == "::1" || value.starts_with("127.");
-}
-
 bool allowed_update_url(const std::string& url) {
     const std::string lower = lower_ascii(url);
     if (lower.starts_with("https://")) return true;
