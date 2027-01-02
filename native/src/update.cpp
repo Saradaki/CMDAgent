@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 
 namespace cmdagent {
 namespace {
@@ -358,6 +359,180 @@ void copy_update_tree(const fs::path& source_root, const fs::path& target_home) 
     if (error) throw AgentError("遍历更新包文件失败：" + error.message());
 }
 
+std::string resolve_relative_location(const std::string& base_url, const std::string& location) {
+    const std::string trimmed = trim(location);
+    const std::string lower = lower_ascii(trimmed);
+    if (lower.starts_with("https://") || lower.starts_with("http://")) return trimmed;
+    const std::size_t scheme = base_url.find("://");
+    if (scheme == std::string::npos) return "";
+    if (trimmed.starts_with("//")) return base_url.substr(0, scheme + 1) + trimmed;
+    const std::size_t authority_end = base_url.find_first_of("/?#", scheme + 3);
+    const std::string origin = base_url.substr(0, authority_end == std::string::npos ? base_url.size() : authority_end);
+    if (trimmed.starts_with("/")) return origin + trimmed;
+    const std::size_t slash = base_url.rfind('/', base_url.find_first_of("?#", scheme + 3) == std::string::npos ? base_url.size() : base_url.find_first_of("?#", scheme + 3));
+    const std::string dir = slash != std::string::npos && slash >= scheme + 3 ? base_url.substr(0, slash + 1) : origin + "/";
+    return dir + trimmed;
+}
+
+// GitHub API 资产地址（api.github.com/.../releases/assets/<id>）用 Accept: application/octet-stream
+// 返回 302 到签名下载地址；先解析该地址，再直连签名地址分块下载，可避开 github.com 主站超时。
+bool resolve_github_asset_location(const std::string& api_url, std::string& location, std::string& error) {
+    HttpRequestOptions probe;
+    probe.method = "GET";
+    probe.url = api_url;
+    probe.timeout_seconds = 30;
+    probe.max_body_bytes = 8 * 1024;
+    probe.follow_redirects = false;
+    probe.headers = {
+        {"Accept", "application/octet-stream"},
+        {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}
+    };
+    const HttpResult result = http_request(probe);
+    if (result.cancelled || cancel_requested()) { error = "已取消更新下载。"; return false; }
+    if (!result.ok) { error = result.error.empty() ? "资产地址探测失败" : result.error; return false; }
+    if (result.status >= 300 && result.status < 400) {
+        const std::string raw_location = result.header("Location");
+        if (!trim(raw_location).empty()) {
+            const std::string resolved = resolve_relative_location(api_url, raw_location);
+            if (!resolved.empty() && allowed_update_url(resolved)) { location = resolved; return true; }
+        }
+    }
+    // 某些代理/测试服务可能直接返回 200（小文件或重定向已被处理），让调用方回退到完整下载。
+    error = "资产地址未返回可用的 HTTPS 重定向（HTTP " + std::to_string(result.status) + "）。";
+    return false;
+}
+
+bool download_package_direct(const std::string& url, std::string& body, std::string& error) {
+    HttpRequestOptions request;
+    request.method = "GET";
+    request.url = url;
+    request.timeout_seconds = 900;
+    request.max_body_bytes = 256ull * 1024 * 1024;
+    request.follow_redirects = true;
+    request.headers = {
+        {"Accept", "application/octet-stream"},
+        {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}
+    };
+    std::mutex log_mutex;
+    int last_percent = -1;
+    request.on_chunk = [&](const std::string& chunk) {
+        (void)chunk;
+        // 完整下载在 http_request 返回后统一汇报；这里只保持接口兼容，不频繁刷屏。
+    };
+    const HttpResult result = http_request(request);
+    if (result.cancelled || cancel_requested()) { error = "已取消更新下载。"; return false; }
+    if (!result.ok) { error = result.error.empty() ? "网络错误" : result.error; return false; }
+    if (result.status != 200) {
+        std::string detail = trim(result.body.substr(0, 200));
+        for (char& ch : detail) if (ch == '\r' || ch == '\n') ch = ' ';
+        error = "HTTP " + std::to_string(result.status) + (detail.empty() ? "" : " · " + detail);
+        return false;
+    }
+    (void)last_percent;
+    (void)log_mutex;
+    body = result.body;
+    return true;
+}
+
+bool download_package_with_ranges(const std::string& signed_url, long long total_size, const fs::path& zip_path, std::string& error) {
+    if (total_size <= 0 || total_size < 1024 * 1024 || total_size > 128ll * 1024 * 1024) return false;
+    const int chunk_count = total_size >= 8ll * 1024 * 1024 ? 12 : 8;
+    struct Chunk {
+        std::size_t start = 0;
+        std::size_t end = 0;
+        std::string body;
+        std::string error;
+        bool ok = false;
+    };
+    std::vector<Chunk> chunks(static_cast<std::size_t>(chunk_count));
+    for (int i = 0; i < chunk_count; ++i) {
+        const long long begin = total_size * i / chunk_count;
+        const long long finish = total_size * (i + 1) / chunk_count;
+        chunks[static_cast<std::size_t>(i)].start = static_cast<std::size_t>(begin);
+        chunks[static_cast<std::size_t>(i)].end = static_cast<std::size_t>(finish - 1);
+    }
+    std::atomic<long long> downloaded{0};
+    std::atomic<bool> failed{false};
+    std::mutex state_mutex;
+    std::mutex log_mutex;
+    int last_percent = -1;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(chunk_count));
+    for (int i = 0; i < chunk_count; ++i) {
+        workers.emplace_back([&, i]() {
+            Chunk& chunk = chunks[static_cast<std::size_t>(i)];
+            if (failed.load()) return;
+            HttpRequestOptions request;
+            request.method = "GET";
+            request.url = signed_url;
+            request.timeout_seconds = 600;
+            const long long expected = static_cast<long long>(chunk.end - chunk.start + 1);
+            request.max_body_bytes = static_cast<std::size_t>(expected + 64 * 1024);
+            request.follow_redirects = false;
+            request.headers = {
+                {"Accept", "application/octet-stream"},
+                {"Range", "bytes=" + std::to_string(chunk.start) + "-" + std::to_string(chunk.end)},
+                {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}
+            };
+            request.on_chunk = [&](const std::string& piece) {
+                const long long now = downloaded.fetch_add(static_cast<long long>(piece.size())) + static_cast<long long>(piece.size());
+                const int percent = static_cast<int>(std::min<long long>(100, now * 100 / total_size));
+                std::lock_guard<std::mutex> lock(log_mutex);
+                if (percent >= last_percent + 10) {
+                    last_percent = percent;
+                    out_line(dim("  已下载 " + std::to_string(percent) + "%（" + std::to_string(now / 1024) + " KB）"));
+                }
+            };
+            HttpResult result = http_request(request);
+            if (result.cancelled || cancel_requested()) {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                chunk.error = "已取消更新下载。";
+                failed.store(true);
+                return;
+            }
+            if (!result.ok) {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                chunk.error = result.error.empty() ? "网络错误" : result.error;
+                failed.store(true);
+                return;
+            }
+            if (result.status != 206) {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                chunk.error = "分块下载未返回 HTTP 206（HTTP " + std::to_string(result.status) + "）";
+                failed.store(true);
+                return;
+            }
+            if (result.body.size() != static_cast<std::size_t>(expected)) {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                chunk.error = "分块大小不匹配";
+                failed.store(true);
+                return;
+            }
+            chunk.body = std::move(result.body);
+            chunk.ok = true;
+        });
+    }
+    for (std::thread& worker : workers) worker.join();
+    if (failed.load()) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        for (const Chunk& chunk : chunks) {
+            if (!chunk.ok && !chunk.error.empty()) { error = chunk.error; break; }
+        }
+        if (error.empty()) error = "分块下载失败。";
+        return false;
+    }
+    std::ofstream stream(zip_path, std::ios::binary | std::ios::trunc);
+    if (!stream) { error = "无法写入临时文件：" + path_text(zip_path); return false; }
+    long long written = 0;
+    for (const Chunk& chunk : chunks) {
+        if (!chunk.ok) { error = "分块下载不完整。"; return false; }
+        stream.write(chunk.body.data(), static_cast<std::streamsize>(chunk.body.size()));
+        written += static_cast<long long>(chunk.body.size());
+    }
+    if (!stream || written != total_size) { error = "写入更新包失败：" + path_text(zip_path); return false; }
+    return true;
+}
+
 } // namespace
 
 UpdateReleaseInfo fetch_latest_github_release() {
@@ -422,6 +597,8 @@ UpdateReleaseInfo fetch_latest_github_release() {
                 best.name = release_name;
                 best.asset_name = asset_name;
                 best.asset_url = url;
+                const std::string api_url = trim(asset.value("url", ""));
+                if (!api_url.empty() && allowed_update_url(api_url)) best.asset_api_url = api_url;
                 if (asset.contains("size") && asset.at("size").is_number()) best.asset_size = asset.at("size").get<long long>();
                 best.published_at = published;
             }
@@ -489,43 +666,82 @@ int run_update_panel(AppConfig& config, const std::vector<std::string>& args) {
         return 1;
     }
     const fs::path zip_path = temp.path / L"package.zip";
-    HttpRequestOptions download;
-    download.method = "GET";
-    download.url = release.asset_url;
-    download.timeout_seconds = 180;
-    download.max_body_bytes = 256ull * 1024 * 1024;
-    download.follow_redirects = true; // GitHub Release asset 会 302 到 objects.githubusercontent.com；无认证头，不携带凭据
-    download.headers = {
-        {"Accept", "application/octet-stream"},
-        {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}
-    };
-    const HttpResult downloaded = http_request(download);
-    if (downloaded.cancelled || cancel_requested()) {
+    std::string download_error;
+    bool package_written = false;
+    // 优先使用 GitHub API 资产地址：api.github.com 在部分网络可达，而 github.com 主站可能超时；
+    // 解析签名地址后并发分块下载，适配慢速跨境网络。
+    if (!release.asset_api_url.empty()) {
+        std::string signed_url;
+        std::string probe_error;
+        if (resolve_github_asset_location(release.asset_api_url, signed_url, probe_error)) {
+            out_line(dim("已解析 GitHub 资产签名地址，开始分块下载…"));
+            package_written = download_package_with_ranges(signed_url, release.asset_size, zip_path, download_error);
+            if (cancel_requested()) {
+                out_line(yellow("已取消下载更新包。"));
+                return 2;
+            }
+        } else {
+            download_error = probe_error;
+        }
+        if (!package_written && !cancel_requested()) {
+            out_line(dim("分块下载不可用（" + download_error + "），尝试完整下载 GitHub API 资产…"));
+            std::string body;
+            std::string direct_error;
+            if (download_package_direct(release.asset_api_url, body, direct_error)) {
+                try {
+                    std::ofstream stream(zip_path, std::ios::binary | std::ios::trunc);
+                    if (!stream) throw AgentError("无法写入临时文件：" + path_text(zip_path));
+                    stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+                    if (!stream) throw AgentError("写入更新包失败：" + path_text(zip_path));
+                    package_written = true;
+                    download_error.clear();
+                } catch (const std::exception& error) {
+                    download_error = error.what();
+                }
+            } else {
+                download_error = direct_error;
+            }
+        }
+    }
+    if (!package_written && !cancel_requested() && !release.asset_url.empty()) {
+        if (!release.asset_api_url.empty()) out_line(dim("尝试从 GitHub Release 下载地址获取更新包…"));
+        std::string body;
+        std::string direct_error;
+        if (download_package_direct(release.asset_url, body, direct_error)) {
+            try {
+                std::ofstream stream(zip_path, std::ios::binary | std::ios::trunc);
+                if (!stream) throw AgentError("无法写入临时文件：" + path_text(zip_path));
+                stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+                if (!stream) throw AgentError("写入更新包失败：" + path_text(zip_path));
+                package_written = true;
+                download_error.clear();
+            } catch (const std::exception& error) {
+                download_error = error.what();
+            }
+        } else {
+            download_error = direct_error;
+        }
+    }
+    if (cancel_requested()) {
         out_line(yellow("已取消下载更新包。"));
         return 2;
     }
-    if (!downloaded.ok || downloaded.status != 200) {
-        out_line(red("下载更新包失败：") + (downloaded.error.empty() ? ("HTTP " + std::to_string(downloaded.status)) : downloaded.error));
+    if (!package_written) {
+        out_line(red("下载更新包失败：" + (download_error.empty() ? "网络错误" : download_error)));
         return 1;
     }
-    if (downloaded.body.empty()) {
+    std::error_code temp_error;
+    const long long downloaded_size = fs::exists(zip_path) ? static_cast<long long>(fs::file_size(zip_path, temp_error)) : 0;
+    if (temp_error) { out_line(red("读取更新包大小失败：" + temp_error.message())); return 1; }
+    if (release.asset_size > 0 && downloaded_size != release.asset_size) {
+        out_line(red("下载更新包大小不匹配：预期 " + std::to_string(release.asset_size) + "，实际 " + std::to_string(downloaded_size) + "。"));
+        return 1;
+    }
+    if (downloaded_size <= 0) {
         out_line(red("下载更新包失败：响应内容为空。"));
         return 1;
     }
-    if (release.asset_size > 0 && downloaded.body.size() != static_cast<std::size_t>(release.asset_size)) {
-        out_line(red("下载更新包大小不匹配：预期 " + std::to_string(release.asset_size) + "，实际 " + std::to_string(downloaded.body.size()) + "。"));
-        return 1;
-    }
-    try {
-        std::ofstream stream(zip_path, std::ios::binary | std::ios::trunc);
-        if (!stream) throw AgentError("无法写入临时文件：" + path_text(zip_path));
-        stream.write(downloaded.body.data(), static_cast<std::streamsize>(downloaded.body.size()));
-        if (!stream) throw AgentError("写入更新包失败：" + path_text(zip_path));
-    } catch (const std::exception& error) {
-        out_line(red(error.what()));
-        return 1;
-    }
-    out_line(green("✓ ") + "下载完成（" + std::to_string(downloaded.body.size()) + " 字节），正在解压校验…");
+    out_line(green("✓ ") + "下载完成（" + std::to_string(downloaded_size) + " 字节），正在解压校验…");
     const fs::path extracted = temp.path / L"extracted";
     std::string extract_error;
     if (!extract_zip_package(zip_path, extracted, temp.path, extract_error)) {

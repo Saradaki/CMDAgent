@@ -2664,7 +2664,7 @@ void test_update_release_lookup(const fs::path& base) {
                 "[{\"tag_name\":\"v9.9.9-draft\",\"name\":\"draft\",\"draft\":true,\"assets\":[{\"name\":\"CMDAgent-v9.9.9-win64.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/releases/download/v9.9.9/CMDAgent-v9.9.9-win64.zip\",\"size\":10}]},"
                 "{\"tag_name\":\"v0.5.1-Pre2\",\"name\":\"Preview 2\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2027-01-02T00:00:00Z\",\"assets\":["
                 "{\"name\":\"source.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/archive/source.zip\",\"size\":5},"
-                "{\"name\":\"CMDAgent-v0.5.1-Pre2-win64.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/releases/download/v0.5.1-Pre2/CMDAgent-v0.5.1-Pre2-win64.zip\",\"size\":12345}]}]");
+                "{\"name\":\"CMDAgent-v0.5.1-Pre2-win64.zip\",\"url\":\"http://127.0.0.1:9/repos/Saradaki/CMDAgent/releases/assets/7\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/releases/download/v0.5.1-Pre2/CMDAgent-v0.5.1-Pre2-win64.zip\",\"size\":12345}]}]");
         } else {
             LocalHttpServer::send_response(socket, 404, "application/json", "{\"error\":\"not found\"}");
         }
@@ -2685,8 +2685,9 @@ void test_update_release_lookup(const fs::path& base) {
     try {
         const UpdateReleaseInfo info = fetch_latest_github_release();
         check(info.tag == "v0.5.1-Pre2" && info.name == "Preview 2" && info.asset_name == "CMDAgent-v0.5.1-Pre2-win64.zip" &&
-              info.asset_size == 12345 && info.asset_url.find("CMDAgent-v0.5.1-Pre2-win64.zip") != std::string::npos,
-              "更新检查跳过 draft、包含 prerelease、优先选择 win64 zip 资产");
+              info.asset_size == 12345 && info.asset_url.find("CMDAgent-v0.5.1-Pre2-win64.zip") != std::string::npos &&
+              info.asset_api_url.find("/releases/assets/7") != std::string::npos,
+              "更新检查跳过 draft、包含 prerelease、优先选择 win64 zip 资产并记录 API 资产地址");
     } catch (const std::exception& error) {
         check(false, std::string("更新检查解析失败：") + error.what());
     }

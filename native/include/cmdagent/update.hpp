@@ -8,6 +8,7 @@ struct UpdateReleaseInfo {
     std::string name;
     std::string asset_name;
     std::string asset_url;
+    std::string asset_api_url;
     long long asset_size = 0;
     std::string published_at;
 };
