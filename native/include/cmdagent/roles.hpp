@@ -7,8 +7,9 @@ namespace cmdagent {
 // - system.md：角色的系统提示词，追加到 system 角色的消息中；
 // - tone.md：角色的语气要求，仅在请求时随最后一条 user 消息一并发送（不写入会话历史）。
 constexpr const char* kDefaultRoleName = "default";
-// 内置角色：面向本地/小参数 LLM 的极简模式，首次运行自动生成，可编辑但不可删除。
-constexpr const char* kMinimalRoleName = "极简模式";
+// 内置角色：面向本地/小参数 LLM 的 Minimal（原「极简模式」，旧目录会自动迁移），首次运行自动生成，可编辑但不可删除。
+constexpr const char* kMinimalRoleName = "Minimal";
+constexpr const char* kLegacyMinimalRoleName = "极简模式";
 
 fs::path roles_directory();
 std::string default_role_name();
@@ -31,6 +32,8 @@ struct RoleInfo {
 
 void ensure_role_files();
 std::vector<RoleInfo> list_roles();
+// 支持角色列表编号（1 起）或名称/别名；找不到返回空字符串。
+std::string resolve_role_choice(const std::string& raw, const std::vector<RoleInfo>& roles);
 // 创建角色模板目录与 system.md / tone.md；角色已存在或名称非法时抛出 ConfigError。
 fs::path create_role_template(const std::string& raw_name);
 // 删除用户角色目录；默认角色不可删除。不存在时抛出 ConfigError。

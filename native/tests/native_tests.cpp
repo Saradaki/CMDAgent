@@ -22,6 +22,7 @@
 #include "cmdagent/search.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
+#include "cmdagent/update.hpp"
 
 #include <atomic>
 #include <iostream>
@@ -1877,6 +1878,7 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     struct MockState {
         int init_count = 0;
         bool expired_once = false;
+        bool fail_ping = false;
         std::string current_session;
         std::vector<json> log;
     } state;
@@ -1913,6 +1915,15 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
         }
         if (session != state.current_session || state.current_session.empty()) {
             LocalHttpServer::send_response(client, 404, "application/json", "{\"error\":\"session expired\"}");
+            return;
+        }
+        if (method == "ping") {
+            if (state.fail_ping) {
+                LocalHttpServer::send_response(client, 503, "application/json", "{\"error\":\"unreachable\"}");
+                return;
+            }
+            const json response = {{"jsonrpc", "2.0"}, {"id", body.value("id", json(0))}, {"result", json::object()}};
+            LocalHttpServer::send_response(client, 200, "application/json", response.dump(-1, ' ', false, json::error_handler_t::replace));
             return;
         }
         if (method == "tools/list") {
@@ -1971,7 +1982,27 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     check(throws_config([&]() { AppConfig::from_json(base / L"mcp-sse.json", deprecated_sse); }), "MCP 配置拒绝已废弃的 sse 传输");
     json bad_header = data;
     bad_header["mcp"]["servers"][0]["headers"] = {{"X-Token", "bad\r\nInjected: 1"}};
-    check(throws_config([&]() { AppConfig::from_json(base / L"mcp-bad-header.json", bad_header); }), "MCP HTTP header 拒绝换行注入");
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-bad-header.json", bad_header); }), "MCP HTTP header 拒绝换行注入");
+    json protected_header = data;
+    protected_header["mcp"]["servers"][0]["headers"] = {{"Host", "evil.example"}};
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-protected-header.json", protected_header); }), "MCP HTTP 拒绝受保护请求头 Host");
+    json bad_name_data = data;
+    bad_name_data["mcp"]["servers"][0]["name"] = "bad\u202Ename";
+    check(throws_config_error([&]() { AppConfig::from_json(base / L"mcp-bidi-name.json", bad_name_data); }), "MCP 服务名称拒绝双向控制字符");
+    json cn_name_data = data;
+    cn_name_data["mcp"]["servers"][0]["name"] = "文件系统";
+    AppConfig cn_config = AppConfig::from_json(base / L"mcp-cn-name.json", cn_name_data);
+    check(cn_config.mcp.servers.size() == 1 && cn_config.mcp.servers[0].name == "文件系统", "MCP 配置支持中文服务名称");
+    const std::string cn_exposed = mcp_exposed_tool_name("文件系统", "读取");
+    const std::string cn_exposed_2 = mcp_exposed_tool_name("数据库", "读取");
+    bool ascii_tool_name = !cn_exposed.empty() && cn_exposed.size() <= 64;
+    for (unsigned char c : cn_exposed) {
+        if (!(std::isalnum(c) || c == '_' || c == '-')) { ascii_tool_name = false; break; }
+    }
+    check(ascii_tool_name && cn_exposed != cn_exposed_2 && mcp_exposed_tool_name("hub", "echo") == "mcp__hub__echo",
+          "中文 MCP 服务/工具名生成合法且不碰撞的 ASCII 工具名，英文名称保持不变");
+    check(throws_config_error([]() { normalize_mcp_server_name("bad/name"); }) && throws_config_error([]() { normalize_mcp_server_name(std::string("bad\nname")); }),
+          "MCP 服务名称拒绝路径分隔符与控制字符");
 
     McpManager manager(config, workspace);
     manager.start_all();
@@ -2006,6 +2037,25 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     }
     check(saw_protocol && saw_token && saw_session, "MCP HTTP 请求携带 Mcp-Session-Id、MCP-Protocol-Version 与自定义 header");
 
+    // 每轮发送前的连通性检测：ping 正常时保持运行；ping 失败标记失联；15 秒内不重复重连。
+    manager.refresh_connectivity();
+    bool saw_ping = false;
+    for (const json& entry : state.log) if (entry.value("rpc", "") == "ping") saw_ping = true;
+    const auto ping_statuses = manager.statuses();
+    check(saw_ping && ping_statuses.size() == 1 && ping_statuses[0].running, "refresh_connectivity 对运行中的 MCP 服务执行 ping 并保持连通");
+    state.fail_ping = true;
+    manager.refresh_connectivity();
+    const auto failed_statuses = manager.statuses();
+    check(failed_statuses.size() == 1 && !failed_statuses[0].running && failed_statuses[0].error.find("连通性检测失败") != std::string::npos,
+          "MCP ping 失败时标记为未连通并清除工具，等待自动重连");
+    state.fail_ping = false;
+    const int init_before_throttle = state.init_count;
+    manager.refresh_connectivity();
+    check(manager.statuses().size() == 1 && !manager.statuses()[0].running && state.init_count == init_before_throttle,
+          "失联 MCP 服务在 15 秒内不会重复重连");
+    std::string restart_error;
+    check(manager.restart_server("hub", &restart_error) && manager.statuses()[0].running, "失联 MCP 服务可通过手动 restart 立即恢复");
+
     {
         // 默认 ask 模式下 MCP 工具直接调用（无需审批）；显式开启 confirm_mcp_tools 后才进入审批。
         SkillManager skills(config);
@@ -2033,7 +2083,7 @@ void test_mcp_http_client(const fs::path& base, const fs::path& workspace) {
     for (const json& entry : state.log) {
         if (entry.value("method", "") == "DELETE") {
             saw_delete = true;
-            if (entry.contains("headers") && entry.at("headers").is_object() && entry.at("headers").value("mcp-session-id", "") == "sess-2") delete_session = true;
+            if (entry.contains("headers") && entry.at("headers").is_object() && entry.at("headers").value("mcp-session-id", "") == state.current_session) delete_session = true;
         }
     }
     check(saw_delete && delete_session, "MCP HTTP 停止时发送 DELETE 结束当前会话");
@@ -2099,19 +2149,22 @@ void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace
     ensure_prompt_files();
     check(is_default_role("default") && role_exists("default") && resolve_role_name("default") == "default",
           "内置 default 角色始终存在");
-    check(is_minimal_role("极简模式") && role_exists("极简模式") && resolve_role_name("极简模式") == "极简模式",
-          "内置角色「极简模式」自动生成");
-    const std::string minimal_system_original = load_role_system_prompt("极简模式", {});
-    check(minimal_system_original.find("极简模式") != std::string::npos && minimal_system_original.find("小参数") != std::string::npos &&
-          load_role_tone("极简模式").find("极简") != std::string::npos,
-          "极简模式自带面向本地/小参数 LLM 的系统提示词与语气");
+    check(is_minimal_role("Minimal") && role_exists("Minimal") && resolve_role_name("Minimal") == "Minimal",
+          "内置角色 Minimal 自动生成");
+    check(resolve_role_name("极简模式") == "Minimal" && is_minimal_role("Minimal"), "旧角色名「极简模式」兼容映射到 Minimal");
+    const std::string minimal_system_original = load_role_system_prompt("Minimal", {});
+    check(minimal_system_original.find("Minimal") != std::string::npos && minimal_system_original.find("小参数") != std::string::npos &&
+          load_role_tone("Minimal").find("极简") != std::string::npos,
+          "Minimal 自带面向本地/小参数 LLM 的系统提示词与语气");
     const fs::path minimal_dir = roles_directory() / wide_from_utf8(kMinimalRoleName);
     write_text_file(minimal_dir / L"system.md", "用户自定义的极简提示词");
     ensure_role_files();
-    check(load_role_system_prompt("极简模式", {}) == "用户自定义的极简提示词", "ensure_role_files 不覆盖用户修改过的内置极简模式");
+    check(load_role_system_prompt("Minimal", {}) == "用户自定义的极简提示词" && load_role_system_prompt("极简模式", {}) == "用户自定义的极简提示词",
+          "ensure_role_files 不覆盖用户修改过的内置 Minimal，旧名别名仍可读取");
     write_text_file(minimal_dir / L"system.md", minimal_system_original);
-    check(throws_config_error([]() { remove_role("极简模式"); }), "不能删除内置角色「极简模式」");
-    check(throws_config_error([]() { create_role_template("极简模式"); }), "不能新建同名内置角色");
+    check(throws_config_error([]() { remove_role("Minimal"); }), "不能删除内置角色 Minimal");
+    check(throws_config_error([]() { create_role_template("Minimal"); }) && throws_config_error([]() { create_role_template("极简模式"); }),
+          "不能新建同名内置角色 Minimal 或旧名");
     const fs::path role_dir = create_role_template("测试角色");
     check(fs::is_regular_file(role_dir / L"system.md") && fs::is_regular_file(role_dir / L"tone.md"),
           "create_role_template 创建 system.md 与 tone.md");
@@ -2119,6 +2172,10 @@ void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace
     check(throws_config_error([]() { create_role_template("../bad"); }), "create_role_template 拒绝路径穿越名称");
     check(throws_config_error([]() { normalize_role_name("default"); }), "不能新建内置 default 角色");
     check(throws_config_error([]() { remove_role("default"); }), "不能删除内置 default 角色");
+    check(throws_config_error([]() { normalize_role_name(".hidden"); }) && throws_config_error([]() { normalize_role_name("CON.txt"); }) &&
+          throws_config_error([]() { normalize_role_name("123"); }) && throws_config_error([]() { normalize_role_name("bad\u202Erole"); }) &&
+          throws_config_error([]() { normalize_role_name(std::string("bad\nrole")); }),
+          "角色名称拒绝点开头、Windows 保留名、纯数字编号、双向控制字符与控制字符");
     write_text_file(role_dir / L"system.md", "你是测试角色，今天是 {{DATE}}。");
     write_text_file(role_dir / L"tone.md", "说话简短直接，不用敬语。");
     check(load_role_system_prompt("测试角色", {{"DATE", "2026-12-27"}}).find("2026-12-27") != std::string::npos,
@@ -2129,6 +2186,39 @@ void test_roles_and_url_recovery(const fs::path& base, const fs::path& workspace
         if (!role.is_default && role.name == "测试角色" && role.has_system && role.has_tone) listed = true;
     }
     check(listed, "list_roles 列出用户角色及文件状态");
+
+    {
+        const std::vector<RoleInfo> roles = list_roles();
+        const std::string first_role = resolve_role_choice("1", roles);
+        const std::string minimal_by_choice = resolve_role_choice("2", roles);
+        check(first_role == "default" && minimal_by_choice == "Minimal", "角色列表编号 1/2 对应 default 与 Minimal");
+        bool found_user_index = false;
+        for (std::size_t index = 0; index < roles.size(); ++index) {
+            if (roles[index].name == "测试角色") {
+                found_user_index = resolve_role_choice(std::to_string(index + 1), roles) == "测试角色";
+            }
+        }
+        check(found_user_index && resolve_role_choice("999", roles).empty() && resolve_role_choice("测试角色", roles) == "测试角色",
+              "resolve_role_choice 支持数字编号与名称，并拒绝越界编号");
+    }
+
+    {
+        const fs::path legacy_dir = roles_directory() / wide_from_utf8(kLegacyMinimalRoleName);
+        std::error_code remove_error;
+        fs::remove_all(minimal_dir, remove_error);
+        fs::create_directories(legacy_dir, remove_error);
+        write_text_file(legacy_dir / L"system.md", "旧版极简模式用户自定义内容");
+        ensure_role_files();
+        check(!fs::exists(legacy_dir) && load_role_system_prompt("Minimal", {}) == "旧版极简模式用户自定义内容" &&
+              !fs::exists(roles_directory() / wide_from_utf8(kLegacyMinimalRoleName)),
+              "旧版「极简模式」角色目录自动迁移为 Minimal 并保留用户修改");
+        write_text_file(minimal_dir / L"system.md", minimal_system_original);
+    }
+
+    const fs::path unicode_role_dir = create_role_template("日本語ロール");
+    check(fs::is_directory(unicode_role_dir) && resolve_role_name("日本語ロール") == "日本語ロール", "角色名称支持中文之外的其他语言");
+    remove_role("日本語ロール");
+    check(!role_exists("日本語ロール"), "可删除其他语言命名角色");
 
     AppConfig role_config = test_config(base / L"role-config", workspace);
     role_config.roles.active = "测试角色";
@@ -2301,15 +2391,23 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
     std::string last_auth;
     std::string last_accept;
     std::string last_path;
+    std::string last_method;
+    std::string last_x_api_key;
+    std::string last_subscription;
     LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET socket) {
         {
             std::lock_guard<std::mutex> guard(lock);
             last_body = request.body;
             last_path = request.target;
+            last_method = request.method;
             auto found_auth = request.headers.find("authorization");
             last_auth = found_auth == request.headers.end() ? "" : found_auth->second;
             auto found_accept = request.headers.find("accept");
             last_accept = found_accept == request.headers.end() ? "" : found_accept->second;
+            auto found_x_api_key = request.headers.find("x-api-key");
+            last_x_api_key = found_x_api_key == request.headers.end() ? "" : found_x_api_key->second;
+            auto found_subscription = request.headers.find("x-subscription-token");
+            last_subscription = found_subscription == request.headers.end() ? "" : found_subscription->second;
         }
         if (request.target == "/v1/tools/search") {
             LocalHttpServer::send_response(socket, 200, "application/json; charset=utf-8",
@@ -2328,6 +2426,26 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
         } else if (request.target == "/tavily") {
             LocalHttpServer::send_response(socket, 200, "application/json",
                 "{\"results\":[{\"title\":\"Tavily Result\",\"url\":\"https://example.com/t\",\"content\":\"T content\"}]}");
+        } else if (request.target == "/serper") {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"organic\":[{\"title\":\"Serper Result\",\"link\":\"https://example.com/s\",\"snippet\":\"Serper snippet\"}]}");
+        } else if (request.target == "/exa") {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"results\":[{\"title\":\"Exa Result\",\"url\":\"https://example.com/e\",\"text\":\"Exa body\"}]}");
+        } else if (request.target.rfind("/brave", 0) == 0) {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"web\":{\"results\":[{\"title\":\"Brave Result\",\"url\":\"https://example.com/br\",\"description\":\"Brave desc\"}]}}");
+        } else if (request.target.rfind("/search?", 0) == 0) {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"results\":[{\"title\":\"SearXNG Result\",\"url\":\"https://example.com/sx\",\"content\":\"SearXNG snippet\"}]}");
+        } else if (request.target == "/w/api.php") {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"query\":{\"search\":[{\"title\":\"人工智能\",\"snippet\":\"<span class=\\\"searchmatch\\\">AI</span> 是 &quot;人工智能&quot;\"}]}}");
+        } else if (request.target.rfind("/ddg", 0) == 0) {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "{\"AbstractText\":\"鸭子摘要\",\"AbstractURL\":\"https://example.com/duck\",\"RelatedTopics\":["
+                "{\"FirstURL\":\"https://example.com/ddg1\",\"Text\":\"即时答案一\"},"
+                "{\"Name\":\"分组\",\"Topics\":[{\"FirstURL\":\"https://example.com/ddg2\",\"Text\":\"即时答案二\"}]}]}");
         } else if (request.target == "/deep") {
             LocalHttpServer::send_response(socket, 200, "application/json", std::string(300, '[') + std::string(300, ']'));
         } else {
@@ -2335,6 +2453,23 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
         }
     });
     check(server.start(), "启动本地搜索测试服务器");
+    check(find_search_provider_template("DeepSeek 搜索") && find_search_provider_template("DeepSeek 搜索")->id == "deepseek" &&
+          find_search_provider_template("深度求索") && find_search_provider_template("深度求索")->id == "deepseek" &&
+          find_search_provider_template("维基百科") && find_search_provider_template("维基百科")->id == "wikipedia" &&
+          find_search_provider_template("不存在的搜索服务商") == nullptr,
+          "搜索服务商模板支持中文/英文别名解析");
+    check(search_provider_templates().size() >= 8, "内置多个 Search 运营商模板（含免 Key 模板）");
+    {
+        json template_data = default_config_data(workspace, workspace / L"skills");
+        template_data["search"]["provider"] = "DeepSeek 搜索";
+        AppConfig alias_config = AppConfig::from_json(base / L"search-alias.json", template_data);
+        check(alias_config.search.provider == "deepseek" && alias_config.search.endpoint == "https://api.deepseek.com/v1/tools/search" &&
+              alias_config.search.api_key_env == "DEEPSEEK_API_KEY", "配置中的搜索服务商中文名/别名会规范化为模板 ID");
+        json bad_template = template_data;
+        bad_template["search"]["provider"] = "unknown-provider";
+        check(throws_config_error([&]() { AppConfig::from_json(base / L"search-bad.json", bad_template); }),
+              "配置拒绝未知搜索服务商并提示可用模板");
+    }
     AppConfig config = test_config(base / L"search-test", workspace);
     config.search.provider = "deepseek";
     config.search.endpoint = server.origin() + "/v1/tools/search";
@@ -2400,6 +2535,76 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
           sent.value("max_results", 0) == 2 && sent.value("include_raw_content", false) && !sent.contains("stream"),
           "Tavily 搜索预设使用独立请求体并正常解析结果");
 
+    config.search.provider = "serper";
+    config.search.endpoint = server.origin() + "/serper";
+    config.search.api_key = "sk-serper";
+    config.search.api_key_env = "";
+    config.search.need_content = false;
+    result = json::parse(agent.call_tool("web_search", {{"query", "Serper test"}, {"count", 4}}));
+    sent = json::parse(last_body);
+    check(result.value("ok", false) && result.value("provider", "") == "serper" &&
+          result.at("results").at(0).value("title", "") == "Serper Result" &&
+          last_method == "POST" && last_x_api_key == "sk-serper" && last_auth.empty() &&
+          sent.value("q", "") == "Serper test" && sent.value("num", 0) == 4,
+          "Serper 模板使用 organic 响应、X-API-KEY 认证与 q/num 请求体");
+
+    config.search.provider = "brave";
+    config.search.endpoint = server.origin() + "/brave";
+    config.search.api_key = "sk-brave";
+    result = json::parse(agent.call_tool("web_search", {{"query", "Brave test"}, {"count", 2}}));
+    check(result.value("ok", false) && result.value("provider", "") == "brave" &&
+          result.at("results").at(0).value("title", "") == "Brave Result" &&
+          last_method == "GET" && last_path.find("/brave?q=Brave%20test") == 0 && last_path.find("count=2") != std::string::npos &&
+          last_subscription == "sk-brave" && last_auth.empty(),
+          "Brave 模板使用 GET 查询参数、X-Subscription-Token 认证并解析 web.results");
+
+    config.search.provider = "exa";
+    config.search.endpoint = server.origin() + "/exa";
+    config.search.api_key = "sk-exa";
+    result = json::parse(agent.call_tool("web_search", {{"query", "Exa test"}, {"count", 2}}));
+    sent = json::parse(last_body);
+    check(result.value("ok", false) && result.value("provider", "") == "exa" &&
+          result.at("results").at(0).value("title", "") == "Exa Result" &&
+          last_x_api_key == "sk-exa" && last_auth.empty() &&
+          sent.value("numResults", 0) == 2 && sent.at("contents").value("text", true) == false,
+          "Exa 模板使用 x-api-key 与 query/numResults/contents 请求体");
+
+    config.search.provider = "wikipedia";
+    config.search.endpoint = server.origin() + "/w/api.php";
+    config.search.api_key.clear();
+    config.search.api_key_env = "";
+    check(search_is_configured(config), "维基百科免 Key 模板无需 API Key 即视为已配置");
+    result = json::parse(agent.call_tool("web_search", {{"query", "人工智能"}, {"count", 1}}));
+    check(result.value("ok", false) && result.value("provider", "") == "wikipedia" &&
+          result.value("count", 0) == 1 && result.at("results").at(0).value("title", "") == "人工智能" &&
+          result.at("results").at(0).value("url", "").find("/wiki/") != std::string::npos &&
+          result.at("results").at(0).value("snippet", "").find("<span") == std::string::npos &&
+          result.at("results").at(0).value("snippet", "").find("&quot;") == std::string::npos &&
+          last_method == "POST" && last_auth.empty(),
+          "维基百科免 Key 模板解析 query.search、拼接百科链接并清理 HTML 摘要");
+
+    config.search.provider = "searxng";
+    config.search.endpoint = server.origin();
+    config.search.api_key.clear();
+    config.search.api_key_env = "";
+    check(search_is_configured(config), "SearXNG 自建模板免 Key 可配置");
+    result = json::parse(agent.call_tool("web_search", {{"query", "SearXNG test"}}));
+    check(result.value("ok", false) && result.value("provider", "") == "searxng" &&
+          result.at("results").at(0).value("title", "") == "SearXNG Result" &&
+          result.at("results").at(0).value("snippet", "") == "SearXNG snippet" &&
+          last_method == "GET" && last_path.find("/search?q=SearXNG%20test") == 0 && last_path.find("format=json") != std::string::npos && last_auth.empty(),
+          "SearXNG 免 Key 模板自动补全 /search 并以 GET JSON 解析结果");
+
+    config.search.provider = "duckduckgo";
+    config.search.endpoint = server.origin() + "/ddg";
+    config.search.api_key.clear();
+    config.search.api_key_env = "";
+    check(search_is_configured(config), "DuckDuckGo 免 Key 模板可配置");
+    result = json::parse(agent.call_tool("web_search", {{"query", "Duck test"}}));
+    check(result.value("ok", false) && result.value("provider", "") == "duckduckgo" && result.value("count", 0) >= 2 &&
+          result.value("count", 0) <= 3 && result.at("results").at(0).value("url", "").find("https://") == 0,
+          "DuckDuckGo 免 Key 模板解析 AbstractURL/RelatedTopics（含分组 Topics）");
+
     config.search.provider = "deepseek";
     config.search.endpoint = server.origin() + "/v1/tools/search";
     config.search.api_key.clear();
@@ -2419,6 +2624,52 @@ void test_web_search_api(const fs::path& base, const fs::path& workspace) {
         }
     }
     check(has_search_tool, "配置搜索后模型工具列表包含 web_search");
+    server.stop();
+}
+
+void test_update_release_lookup(const fs::path& base) {
+    (void)base;
+    LocalHttpServer server([&](const LocalHttpServer::Request& request, SOCKET socket) {
+        if (request.target == "/releases") {
+            LocalHttpServer::send_response(socket, 200, "application/json",
+                "[{\"tag_name\":\"v9.9.9-draft\",\"name\":\"draft\",\"draft\":true,\"assets\":[{\"name\":\"CMDAgent-v9.9.9-win64.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/releases/download/v9.9.9/CMDAgent-v9.9.9-win64.zip\",\"size\":10}]},"
+                "{\"tag_name\":\"v0.5.1-Pre2\",\"name\":\"Preview 2\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2027-01-02T00:00:00Z\",\"assets\":["
+                "{\"name\":\"source.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/archive/source.zip\",\"size\":5},"
+                "{\"name\":\"CMDAgent-v0.5.1-Pre2-win64.zip\",\"browser_download_url\":\"https://github.com/Saradaki/CMDAgent/releases/download/v0.5.1-Pre2/CMDAgent-v0.5.1-Pre2-win64.zip\",\"size\":12345}]}]");
+        } else {
+            LocalHttpServer::send_response(socket, 404, "application/json", "{\"error\":\"not found\"}");
+        }
+    });
+    check(server.start(), "启动本地 Release 模拟服务器");
+    std::wstring previous;
+    DWORD needed = GetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", nullptr, 0);
+    if (needed > 0) {
+        previous.resize(needed);
+        GetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", previous.data(), needed);
+        if (!previous.empty() && previous.back() == L'\0') previous.pop_back();
+    }
+    auto restore_env = [&]() {
+        if (needed > 0) SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", previous.c_str());
+        else SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", nullptr);
+    };
+    SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", wide_from_utf8(server.origin() + "/releases").c_str());
+    try {
+        const UpdateReleaseInfo info = fetch_latest_github_release();
+        check(info.tag == "v0.5.1-Pre2" && info.name == "Preview 2" && info.asset_name == "CMDAgent-v0.5.1-Pre2-win64.zip" &&
+              info.asset_size == 12345 && info.asset_url.find("CMDAgent-v0.5.1-Pre2-win64.zip") != std::string::npos,
+              "更新检查跳过 draft、包含 prerelease、优先选择 win64 zip 资产");
+    } catch (const std::exception& error) {
+        check(false, std::string("更新检查解析失败：") + error.what());
+    }
+    SetEnvironmentVariableW(L"CMDAGENT_UPDATE_FEED", L"http://example.com/releases");
+    bool rejected_insecure = false;
+    try {
+        fetch_latest_github_release();
+    } catch (const AgentError&) {
+        rejected_insecure = true;
+    }
+    check(rejected_insecure, "更新接口拒绝非回环 http:// 地址");
+    restore_env();
     server.stop();
 }
 
@@ -2646,6 +2897,10 @@ int main() {
     cmdagent::run_test("web search api", [&] {
         const auto env = cmdagent::make_env();
         cmdagent::test_web_search_api(env.base, env.workspace);
+    });
+    cmdagent::run_test("update release lookup", [&] {
+        const auto env = cmdagent::make_env();
+        cmdagent::test_update_release_lookup(env.base);
     });
     cmdagent::run_test("bootstrap window launch", [&] {
         cmdagent::test_bootstrap_window_launch();

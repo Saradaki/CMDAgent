@@ -1,6 +1,8 @@
 #include "cmdagent/config.hpp"
+#include "cmdagent/mcp.hpp"
 #include "cmdagent/reasoning.hpp"
 #include "cmdagent/roles.hpp"
+#include "cmdagent/search.hpp"
 #include <ctime>
 
 namespace cmdagent {
@@ -973,15 +975,24 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
 
     const auto& search = section(input, "search");
     result.search.enabled = search.value("enabled", true);
-    result.search.provider = lower_ascii(trim(search.value("provider", "deepseek")));
-    if (result.search.provider != "deepseek" && result.search.provider != "tavily" && result.search.provider != "generic") {
-        throw ConfigError("search.provider 仅支持 deepseek、tavily 或 generic。");
+    const std::string raw_search_provider = search.contains("provider") && search.at("provider").is_string()
+        ? trim(search.at("provider").get<std::string>()) : std::string("deepseek");
+    const SearchProviderTemplate* search_template = find_search_provider_template(raw_search_provider.empty() ? "deepseek" : raw_search_provider);
+    if (!search_template) {
+        std::string available;
+        for (const SearchProviderTemplate& item : search_provider_templates()) {
+            if (!available.empty()) available += "、";
+            available += item.id;
+        }
+        throw ConfigError("search.provider 不支持「" + raw_search_provider + "」；可用模板：" + available + "（/search templates 查看中文名称）。");
     }
-    const std::string default_endpoint = result.search.provider == "deepseek" ? "https://api.deepseek.com/v1/tools/search" :
-        (result.search.provider == "tavily" ? "https://api.tavily.com/search" : "");
+    result.search.provider = search_template->id;
+    const std::string default_endpoint = search_template->endpoint;
     const std::string raw_endpoint = trim(search.value("endpoint", ""));
     if (raw_endpoint.empty()) {
-        if (default_endpoint.empty()) throw ConfigError("search.provider=generic 时必须配置 search.endpoint。");
+        if (default_endpoint.empty()) {
+            throw ConfigError("search.provider=" + search_template->id + " 时必须配置 search.endpoint。");
+        }
         result.search.endpoint = default_endpoint;
     } else {
         result.search.endpoint = normalize_base_url(raw_endpoint, "search.endpoint");
@@ -990,9 +1001,18 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         const std::string authority = result.search.endpoint.substr(sep + 3, (end == std::string::npos ? result.search.endpoint.size() : end) - (sep + 3));
         if (authority.find('@') != std::string::npos) throw ConfigError("search.endpoint 不允许包含用户名或密码。");
     }
-    result.search.api_key = search.value("api_key", "");
-    result.search.api_key_env = search.contains("api_key_env") ? search.value("api_key_env", "") :
-        (result.search.provider == "deepseek" ? "DEEPSEEK_API_KEY" : (result.search.provider == "tavily" ? "TAVILY_API_KEY" : ""));
+    if (search.contains("api_key")) {
+        if (!search.at("api_key").is_string()) throw ConfigError("search.api_key 必须是字符串。");
+        result.search.api_key = search.at("api_key").get<std::string>();
+    } else {
+        result.search.api_key.clear();
+    }
+    if (search.contains("api_key_env")) {
+        if (!search.at("api_key_env").is_string()) throw ConfigError("search.api_key_env 必须是字符串。");
+        result.search.api_key_env = trim(search.at("api_key_env").get<std::string>());
+    } else {
+        result.search.api_key_env = search_template->api_key_env;
+    }
     result.search.timeout = positive_int(search, "timeout", 30, "search.timeout");
     if (result.search.timeout > 600) throw ConfigError("search.timeout 不能超过 600 秒。");
     result.search.max_results = positive_int(search, "max_results", 5, "search.max_results");
@@ -1040,7 +1060,8 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
         const std::string raw_active = trim(roles.at("active").get<std::string>());
         if (!raw_active.empty() && !iequals(raw_active, kDefaultRoleName)) {
             try {
-                result.roles.active = normalize_role_name(raw_active);
+                const std::string mapped_active = raw_active == kLegacyMinimalRoleName ? std::string(kMinimalRoleName) : raw_active;
+                result.roles.active = normalize_role_name(mapped_active);
             } catch (const ConfigError&) {
                 // 角色名无效（例如手工改坏配置）时回退默认角色，不让整个配置无法加载。
                 result.roles.active.clear();
@@ -1066,6 +1087,7 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                 server.url = trim(item.value("url", ""));
                 server.command = trim(item.value("command", ""));
                 if (server.name.empty()) throw ConfigError("MCP 服务缺少 name。");
+                server.name = normalize_mcp_server_name(server.name);
                 if (!trim(server.transport).empty() && server.transport != "stdio" && server.transport != "http" &&
                     server.transport != "https" && server.transport != "streamable-http" && server.transport != "sse") {
                     throw ConfigError("MCP 服务 " + server.name + " 的 transport 必须是 stdio 或 http。");
@@ -1087,15 +1109,21 @@ AppConfig AppConfig::from_json(const fs::path& config_path, const json& input) {
                     if (!item.at("headers").is_object()) throw ConfigError("MCP 服务 " + server.name + " 的 headers 必须是对象。");
                     for (auto it = item.at("headers").begin(); it != item.at("headers").end(); ++it) {
                         const std::string key = trim(it.key());
-                        if (key.empty() || key.find_first_of("\r\n") != std::string::npos) {
-                            throw ConfigError("MCP 服务 " + server.name + " 的 header 名称不能为空或包含换行。");
-                        }
                         if (!it.value().is_string()) throw ConfigError("MCP 服务 " + server.name + " 的 headers 值必须是字符串。");
                         const std::string value = it.value().get<std::string>();
-                        if (value.find_first_of("\r\n") != std::string::npos) {
-                            throw ConfigError("MCP 服务 " + server.name + " 的 header 值不能包含换行：" + key);
+                        try {
+                            const std::string valid_key = validate_mcp_header(key, value);
+                            server.headers[valid_key] = value;
+                        } catch (const ConfigError& error) {
+                            throw ConfigError("MCP 服务 " + server.name + " 的 " + error.what());
                         }
-                        server.headers[key] = value;
+                    }
+                }
+                if (http_like) {
+                    try {
+                        server.url = normalize_mcp_server_url(server.url, server.name, !server.headers.empty());
+                    } catch (const ConfigError& error) {
+                        throw ConfigError(error.what());
                     }
                 }
                 if (item.contains("args")) {

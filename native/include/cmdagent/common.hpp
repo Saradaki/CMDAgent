@@ -35,7 +35,7 @@ using json = nlohmann::json;
 static_assert(sizeof(void*) == 8, "CMDAgent 仅支持 64 位（x64）构建，已彻底舍弃 32 位。");
 
 // 全局版本号：HTTP User-Agent、MCP clientInfo、CLI 横幅等统一引用，避免多处硬编码不一致。
-inline constexpr const char* kAppVersion = "0.5.1";
+inline constexpr const char* kAppVersion = "0.5.1-Pre2";
 
 class AgentError : public std::runtime_error {
 public:
@@ -68,6 +68,9 @@ void write_text_file(const fs::path& path, std::string_view content);
 std::string dump_json(const json& value, int indent = -1);
 std::string utf8_prefix(std::string_view value, std::size_t max_characters, bool& truncated);
 std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& truncated);
+// 严格校验 UTF-8；并检测 C0/C1 控制字符、双向文本控制、零宽字符等不适合出现在名称/终端输出中的字符。
+bool utf8_is_valid(std::string_view value);
+bool utf8_has_forbidden_visible_chars(std::string_view value);
 std::string path_text(const fs::path& path);
 fs::path current_executable_path();
 std::string windows_last_error(const std::string& prefix, DWORD error = GetLastError());

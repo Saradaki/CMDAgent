@@ -36,7 +36,7 @@ std::string minimal_role_tone_template(const std::string& name) {
 
 std::string builtin_minimal_system_prompt() {
     return
-        "你正在使用「极简模式」——为本地部署或小参数模型优化的执行方式。请严格遵守：\n"
+        "你正在使用「Minimal」模式——为本地部署或小参数模型优化的执行方式。请严格遵守：\n"
         "1. 先给结论或直接执行下一步，再给最少必要的说明；回答尽量不超过 5 行短句，不重复用户的问题。\n"
         "2. 不寒暄、不输出长篇解释、不主动扩展话题、不列多套备选方案；除非用户明确要求，否则不写总结。\n"
         "3. 工具调用保持最少：一次只做一个最必要的动作；读取文件先用 offset/limit 小范围读取；不要把整篇大文件、日志或网页内容复制进回复。\n"
@@ -54,6 +54,32 @@ void write_if_missing(const fs::path& file, const std::string& content) {
     std::error_code error;
     if (fs::exists(file, error)) return;
     write_text_file(file, content);
+}
+
+// 校验可直接作为目录名的角色名称（不含内置名限制）；list_roles 用同一规则忽略手工创建的非法目录名。
+bool role_storage_name_safe(const std::string& name, std::string& error) {
+    if (name.empty()) { error = "角色名称不能为空。"; return false; }
+    if (!utf8_is_valid(name)) { error = "角色名称不是有效的 UTF-8 文本。"; return false; }
+    if (utf8_has_forbidden_visible_chars(name)) { error = "角色名称不能包含控制字符、零宽字符或双向文本控制字符。"; return false; }
+    if (name.size() > 120) { error = "角色名称过长（最多 120 字节，约 40 个汉字）。"; return false; }
+    if (name.front() == '.') { error = "角色名称不能以句点开头。"; return false; }
+    if (name.find_first_of("/\\:*?\"<>|") != std::string::npos) {
+        error = "角色名称不能包含 / \\ : * ? \" < > | 等路径字符。";
+        return false;
+    }
+    if (name.back() == '.' || name.back() == ' ') { error = "角色名称不能以句点或空格结尾。"; return false; }
+    bool all_digits = true;
+    for (unsigned char c : name) {
+        if (!std::isdigit(c)) { all_digits = false; break; }
+    }
+    if (all_digits) { error = "角色名称不能是纯数字（会与列表编号冲突）。"; return false; }
+    const std::string lower_name = lower_ascii(name);
+    const std::string reserved_base = lower_name.substr(0, lower_name.find('.'));
+    if (is_reserved_windows_name(lower_name) || is_reserved_windows_name(reserved_base)) {
+        error = "角色名称不能使用 Windows 保留名称：" + name;
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -79,18 +105,12 @@ bool is_builtin_role(const std::string& raw) {
 
 std::string normalize_role_name(const std::string& raw) {
     const std::string name = trim(raw);
-    if (name.empty()) throw ConfigError("角色名称不能为空。");
-    if (name == "." || name == "..") throw ConfigError("角色名称不能是 . 或 ..。");
-    if (name.size() > 120) throw ConfigError("角色名称过长（最多 120 字节）。");
-    for (unsigned char c : name) {
-        if (c < 0x20 || c == 0x7F) throw ConfigError("角色名称不能包含控制字符。");
-    }
-    if (name.find_first_of("/\\:*?\"<>|") != std::string::npos) {
-        throw ConfigError("角色名称不能包含 / \\ : * ? \" < > | 等路径字符。");
-    }
-    if (name.back() == '.' || name.back() == ' ') throw ConfigError("角色名称不能以句点或空格结尾。");
-    if (is_reserved_windows_name(lower_ascii(name))) throw ConfigError("角色名称不能使用 Windows 保留名称：" + name);
+    std::string error;
+    if (!role_storage_name_safe(name, error)) throw ConfigError(error);
     if (iequals(name, kDefaultRoleName)) throw ConfigError("default 是内置默认角色，不能新建或覆盖。");
+    if (iequals(name, kMinimalRoleName) || name == kLegacyMinimalRoleName) {
+        throw ConfigError(std::string(kMinimalRoleName) + " 是内置角色，不能新建或覆盖。");
+    }
     return name;
 }
 
@@ -101,8 +121,17 @@ void ensure_role_files() {
     try {
         const fs::path roles_readme = roles_directory() / L"README.md";
         write_if_missing(roles_readme, role_readme_text());
-        if (read_text_file(roles_readme).find("（Promot\\roles）") != std::string::npos) write_text_file(roles_readme, role_readme_text());
+        if (read_text_file(roles_readme).find("（Promot\\roles）") != std::string::npos ||
+            read_text_file(roles_readme).find("极简模式") != std::string::npos) {
+            write_text_file(roles_readme, role_readme_text());
+        }
         const fs::path minimal_directory = roles_directory() / wide_from_utf8(kMinimalRoleName);
+        const fs::path legacy_directory = roles_directory() / wide_from_utf8(kLegacyMinimalRoleName);
+        std::error_code exists_error;
+        if (fs::is_directory(legacy_directory, exists_error) && !fs::exists(minimal_directory, exists_error)) {
+            std::error_code rename_error;
+            fs::rename(legacy_directory, minimal_directory, rename_error);
+        }
         std::error_code mkdir_error;
         fs::create_directories(minimal_directory, mkdir_error);
         if (!mkdir_error) {
@@ -128,7 +157,9 @@ std::vector<RoleInfo> list_roles() {
     for (fs::directory_iterator it(roles_directory(), error), end; !error && it != end; it.increment(error)) {
         if (!it->is_directory(error)) continue;
         const std::string name = path_text(it->path().filename());
-        if (name.empty() || name.front() == '.' || iequals(name, kDefaultRoleName)) continue;
+        if (name.empty() || name.front() == '.' || iequals(name, kDefaultRoleName) || name == kLegacyMinimalRoleName) continue;
+        std::string validation_error;
+        if (!role_storage_name_safe(name, validation_error)) continue;
         names.push_back(name);
     }
     std::sort(names.begin(), names.end(), [](const std::string& left, const std::string& right) { return lower_ascii(left) < lower_ascii(right); });
@@ -150,10 +181,33 @@ std::string resolve_role_name(const std::string& raw) {
     const std::string name = trim(raw);
     if (is_default_role(name)) return kDefaultRoleName;
     if (name.empty()) return "";
+    if (name == kLegacyMinimalRoleName) {
+        for (const RoleInfo& role : list_roles()) {
+            if (!role.is_default && iequals(role.name, kMinimalRoleName)) return role.name;
+        }
+        return "";
+    }
     for (const RoleInfo& role : list_roles()) {
         if (!role.is_default && iequals(role.name, name)) return role.name;
     }
     return "";
+}
+
+std::string resolve_role_choice(const std::string& raw, const std::vector<RoleInfo>& roles) {
+    const std::string value = trim(raw);
+    if (value.empty()) return "";
+    bool digits = true;
+    for (unsigned char c : value) if (!std::isdigit(c)) { digits = false; break; }
+    if (digits) {
+        try {
+            const unsigned long long number = std::stoull(value);
+            if (number < 1 || number > roles.size()) return "";
+            return roles[static_cast<std::size_t>(number - 1)].name;
+        } catch (const std::exception&) {
+            return "";
+        }
+    }
+    return resolve_role_name(value);
 }
 
 bool role_exists(const std::string& raw) {
@@ -184,7 +238,7 @@ fs::path create_role_template(const std::string& raw_name) {
 void remove_role(const std::string& raw_name) {
     const std::string name = trim(raw_name);
     if (is_default_role(name)) throw ConfigError("内置默认角色不可删除。");
-    if (is_minimal_role(name)) throw ConfigError("内置角色「极简模式」不可删除（可以编辑其中的 system.md / tone.md）。");
+    if (is_minimal_role(name)) throw ConfigError("内置角色 Minimal 不可删除（可以编辑其中的 system.md / tone.md）。");
     const std::string canonical = resolve_role_name(name);
     if (canonical.empty() || is_default_role(canonical)) throw ConfigError("未找到角色：" + name);
     const fs::path directory = roles_directory() / wide_from_utf8(canonical);
@@ -230,14 +284,14 @@ std::string role_readme_text() {
         "- `system.md`：角色的系统提示词。会被追加到 system 角色消息中（基础系统规则仍然保留）。\n"
         "- `tone.md`：角色的语气要求。只在发送请求时追加到当前这条 user 消息末尾，不会写入会话历史。\n\n"
         "使用方式：\n\n"
-        "- `/role`：查看全部角色与当前角色；\n"
-        "- `/role <名称>`：切换角色；`/role default` 回到默认角色（基础系统提示词，无附加语气）；\n"
+        "- `/role`：查看全部角色（带编号）与当前角色；\n"
+        "- `/role <编号|名称>`：切换角色（支持输入列表数字编号）；`/role default` 或编号 1 回到默认角色（基础系统提示词，无附加语气）；\n"
         "- `/role add <名称>`：新建角色模板并立即切换；\n"
-        "- `/role remove <名称>`：删除角色；\n"
+        "- `/role remove <编号|名称>`：按编号或名称删除角色；\n"
         "- `/role reload`：修改角色文件后立即刷新系统提示词（下一轮对话也会自动重新读取）。\n\n"
         "也可以手动在 `Prompt\\roles\\<名称>\\` 下创建 `system.md` 与 `tone.md`，再执行 `/role <名称>` 切换。\n"
         "`default` 是内置默认角色，对应 `Prompt\\system.md`，不能新建或删除。\n"
-        "`极简模式` 是内置角色，默认内容面向本地部署 / 小参数 LLM 优化（短回答、少工具调用、小范围读取），可编辑但不可删除。\n";
+        "`Minimal` 是内置角色，默认内容面向本地部署 / 小参数 LLM 优化（短回答、少工具调用、小范围读取），可编辑但不可删除。\n";
 }
 
 } // namespace cmdagent

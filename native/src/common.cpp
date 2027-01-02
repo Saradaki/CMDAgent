@@ -1,6 +1,7 @@
 #include "cmdagent/common.hpp"
 
 #include <cctype>
+#include <cstdint>
 #include <cwctype>
 #include <ctime>
 
@@ -148,6 +149,63 @@ std::string truncate_text(std::string_view value, std::size_t max_bytes, bool& t
         index += length;
     }
     return std::string(value.substr(0, index)) + "\n...[输出已截断，原始字节数 " + std::to_string(value.size()) + "]";
+}
+
+namespace {
+bool decode_utf8_codepoint(std::string_view value, std::size_t& index, std::uint32_t& codepoint) {
+    if (index >= value.size()) return false;
+    const unsigned char first = static_cast<unsigned char>(value[index]);
+    if (first < 0x80) { codepoint = first; ++index; return true; }
+    int extra = 0;
+    std::uint32_t result = 0;
+    if ((first & 0xE0) == 0xC0) { extra = 1; result = first & 0x1F; }
+    else if ((first & 0xF0) == 0xE0) { extra = 2; result = first & 0x0F; }
+    else if ((first & 0xF8) == 0xF0) { extra = 3; result = first & 0x07; }
+    else return false;
+    if (index + static_cast<std::size_t>(extra) >= value.size()) return false;
+    for (int offset = 1; offset <= extra; ++offset) {
+        const unsigned char next = static_cast<unsigned char>(value[index + static_cast<std::size_t>(offset)]);
+        if ((next & 0xC0) != 0x80) return false;
+        result = (result << 6) | (next & 0x3F);
+    }
+    if ((extra == 1 && result < 0x80) || (extra == 2 && result < 0x800) || (extra == 3 && result < 0x10000)) return false;
+    if (result > 0x10FFFF || (result >= 0xD800 && result <= 0xDFFF)) return false;
+    codepoint = result;
+    index += static_cast<std::size_t>(extra + 1);
+    return true;
+}
+
+bool forbidden_visible_codepoint(std::uint32_t cp) {
+    if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return true;
+    if (cp == 0x00AD) return true;
+    if (cp >= 0x200B && cp <= 0x200F) return true;
+    if (cp >= 0x2028 && cp <= 0x202E) return true;
+    if (cp >= 0x2060 && cp <= 0x206F) return true;
+    if (cp == 0xFEFF) return true;
+    if (cp >= 0xFFF9 && cp <= 0xFFFB) return true;
+    if (cp >= 0x1D173 && cp <= 0x1D17A) return true;
+    if (cp >= 0xE0000 && cp <= 0xE007F) return true;
+    return false;
+}
+} // namespace
+
+bool utf8_is_valid(std::string_view value) {
+    std::size_t index = 0;
+    while (index < value.size()) {
+        std::uint32_t cp = 0;
+        if (!decode_utf8_codepoint(value, index, cp)) return false;
+    }
+    return true;
+}
+
+bool utf8_has_forbidden_visible_chars(std::string_view value) {
+    std::size_t index = 0;
+    while (index < value.size()) {
+        std::uint32_t cp = 0;
+        if (!decode_utf8_codepoint(value, index, cp)) return true;
+        if (forbidden_visible_codepoint(cp)) return true;
+    }
+    return false;
 }
 
 std::string path_text(const fs::path& path) { return utf8_from_wide(path.wstring()); }

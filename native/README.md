@@ -4,6 +4,17 @@ Windows 原生命令行 AI 编程助手（C++20 / Win32，无第三方运行时�
 通过 OpenAI 兼容接口（OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）多轮调用工具完成任务，支持同时配置多个模型供应商，交互体验参考 Claude Code / Codex CLI。
 **作者：Saradiki · Copyright (c) 2026 Saradiki 版权所有 · 以 MIT License 开源发布（完整条款见软件目录 `LICENSE`）。**
 
+## 0.5.1-Pre2 更新（Search 模板/免 Key + MCP 连通性巡检与加固 + 角色改名/编号 + /Update）
+
+- **Search 运营商模板**：`/search templates` 查看并 `/search setup` 向导配置；内置 `deepseek`（DeepSeek 搜索）、`tavily`、`serper`（Google）、`brave`、`exa`、`wikipedia`（维基百科）、`searxng`（自建聚合）、`duckduckgo`（即时答案）、`generic` 共 9 个模板，支持中文名称/别名匹配（如“DeepSeek 搜索”“深度求索”“维基百科”）。
+- **Search 免 Key 支持**：维基百科、SearXNG、DuckDuckGo、自定义兼容接口模板标记为免 Key，不配置 API Key 也可直接调用；`search_is_configured` 与执行逻辑按模板判定是否需要 Key，需要 Key 的模板未配置时给出明确提示。`/search setup` 可选模板、填写/自动补全端点、隐藏输入 API Key；`/search use` 切换模板会清空旧 Key 防止串用；`/search endpoint` / `/search key` 单独修改。
+- **MCP 每轮连通性检测**：每次向模型发送（`Agent::run` 开始）前调用 `refresh_connectivity()` 对所有已启用 MCP 服务执行 `ping`；失联服务立即清除工具标记未连通，后续每 15 秒节流自动重连（重连探测超时上限 5 秒）；`/mcp check` 可手动检测。新增 MCP HTTP 会话/协议版本校验、JSON 嵌套深度防护、工具数量/描述/Schema 大小限制、自定义请求头校验（拒绝受保护头与非法 token）、远程 http 携带请求头强制 HTTPS、URL 禁止内嵌凭据、服务错误/描述控制字符清理。
+- **MCP / Search / 角色名称兼容与安全**：中文及其他语言名称（如“文件系统”）可正常使用；MCP 工具暴露名对含非 ASCII/特殊字符的名称附加稳定哈希，避免中文名称变成相同下划线而碰撞；非法 UTF-8、控制字符、零宽字符、双向文本控制字符等被拒绝。Search 服务商使用模板别名解析，未知服务商直接报错并列出可用模板，不再静默降级为 generic。
+- **角色 Minimal 与数字编号**：内置角色“极简模式”改名为 `Minimal`（旧目录与旧配置自动迁移，保留用户修改，旧别名仍可映射）；`/role` 列表带 `[1] [2] ...` 编号，`/role <编号>`、`/role remove <编号>` 支持数字选择/删除（也继续支持名称）；角色名拒绝 `.` 开头、Windows 保留名（含 `CON.txt`）、纯数字、控制/双向字符等，中文与其他语言角色名正常支持。
+- **`/Update` 自动更新**：`/Update [--check] [--force]` 从 GitHub Release 列表选择最新已发布版本（含 prerelease，优先 win64 zip），校验 HTTPS/下载大小/压缩包路径遍历/x64 PE，在独立新窗口执行下载、解压、安装；更新保留 `Data`、`Temp`、`Prompt`（用户配置/角色/自定义提示词不覆盖），替换主程序后运行 `--version` 自检，失败自动回滚旧版。`/Update` 始终打开独立控制台窗口。
+- **MCP 安全排查（对应常见 MCP CVE 类型）**：本项目仅实现 MCP 客户端（不包含 MCP Inspector/mcp-remote/MCP 文件系统服务器），已针对已知同类风险加固：不跟随 HTTP 重定向防认证头泄露、不解析外部 URL/OAuth、清理不可信服务端输出防终端转义注入、限制恶意响应导致栈溢出/内存耗尽、不信任服务端 token 做文件路径等。
+- **版本与发布**：版本号 `0.5.1-Pre2`，Release 标签 `v0.5.1-Pre2`，附件 `CMDAgent-v0.5.1-Pre2-win64.zip`。
+
 ## 0.5.1 更新（HTTP 流式搜索 API 支持 + 安全漏洞修复）
 
 - **新增内置 `web_search` 工具与 `/search` 命令**：支持配置 HTTP 搜索 API，默认使用 **DeepSeek Search API**（`POST https://api.deepseek.com/v1/tools/search`），也内置 **Tavily**、`generic` 通用兼容接口；同时兼容普通 JSON 与 `text/event-stream` **SSE 流式响应**（`data:` 多帧解析、`[DONE]`、OpenAI 风格 `choices[].delta.content` / `message.content` 提取）。

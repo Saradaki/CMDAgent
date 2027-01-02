@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <cwctype>
@@ -107,6 +109,117 @@ std::string truncate_utf8(const std::string& text, std::size_t max_chars) {
     return result;
 }
 
+// 清理来自外部 MCP 服务的展示文本：移除控制字符/ESC，避免终端转义序列注入；保留换行与 UTF-8 文本。
+std::string sanitize_display_text(const std::string& text, std::size_t max_bytes = 2000) {
+    std::string cleaned;
+    cleaned.reserve(std::min(text.size(), max_bytes));
+    for (unsigned char c : text) {
+        if (cleaned.size() >= max_bytes) break;
+        if (c == '\n' || c == '\t') { cleaned.push_back(static_cast<char>(c)); continue; }
+        if (c < 0x20 || c == 0x7F) { cleaned.push_back(' '); continue; }
+        cleaned.push_back(static_cast<char>(c));
+    }
+    return cleaned;
+}
+
+std::uint64_t fnv1a_64(const std::string& value) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : value) {
+        hash ^= static_cast<std::uint64_t>(c);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+std::string short_hash_hex(const std::string& value) {
+    char buffer[17] = {};
+    std::snprintf(buffer, sizeof(buffer), "%08llx", static_cast<unsigned long long>(fnv1a_64(value) & 0xFFFFFFFFULL));
+    return buffer;
+}
+
+bool json_nesting_safe(const std::string& text, int max_depth = 128) {
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (char c : text) {
+        if (in_string) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') { in_string = true; continue; }
+        if (c == '{' || c == '[') {
+            if (++depth > max_depth) return false;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
+bool valid_token_name(const std::string& name) {
+    if (name.empty()) return false;
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) continue;
+        switch (c) {
+            case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+            case '-': case '.': case '^': case '_': case '`': case '|': case '~': continue;
+            default: return false;
+        }
+    }
+    return true;
+}
+
+bool safe_header_value(const std::string& value) {
+    for (unsigned char c : value) {
+        if (c == '\r' || c == '\n' || c == 0) return false;
+    }
+    return true;
+}
+
+std::string lower_header_name(const std::string& name) {
+    return lower_ascii(trim(name));
+}
+
+bool is_protocol_managed_header(const std::string& lower_name) {
+    return lower_name == "content-type" || lower_name == "accept" || lower_name == "mcp-session-id" || lower_name == "mcp-protocol-version";
+}
+
+bool is_protected_header(const std::string& lower_name) {
+    return lower_name == "host" || lower_name == "content-length" || lower_name == "transfer-encoding" || lower_name == "connection";
+}
+
+bool is_loopback_mcp_host(const std::string& raw_host) {
+    std::string host = lower_ascii(raw_host);
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (!host.empty() && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    return host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "0.0.0.0" || host.starts_with("127.");
+}
+
+std::string url_host(const std::string& url) {
+    const std::size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    std::string authority = url.substr(scheme + 3);
+    const std::size_t end = authority.find_first_of("/?#");
+    if (end != std::string::npos) authority = authority.substr(0, end);
+    if (!authority.empty() && authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        return close == std::string::npos ? authority : authority.substr(0, close + 1);
+    }
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string::npos) authority = authority.substr(0, colon);
+    return authority;
+}
+
+std::string authority_part(const std::string& url) {
+    const std::size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    const std::size_t start = scheme + 3;
+    const std::size_t end = url.find_first_of("/?#", start);
+    return url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
 // 解析 text/event-stream 响应正文，返回其中所有可解析为 JSON 的 data 事件。
 std::vector<json> parse_sse_json_events(const std::string& body) {
     std::vector<json> events;
@@ -116,7 +229,7 @@ std::vector<json> parse_sse_json_events(const std::string& body) {
         if (!has_data) return;
         try {
             const std::string payload = trim(data);
-            if (!payload.empty()) events.push_back(json::parse(payload));
+            if (!payload.empty() && json_nesting_safe(payload)) events.push_back(json::parse(payload));
         } catch (const json::exception&) {
             // 忽略无法解析的事件（例如服务端心跳/自定义事件）。
         }
@@ -143,13 +256,69 @@ std::vector<json> parse_sse_json_events(const std::string& body) {
 
 } // namespace
 
+std::string normalize_mcp_server_name(const std::string& raw) {
+    const std::string name = trim(raw);
+    if (name.empty()) throw ConfigError("MCP 服务名称不能为空。");
+    if (!utf8_is_valid(name)) throw ConfigError("MCP 服务名称不是有效的 UTF-8 文本。");
+    if (utf8_has_forbidden_visible_chars(name)) {
+        throw ConfigError("MCP 服务名称不能包含控制字符、零宽字符或双向文本控制字符。");
+    }
+    if (name.size() > 120) throw ConfigError("MCP 服务名称过长（最多 120 字节）。");
+    if (name.find_first_of("/\\") != std::string::npos) throw ConfigError("MCP 服务名称不能包含 / 或 \\。");
+    return name;
+}
+
+std::string normalize_mcp_server_url(const std::string& raw, const std::string& server_name, bool has_custom_headers) {
+    std::string url = normalize_base_url(raw, "MCP 服务 " + server_name + " 的 url");
+    if (authority_part(url).find('@') != std::string::npos) {
+        throw ConfigError("MCP 服务 " + server_name + " 的 url 不允许包含用户名或密码。");
+    }
+    const std::string lower = lower_ascii(url);
+    if (lower.starts_with("http://") && has_custom_headers && !is_loopback_mcp_host(url_host(url))) {
+        throw ConfigError("MCP 服务 " + server_name + " 使用非本机 http:// 且配置了自定义请求头；为防止凭证明文泄露必须使用 https://。");
+    }
+    return url;
+}
+
+std::string validate_mcp_header(const std::string& name, const std::string& value) {
+    const std::string trimmed_name = trim(name);
+    if (!valid_token_name(trimmed_name)) {
+        throw ConfigError("MCP header 名称含非法字符或为空：" + trimmed_name);
+    }
+    if (!safe_header_value(value)) {
+        throw ConfigError("MCP header 值不能包含 CR/LF/NUL 控制字符：" + trimmed_name);
+    }
+    const std::string lower = lower_ascii(trimmed_name);
+    if (is_protected_header(lower)) {
+        throw ConfigError("MCP header 不允许设置受保护请求头：" + trimmed_name);
+    }
+    if (is_protocol_managed_header(lower)) {
+        throw ConfigError("MCP header 不允许覆盖协议自动管理的请求头：" + trimmed_name);
+    }
+    return trimmed_name;
+}
+
 std::string mcp_sanitize_identifier(const std::string& value) {
     std::string result;
+    bool transformed = false;
     for (unsigned char ch : value) {
         if (std::isalnum(ch) || ch == '_' || ch == '-') result.push_back(static_cast<char>(ch));
-        else result.push_back('_');
+        else {
+            result.push_back('_');
+            transformed = true;
+        }
     }
-    if (result.empty()) result = "tool";
+    if (result.empty()) {
+        result = "tool";
+        transformed = true;
+    }
+    constexpr std::size_t kMaxPart = 28;
+    if (transformed || result.size() > kMaxPart) {
+        const std::string suffix = "_" + short_hash_hex(value);
+        const std::size_t budget = kMaxPart > suffix.size() ? kMaxPart - suffix.size() : 0;
+        if (result.size() > budget) result.resize(budget);
+        result += suffix;
+    }
     return result;
 }
 
@@ -176,6 +345,8 @@ struct McpManager::Impl {
         // Streamable HTTP 会话状态。
         std::string session_id;
         std::string protocol_version = "2025-06-18";
+        std::chrono::steady_clock::time_point last_attempt{};
+        bool has_attempt = false;
     };
 
     AppConfig& config;
@@ -230,12 +401,12 @@ struct McpManager::Impl {
         if (!is_initialize && !state.session_id.empty()) options.headers.emplace_back("Mcp-Session-Id", state.session_id);
         if (!is_initialize && !state.protocol_version.empty()) options.headers.emplace_back("MCP-Protocol-Version", state.protocol_version);
         for (const auto& [raw_key, raw_value] : state.config.headers) {
-            const std::string key = trim(raw_key);
-            const std::string lower = lower_ascii(key);
-            if (key.empty() || key.find_first_of("\r\n") != std::string::npos || raw_value.find_first_of("\r\n") != std::string::npos) continue;
-            // 协议必需头由客户端统一生成，自定义头不能覆盖。
-            if (lower == "content-type" || lower == "accept" || lower == "mcp-session-id" || lower == "mcp-protocol-version") continue;
-            options.headers.emplace_back(key, raw_value);
+            try {
+                const std::string key = validate_mcp_header(raw_key, raw_value);
+                options.headers.emplace_back(key, raw_value);
+            } catch (const ConfigError&) {
+                continue; // 配置加载/add_server 已校验；这里兜底跳过非法/受保护头。
+            }
         }
         options.body = dump_json(message);
         return options;
@@ -256,7 +427,14 @@ struct McpManager::Impl {
         }
         if (method == "initialize" && response.status >= 200 && response.status < 300) {
             const std::string session = trim(response.header("Mcp-Session-Id"));
-            if (!session.empty()) state.session_id = session;
+            if (!session.empty()) {
+                bool safe = session.size() <= 1024;
+                for (unsigned char c : session) {
+                    if (c <= 0x20 || c == 0x7F) { safe = false; break; }
+                }
+                if (!safe) throw AgentError("MCP 服务“" + state.config.name + "”返回了非法的 Mcp-Session-Id 响应头。");
+                state.session_id = session;
+            }
         }
         if (response.status == 404 && allow_reinit && method != "initialize") {
             // 规范：带 Mcp-Session-Id 收到 404 表示会话失效，必须重新 initialize 建立新会话后重试。
@@ -281,6 +459,9 @@ struct McpManager::Impl {
         } else {
             if (trim(response.body).empty()) {
                 throw AgentError("MCP 服务“" + state.config.name + "”返回了空响应（" + method + "）。");
+            }
+            if (!json_nesting_safe(response.body)) {
+                throw AgentError("MCP 服务“" + state.config.name + "”返回的 JSON 嵌套过深（" + method + "）。");
             }
             try {
                 json parsed = json::parse(response.body);
@@ -322,6 +503,18 @@ struct McpManager::Impl {
         }
     }
 
+    void apply_protocol_version(ServerState& state, const json& result) {
+        if (!result.is_object() || !result.contains("protocolVersion") || !result.at("protocolVersion").is_string()) return;
+        const std::string negotiated = trim(result.at("protocolVersion").get<std::string>());
+        if (negotiated.empty()) return;
+        bool safe = negotiated.size() <= 64;
+        for (unsigned char c : negotiated) {
+            if (c <= 0x20 || c == 0x7F) { safe = false; break; }
+        }
+        if (!safe) throw AgentError("MCP 服务“" + state.config.name + "”返回了非法的 protocolVersion。");
+        state.protocol_version = negotiated;
+    }
+
     void http_reinitialize(ServerState& state, int timeout_ms) {
         state.session_id.clear();
         state.protocol_version = "2025-06-18";
@@ -333,10 +526,7 @@ struct McpManager::Impl {
         };
         const json message = {{"jsonrpc", "2.0"}, {"id", id}, {"method", "initialize"}, {"params", params}};
         const json result = http_exchange(state, message, "initialize", timeout_ms, false);
-        if (result.is_object() && result.contains("protocolVersion") && result.at("protocolVersion").is_string()) {
-            const std::string negotiated = trim(result.at("protocolVersion").get<std::string>());
-            if (!negotiated.empty()) state.protocol_version = negotiated;
-        }
+        apply_protocol_version(state, result);
         http_notify(state, "notifications/initialized", nullptr, timeout_ms);
     }
 
@@ -348,10 +538,7 @@ struct McpManager::Impl {
             state.session_id.clear();
             state.protocol_version = "2025-06-18";
             const json result = http_exchange(state, message, "initialize", timeout_ms, false);
-            if (result.is_object() && result.contains("protocolVersion") && result.at("protocolVersion").is_string()) {
-                const std::string negotiated = trim(result.at("protocolVersion").get<std::string>());
-                if (!negotiated.empty()) state.protocol_version = negotiated;
-            }
+            apply_protocol_version(state, result);
             return result;
         }
         return http_exchange(state, message, method, timeout_ms, true);
@@ -368,11 +555,12 @@ struct McpManager::Impl {
             options.headers.emplace_back("Mcp-Session-Id", state.session_id);
             if (!state.protocol_version.empty()) options.headers.emplace_back("MCP-Protocol-Version", state.protocol_version);
             for (const auto& [raw_key, raw_value] : state.config.headers) {
-                const std::string key = trim(raw_key);
-                const std::string lower = lower_ascii(key);
-                if (key.empty() || key.find_first_of("\r\n") != std::string::npos || raw_value.find_first_of("\r\n") != std::string::npos) continue;
-                if (lower == "content-type" || lower == "accept" || lower == "mcp-session-id" || lower == "mcp-protocol-version") continue;
-                options.headers.emplace_back(key, raw_value);
+                try {
+                    const std::string key = validate_mcp_header(raw_key, raw_value);
+                    options.headers.emplace_back(key, raw_value);
+                } catch (const ConfigError&) {
+                    continue;
+                }
             }
             http_request(options);
         }
@@ -642,6 +830,10 @@ struct McpManager::Impl {
                 state.error = error;
                 throw AgentError(error);
             }
+            if (!json_nesting_safe(line)) {
+                state.error = "MCP 服务“" + state.config.name + "”返回的 JSON 嵌套过深，已拒绝解析。";
+                throw AgentError(state.error);
+            }
             json incoming;
             try {
                 incoming = json::parse(line);
@@ -686,7 +878,9 @@ struct McpManager::Impl {
         if (!write_message(state, message, error)) throw AgentError(error);
     }
 
-    bool start_state(ServerState& state, std::string* out_error) {
+    bool start_state(ServerState& state, std::string* out_error, int timeout_override_ms = 0) {
+        state.last_attempt = std::chrono::steady_clock::now();
+        state.has_attempt = true;
         auto fail = [&](const std::string& message) {
             state.error = message;
             if (state.config.is_http()) {
@@ -719,7 +913,7 @@ struct McpManager::Impl {
         if (!http_transport && !spawn(state, error)) return fail(error);
         state.running = true;
         try {
-            const int timeout_ms = std::max(1, state.config.timeout) * 1000;
+            const int timeout_ms = timeout_override_ms > 0 ? timeout_override_ms : std::max(1, state.config.timeout) * 1000;
             const json init_params = {
                 {"protocolVersion", "2025-06-18"},
                 {"capabilities", json::object()},
@@ -736,8 +930,9 @@ struct McpManager::Impl {
                 if (result.is_object() && result.contains("tools") && result.at("tools").is_array()) {
                     for (const json& item : result.at("tools")) {
                         if (!item.is_object()) continue;
+                        if (state.tools.size() >= 256) break; // 防止恶意/异常服务返回海量工具耗尽内存与上下文
                         const std::string tool_name = item.value("name", "");
-                        if (trim(tool_name).empty()) continue;
+                        if (trim(tool_name).empty() || tool_name.size() > 256) continue;
                         McpToolInfo info;
                         info.server = state.config.name;
                         info.name = tool_name;
@@ -748,7 +943,7 @@ struct McpManager::Impl {
                             if (base.size() > 60) base.resize(60);
                             info.exposed_name = base + "_" + std::to_string(suffix++);
                         }
-                        info.description = item.value("description", "");
+                        info.description = truncate_utf8(sanitize_display_text(item.value("description", ""), 4000), 2000);
                         if (item.contains("inputSchema") && item.at("inputSchema").is_object()) {
                             info.input_schema = item.at("inputSchema");
                         } else if (item.contains("input_schema") && item.at("input_schema").is_object()) {
@@ -760,6 +955,9 @@ struct McpManager::Impl {
                             info.input_schema["type"] = "object";
                         }
                         if (!info.input_schema.is_object() || !info.input_schema.contains("properties")) {
+                            info.input_schema = {{"type", "object"}, {"properties", json::object()}};
+                        }
+                        if (dump_json(info.input_schema).size() > 64 * 1024) {
                             info.input_schema = {{"type", "object"}, {"properties", json::object()}};
                         }
                         state.tools.push_back(std::move(info));
@@ -788,6 +986,59 @@ struct McpManager::Impl {
         return false;
     }
 
+    bool ping_state(ServerState& state, std::string& error) {
+        const int timeout_ms = std::min(std::max(1, state.config.timeout) * 1000, 3000);
+        try {
+            send_request(state, "ping", nullptr, timeout_ms);
+            return true;
+        } catch (const CancelledByUser&) {
+            throw;
+        } catch (const AgentError& exception) {
+            const std::string detail = exception.what();
+            // 部分服务未实现可选 ping 方法但明确返回 JSON-RPC -32601 / Method not found，说明服务本身可达。
+            if (detail.find("[-32601]") != std::string::npos || lower_ascii(detail).find("method not found") != std::string::npos) {
+                return true;
+            }
+            error = detail;
+            return false;
+        }
+    }
+
+    void mark_unreachable(ServerState& state, const std::string& message) {
+        if (state.config.is_http()) {
+            state.session_id.clear();
+            state.tools.clear();
+            state.running = false;
+        } else {
+            close_handles(state, true);
+            state.tools.clear();
+        }
+        state.error = message;
+        state.last_attempt = std::chrono::steady_clock::now();
+        state.has_attempt = true;
+    }
+
+    void refresh_connectivity() {
+        const auto now = std::chrono::steady_clock::now();
+        const auto retry_interval = std::chrono::seconds(15);
+        for (ServerState& state : servers) {
+            if (!state.config.enabled) continue;
+            if (state.running) {
+                std::string ping_error;
+                if (!ping_state(state, ping_error)) {
+                    mark_unreachable(state, "连通性检测失败：" + ping_error);
+                }
+                continue;
+            }
+            if (state.has_attempt && now - state.last_attempt < retry_interval) continue;
+            std::string reconnect_error;
+            const int probe_timeout_ms = std::min(std::max(1, state.config.timeout), 5) * 1000;
+            if (!start_state(state, &reconnect_error, probe_timeout_ms)) {
+                state.error = reconnect_error;
+            }
+        }
+    }
+
     void stop_all() {
         for (ServerState& state : servers) stop_state(state);
     }
@@ -810,6 +1061,8 @@ void McpManager::start_all() {
         }
     }
 }
+
+void McpManager::refresh_connectivity() { impl_->refresh_connectivity(); }
 
 bool McpManager::start_server(const std::string& name, std::string* error) {
     auto* state = impl_->find_server(name);
@@ -843,7 +1096,7 @@ std::vector<McpServerStatus> McpManager::statuses() const {
         status.name = state.config.name;
         status.enabled = state.config.enabled;
         status.running = state.running;
-        status.error = state.error;
+        status.error = sanitize_display_text(state.error, 500);
         if (state.config.is_http()) {
             status.transport = "http";
             status.endpoint = state.config.url;
@@ -971,7 +1224,7 @@ std::string McpManager::summarize() const {
             text += "）";
         } else {
             text += "（未启动";
-            if (!trim(state.error).empty()) text += "：" + truncate_utf8(state.error, 160);
+            if (!trim(state.error).empty()) text += "：" + truncate_utf8(sanitize_display_text(state.error, 500), 160);
             text += "）";
         }
     }
@@ -1005,12 +1258,28 @@ bool McpManager::add_server(const McpServerConfig& server, std::string* error) {
         return fail("MCP 服务不能同时声明 stdio transport 和 url。");
     }
     McpServerConfig normalized = server;
-    normalized.name = trim(server.name);
+    try {
+        normalized.name = normalize_mcp_server_name(server.name);
+    } catch (const ConfigError& exception) {
+        return fail(exception.what());
+    }
     normalized.command = trim(server.command);
     normalized.url = trim(server.url);
-    const std::string lower_url = lower_ascii(normalized.url);
+    std::map<std::string, std::string> validated_headers;
+    for (const auto& [key, value] : normalized.headers) {
+        try {
+            validated_headers[validate_mcp_header(key, value)] = value;
+        } catch (const ConfigError& exception) {
+            return fail(exception.what());
+        }
+    }
+    normalized.headers = validated_headers;
     if (!normalized.url.empty()) {
-        if (!lower_url.starts_with("http://") && !lower_url.starts_with("https://")) return fail("MCP HTTP 服务的 url 必须以 http:// 或 https:// 开头。");
+        try {
+            normalized.url = normalize_mcp_server_url(normalized.url, normalized.name, !normalized.headers.empty());
+        } catch (const ConfigError& exception) {
+            return fail(exception.what());
+        }
         normalized.transport = "http";
         normalized.command.clear();
         normalized.args.clear();
@@ -1024,11 +1293,6 @@ bool McpManager::add_server(const McpServerConfig& server, std::string* error) {
         normalized.transport = "stdio";
         normalized.url.clear();
         normalized.headers.clear();
-    }
-    for (const auto& [key, value] : normalized.headers) {
-        if (trim(key).empty() || key.find_first_of("\r\n") != std::string::npos || value.find_first_of("\r\n") != std::string::npos) {
-            return fail("MCP 请求头名称/值不能为空或包含换行符。");
-        }
     }
     if (impl_->find_server(normalized.name)) return fail("已存在同名 MCP 服务：" + normalized.name);
     if (normalized.timeout <= 0) normalized.timeout = 30;

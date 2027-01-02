@@ -2,6 +2,7 @@
 #include "cmdagent/http.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <deque>
 #include <set>
 
@@ -40,6 +41,40 @@ std::string safe_text(const std::string& raw, std::size_t max_chars) {
     return utf8_prefix(cleaned, max_chars, truncated);
 }
 
+// 搜索摘要常见轻量 HTML（<b> / <span> / 实体）；展示给模型/终端前去掉标签并还原常见实体。
+std::string strip_light_html(const std::string& raw) {
+    std::string output;
+    output.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        if (raw[i] == '<') {
+            const std::size_t close = raw.find('>', i + 1);
+            if (close == std::string::npos) break;
+            i = close + 1;
+            continue;
+        }
+        if (raw[i] == '&') {
+            struct Entity { const char* name; const char* value; };
+            static const Entity entities[] = {
+                {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"},
+                {"&apos;", "'"}, {"&nbsp;", " "}, {"&#x27;", "'"}, {"&#x2F;", "/"}
+            };
+            bool matched = false;
+            for (const Entity& entity : entities) {
+                const std::size_t length = std::char_traits<char>::length(entity.name);
+                if (raw.compare(i, length, entity.name) == 0) {
+                    output += entity.value;
+                    i += length;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        output.push_back(raw[i++]);
+    }
+    return output;
+}
+
 std::string json_string_field(const json& item, std::initializer_list<const char*> keys) {
     if (!item.is_object()) return "";
     for (const char* key : keys) {
@@ -75,14 +110,18 @@ bool is_http_url(const std::string& value) {
     return value.size() > 8;
 }
 
-json normalize_search_result(const json& item, bool include_content) {
+json normalize_search_result(const json& item, bool include_content, const std::string& fallback_url_prefix) {
     if (!item.is_object()) return nullptr;
-    std::string title = json_string_field(item, {"title", "name"});
-    std::string url = json_string_field(item, {"url", "link", "href"});
-    std::string snippet = json_string_field(item, {"snippet", "description", "digest"});
-    std::string summary = json_string_field(item, {"summary", "abstract"});
+    std::string title = strip_light_html(json_string_field(item, {"title", "name", "Title"}));
+    std::string url = json_string_field(item, {"url", "link", "href", "FirstURL", "AbstractURL"});
+    std::string snippet = strip_light_html(json_string_field(item, {"snippet", "description", "digest", "Text", "AbstractText"}));
+    std::string summary = strip_light_html(json_string_field(item, {"summary", "abstract"}));
     std::string content = json_string_field(item, {"content", "raw_content", "text", "markdown"});
     std::string site_name = json_string_field(item, {"site_name", "source", "site", "display_link"});
+    if (snippet.empty()) snippet = strip_light_html(json_string_field(item, {"content"}));
+    if (url.empty() && !fallback_url_prefix.empty() && !title.empty()) {
+        url = fallback_url_prefix + http_url_encode(title);
+    }
     if (!is_http_url(url)) return nullptr;
     if (title.empty() && snippet.empty() && summary.empty() && content.empty()) return nullptr;
     if (title.empty()) title = site_name.empty() ? (url.empty() ? "搜索结果" : url) : site_name;
@@ -169,7 +208,8 @@ private:
     bool depth_error_ = false;
 };
 
-void collect_search_payload(const json& root, std::vector<json>& candidates, std::string& answer, std::string& text_acc, bool include_content) {
+void collect_search_payload(const json& root, std::vector<json>& candidates, std::string& answer, std::string& text_acc,
+                            bool include_content, const std::string& fallback_url_prefix) {
     // 使用显式栈限制深度，避免恶意/异常嵌套 JSON 触发递归栈溢出。
     struct Node { const json* value; int depth; };
     std::vector<Node> stack;
@@ -189,29 +229,31 @@ void collect_search_payload(const json& root, std::vector<json>& candidates, std
             if (!current.contains(key) || !current.at(key).is_array()) return false;
             const json& array = current.at(key);
             for (const json& item : array) {
-                json normalized = normalize_search_result(item, include_content);
+                json normalized = normalize_search_result(item, include_content, fallback_url_prefix);
                 if (!normalized.is_null()) candidates.push_back(std::move(normalized));
             }
             return true;
         };
         bool consumed_results = false;
-        for (const char* key : {"results", "organic_results", "items", "web_results"}) {
+        for (const char* key : {"results", "organic_results", "organic", "items", "web_results", "search", "RelatedTopics"}) {
             if (push_array_field(key)) { consumed_results = true; break; }
         }
         if (!consumed_results && current.contains("webPages") && current.at("webPages").is_object() &&
             current.at("webPages").contains("value") && current.at("webPages").at("value").is_array()) {
             for (const json& item : current.at("webPages").at("value")) {
-                json normalized = normalize_search_result(item, include_content);
+                json normalized = normalize_search_result(item, include_content, fallback_url_prefix);
                 if (!normalized.is_null()) candidates.push_back(std::move(normalized));
             }
             consumed_results = true;
         }
         if (!consumed_results) {
-            json direct = normalize_search_result(current, include_content);
-            if (!direct.is_null() && (current.contains("url") || current.contains("link"))) candidates.push_back(std::move(direct));
+            json direct = normalize_search_result(current, include_content, fallback_url_prefix);
+            if (!direct.is_null() && (current.contains("url") || current.contains("link") || current.contains("FirstURL") || current.contains("AbstractURL"))) {
+                candidates.push_back(std::move(direct));
+            }
         }
         if (answer.empty()) {
-            const std::string candidate_answer = json_string_field(current, {"answer", "output_text", "response"});
+            const std::string candidate_answer = strip_light_html(json_string_field(current, {"answer", "output_text", "response", "AbstractText"}));
             if (!candidate_answer.empty() && candidate_answer.size() < 4000) answer = candidate_answer;
         }
         if (current.contains("data")) {
@@ -219,11 +261,14 @@ void collect_search_payload(const json& root, std::vector<json>& candidates, std
                 stack.push_back({&current.at("data"), node.depth + 1});
             } else if (current.at("data").is_object()) {
                 const json& data = current.at("data");
-                if (data.contains("results") || data.contains("organic_results") || data.contains("items") ||
-                    data.contains("answer") || data.contains("url")) {
+                if (data.contains("results") || data.contains("organic_results") || data.contains("organic") ||
+                    data.contains("items") || data.contains("answer") || data.contains("url")) {
                     stack.push_back({&data, node.depth + 1});
                 }
             }
+        }
+        for (const char* key : {"web", "query"}) {
+            if (current.contains(key) && current.at(key).is_object()) stack.push_back({&current.at(key), node.depth + 1});
         }
         if (current.contains("choices") && current.at("choices").is_array()) {
             for (const json& choice : current.at("choices")) {
@@ -233,10 +278,12 @@ void collect_search_payload(const json& root, std::vector<json>& candidates, std
                     if (message.contains("content") && message.at("content").is_string()) {
                         const std::string text = message.at("content").get<std::string>();
                         if (!text.empty()) text_acc += text;
-                        try {
-                            owned.push_back(json::parse(text));
-                            stack.push_back({&owned.back(), node.depth + 1});
-                        } catch (const json::exception&) {}
+                        if (json_nesting_safe(text)) {
+                            try {
+                                owned.push_back(json::parse(text));
+                                stack.push_back({&owned.back(), node.depth + 1});
+                            } catch (const json::exception&) {}
+                        }
                     }
                 }
                 if (choice.contains("delta") && choice.at("delta").is_object()) {
@@ -245,25 +292,125 @@ void collect_search_payload(const json& root, std::vector<json>& candidates, std
                 }
             }
         }
-        for (const char* key : {"events", "chunks", "stream"}) {
+        for (const char* key : {"events", "chunks", "stream", "Topics"}) {
             if (current.contains(key) && current.at(key).is_array()) stack.push_back({&current.at(key), node.depth + 1});
+        }
+        if (current.contains("RelatedTopics") && current.at("RelatedTopics").is_array()) {
+            for (const json& topic : current.at("RelatedTopics")) {
+                if (topic.is_object() && topic.contains("Topics") && topic.at("Topics").is_array()) {
+                    stack.push_back({&topic.at("Topics"), node.depth + 1});
+                }
+            }
         }
     }
 }
 
-std::string normalize_provider(const std::string& provider) {
-    const std::string lower = lower_ascii(trim(provider));
-    if (lower == "deepseek" || lower == "tavily" || lower == "generic") return lower;
-    return "generic";
+std::string provider_match_key(const std::string& raw) {
+    std::string key;
+    for (unsigned char c : raw) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-' || c == '_') continue;
+        if (c < 0x80) key.push_back(static_cast<char>(std::tolower(c)));
+        else key.push_back(static_cast<char>(c));
+    }
+    return key;
+}
+
+void append_query_param(std::string& url, const std::string& name, const std::string& value) {
+    url += (url.find('?') == std::string::npos ? '?' : '&');
+    url += http_url_encode(name);
+    url += '=';
+    url += http_url_encode(value);
+}
+
+std::string ensure_search_path_endpoint(std::string endpoint) {
+    const std::size_t scheme = endpoint.find("://");
+    if (scheme == std::string::npos) return endpoint;
+    const std::size_t path = endpoint.find('/', scheme + 3);
+    if (path == std::string::npos || trim(endpoint.substr(path)) == "/") endpoint += "/search";
+    return endpoint;
+}
+
+std::string wiki_url_prefix(const std::string& endpoint) {
+    const std::size_t scheme = endpoint.find("://");
+    if (scheme == std::string::npos) return "";
+    const std::size_t path = endpoint.find('/', scheme + 3);
+    const std::string origin = path == std::string::npos ? endpoint : endpoint.substr(0, path);
+    return origin + "/wiki/";
 }
 
 } // namespace
 
+const std::vector<SearchProviderTemplate>& search_provider_templates() {
+    static const std::vector<SearchProviderTemplate> templates = {
+        {
+            "deepseek", "DeepSeek 搜索", {"deepseek搜索", "deepseek搜索服务", "深度求索", "深度求索搜索", "ds搜索"},
+            "https://api.deepseek.com/v1/tools/search", "DEEPSEEK_API_KEY", true, false, true,
+            "DeepSeek 官方 Search API，支持 JSON 与 SSE 流式响应；可复用当前 DeepSeek 供应商 Key（推荐）"
+        },
+        {
+            "tavily", "Tavily 搜索", {"tavily搜索", "tavily ai"},
+            "https://api.tavily.com/search", "TAVILY_API_KEY", true, false, false,
+            "Tavily Search API，面向 AI Agent 的网页搜索，返回答案与结果"
+        },
+        {
+            "serper", "Serper · Google 搜索", {"serper", "serper.dev", "google搜索", "谷歌搜索", "google"},
+            "https://google.serper.dev/search", "SERPER_API_KEY", true, false, false,
+            "Serper.dev Google SERP API，使用 X-API-KEY 认证"
+        },
+        {
+            "brave", "Brave Search", {"brave搜索", "brave search", "brave搜索api"},
+            "https://api.search.brave.com/res/v1/web/search", "BRAVE_SEARCH_API_KEY", true, false, false,
+            "Brave Search API，使用 X-Subscription-Token 认证"
+        },
+        {
+            "exa", "Exa 语义搜索", {"exa搜索", "exa search"},
+            "https://api.exa.ai/search", "EXA_API_KEY", true, false, false,
+            "Exa 语义/神经搜索 API，使用 x-api-key 认证"
+        },
+        {
+            "wikipedia", "维基百科搜索（免 Key）", {"wiki", "维基", "维基百科", "wikipedia中文", "中文维基"},
+            "https://zh.wikipedia.org/w/api.php", "", false, false, false,
+            "MediaWiki 搜索 API，无需 API Key；适合百科资料检索"
+        },
+        {
+            "searxng", "SearXNG 自建聚合搜索（免 Key）", {"searx", "searxng搜索", "searx搜索"},
+            "", "", false, true, false,
+            "自建 SearXNG 实例 JSON API，无需 Key；需填写实例的 /search 地址（如 http://127.0.0.1:8080/search）"
+        },
+        {
+            "duckduckgo", "DuckDuckGo 即时答案（免 Key）", {"ddg", "鸭子搜索", "duckduckgo搜索"},
+            "https://api.duckduckgo.com/", "", false, false, false,
+            "DuckDuckGo Instant Answer API，无需 Key；覆盖面有限（偏百科/即时答案），不含普通网页结果"
+        },
+        {
+            "generic", "自定义兼容接口", {"自定义", "通用", "custom"},
+            "", "", false, true, true,
+            "自定义 HTTP JSON 搜索接口（POST {query,count,need_content,stream}）；Key 可选"
+        }
+    };
+    return templates;
+}
+
+const SearchProviderTemplate* find_search_provider_template(const std::string& name) {
+    const std::string key = provider_match_key(trim(name));
+    if (key.empty()) return nullptr;
+    for (const SearchProviderTemplate& item : search_provider_templates()) {
+        if (provider_match_key(item.id) == key || provider_match_key(item.display_name) == key) return &item;
+        for (const std::string& alias : item.aliases) {
+            if (provider_match_key(alias) == key) return &item;
+        }
+    }
+    return nullptr;
+}
+
+std::string normalize_search_provider_name(const std::string& name) {
+    const SearchProviderTemplate* item = find_search_provider_template(name);
+    return item ? item->id : std::string();
+}
+
 std::string search_default_endpoint(const std::string& provider) {
-    const std::string normalized = normalize_provider(provider);
-    if (normalized == "deepseek") return "https://api.deepseek.com/v1/tools/search";
-    if (normalized == "tavily") return "https://api.tavily.com/search";
-    return "";
+    const SearchProviderTemplate* item = find_search_provider_template(provider);
+    return item ? item->endpoint : std::string();
 }
 
 std::string search_url_host(const std::string& url) {
@@ -297,40 +444,38 @@ std::string search_resolve_api_key(const AppConfig& config) {
 
 bool search_is_configured(const AppConfig& config) {
     if (!config.search.enabled) return false;
-    const std::string provider = normalize_provider(config.search.provider);
-    if (provider == "generic") return !trim(config.search.endpoint).empty();
-    return !search_resolve_api_key(config).empty();
+    const SearchProviderTemplate* tpl = find_search_provider_template(config.search.provider);
+    if (!tpl) return false;
+    std::string endpoint = trim(config.search.endpoint);
+    if (endpoint.empty()) endpoint = tpl->endpoint;
+    if (endpoint.empty()) return false;
+    if (tpl->requires_key && search_resolve_api_key(config).empty()) return false;
+    return true;
 }
 
 json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     const std::string query = trim(request.query);
     if (query.empty()) throw AgentError("搜索词不能为空。");
     if (query.size() > 10000) throw AgentError("搜索词过长（超过 10000 字符）。");
-    const std::string provider = normalize_provider(config.search.provider);
-    const std::string endpoint = trim(config.search.endpoint).empty() ? search_default_endpoint(provider) : trim(config.search.endpoint);
-    if (endpoint.empty()) throw AgentError("未配置搜索接口端点（search.endpoint）。");
+    const SearchProviderTemplate* tpl = find_search_provider_template(config.search.provider);
+    if (!tpl) throw AgentError("未知的搜索服务商：" + config.search.provider + "（可用 /search templates 查看模板）。");
+    const std::string provider = tpl->id;
+    std::string endpoint = trim(config.search.endpoint).empty() ? tpl->endpoint : trim(config.search.endpoint);
+    if (endpoint.empty()) throw AgentError("未配置搜索接口端点（search.endpoint）；" + tpl->display_name + " 需要填写端点地址。");
+    if (provider == "searxng") endpoint = ensure_search_path_endpoint(endpoint);
     const int configured_count = config.search.max_results > 0 ? std::min(config.search.max_results, 50) : 5;
     const int count = std::max(1, std::min(request.count > 0 ? request.count : configured_count, 50));
     const bool need_content = request.need_content || config.search.need_content;
     const int timeout = std::max(1, std::min(request.timeout_seconds > 0 ? request.timeout_seconds : config.search.timeout, 600));
     const std::string api_key = search_resolve_api_key(config);
-    if (provider != "generic" && api_key.empty()) {
-        const std::string env_name = trim(config.search.api_key_env).empty() ? "搜索 API Key" : trim(config.search.api_key_env);
-        throw AgentError("未配置搜索 API Key：请在配置 search.api_key 或环境变量 " + env_name + " 中设置。");
+    if (tpl->requires_key && api_key.empty()) {
+        const std::string env_name = trim(config.search.api_key_env).empty() ? std::string("（无默认环境变量）") : ("环境变量 " + trim(config.search.api_key_env));
+        throw AgentError("搜索服务「" + tpl->display_name + "」需要 API Key：请在配置 search.api_key 或 " + env_name + " 中设置，或改用免 Key 模板（/search templates）。");
     }
     if (!api_key.empty() && lower_ascii(endpoint).starts_with("http://")) {
         const std::string host = search_url_host(endpoint);
         const bool loopback = host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "[::1]" || host.starts_with("127.");
         if (!loopback) throw AgentError("带 API Key 的搜索接口必须使用 https://，拒绝通过明文 HTTP 发送密钥。");
-    }
-
-    json body;
-    if (provider == "tavily") {
-        body = {{"query", query}, {"max_results", count}, {"include_answer", false}, {"include_raw_content", need_content}};
-    } else {
-        body = {{"query", query}, {"count", count}, {"need_content", need_content}};
-        if (!trim(request.ori_question).empty()) body["ori_question"] = safe_text(trim(request.ori_question), 10000);
-        if (config.search.stream) body["stream"] = true;
     }
 
     HttpRequestOptions options;
@@ -339,19 +484,75 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     options.timeout_seconds = timeout;
     options.max_body_bytes = 8 * 1024 * 1024;
     options.follow_redirects = false;
-    options.body = body.dump(-1, ' ', false, json::error_handler_t::replace);
     options.headers = {
         {"Content-Type", "application/json"},
         {"Accept", "application/json, text/event-stream"},
         {"User-Agent", "CMDAgent/" + std::string(kAppVersion)}
     };
+
+    std::string fallback_url_prefix;
+    if (provider == "tavily") {
+        json body = {{"query", query}, {"max_results", count}, {"include_answer", false}, {"include_raw_content", need_content}};
+        options.body = body.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (!api_key.empty()) options.headers.push_back({"Authorization", "Bearer " + api_key});
+    } else if (provider == "serper") {
+        json body = {{"q", query}, {"num", count}};
+        options.body = body.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (!api_key.empty()) options.headers.push_back({"X-API-KEY", api_key});
+    } else if (provider == "brave") {
+        options.method = "GET";
+        options.headers.clear();
+        options.headers.push_back({"Accept", "application/json"});
+        options.headers.push_back({"User-Agent", "CMDAgent/" + std::string(kAppVersion)});
+        if (!api_key.empty()) options.headers.push_back({"X-Subscription-Token", api_key});
+        append_query_param(options.url, "q", query);
+        append_query_param(options.url, "count", std::to_string(count));
+        append_query_param(options.url, "extra_snippets", "1");
+    } else if (provider == "exa") {
+        json body = {{"query", query}, {"numResults", count}, {"contents", {{"text", need_content}}}};
+        options.body = body.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (!api_key.empty()) options.headers.push_back({"x-api-key", api_key});
+    } else if (provider == "wikipedia") {
+        options.headers.clear();
+        options.headers.push_back({"Content-Type", "application/x-www-form-urlencoded"});
+        options.headers.push_back({"Accept", "application/json"});
+        options.headers.push_back({"User-Agent", "CMDAgent/" + std::string(kAppVersion)});
+        options.body = "action=query&list=search&format=json&utf8=1&srlimit=" + std::to_string(count) +
+                       "&srsearch=" + http_url_encode(query);
+        fallback_url_prefix = wiki_url_prefix(options.url);
+    } else if (provider == "searxng") {
+        options.method = "GET";
+        options.headers.clear();
+        options.headers.push_back({"Accept", "application/json"});
+        options.headers.push_back({"User-Agent", "CMDAgent/" + std::string(kAppVersion)});
+        if (!api_key.empty()) options.headers.push_back({"Authorization", "Bearer " + api_key});
+        append_query_param(options.url, "q", query);
+        append_query_param(options.url, "format", "json");
+    } else if (provider == "duckduckgo") {
+        options.method = "GET";
+        options.headers.clear();
+        options.headers.push_back({"Accept", "application/json"});
+        options.headers.push_back({"User-Agent", "CMDAgent/" + std::string(kAppVersion)});
+        append_query_param(options.url, "q", query);
+        append_query_param(options.url, "format", "json");
+        append_query_param(options.url, "no_html", "1");
+        append_query_param(options.url, "skip_disambig", "1");
+    } else {
+        // deepseek / generic：POST JSON，默认复用 DeepSeek Search API 的请求结构。
+        json body = {{"query", query}, {"count", count}, {"need_content", need_content}};
+        if (!trim(request.ori_question).empty()) body["ori_question"] = safe_text(trim(request.ori_question), 10000);
+        if (config.search.stream && (provider == "deepseek" || provider == "generic")) body["stream"] = true;
+        options.body = body.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (!api_key.empty()) options.headers.push_back({"Authorization", "Bearer " + api_key});
+    }
+
     for (const auto& [name, value] : config.search.extra_headers) {
         const std::string lower_name = lower_ascii(trim(name));
-        if (lower_name == "authorization" || lower_name == "content-length" || lower_name == "host" ||
-            lower_name == "content-type" || lower_name == "accept" || lower_name == "user-agent") continue;
+        if (lower_name == "authorization" || lower_name == "x-api-key" || lower_name == "x-subscription-token" ||
+            lower_name == "content-length" || lower_name == "host" || lower_name == "content-type" ||
+            lower_name == "accept" || lower_name == "user-agent") continue;
         options.headers.push_back({trim(name), value});
     }
-    if (!api_key.empty()) options.headers.push_back({"Authorization", "Bearer " + api_key});
 
     SseCollector sse;
     options.on_chunk = [&](const std::string& chunk) { sse.feed(chunk); };
@@ -382,13 +583,13 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     std::string answer;
     std::string text_acc;
     if (sse_response) {
-        for (const json& frame : sse.frames()) collect_search_payload(frame, candidates, answer, text_acc, need_content);
+        for (const json& frame : sse.frames()) collect_search_payload(frame, candidates, answer, text_acc, need_content, fallback_url_prefix);
         if (!trim(sse.raw_text()).empty()) text_acc += (text_acc.empty() ? "" : "\n") + sse.raw_text();
     } else {
         if (!json_nesting_safe(result.body)) throw AgentError("搜索响应格式异常：JSON 嵌套过深。");
         try {
             const json payload = json::parse(result.body);
-            collect_search_payload(payload, candidates, answer, text_acc, need_content);
+            collect_search_payload(payload, candidates, answer, text_acc, need_content, fallback_url_prefix);
         } catch (const json::exception& error) {
             throw AgentError(std::string("搜索接口返回了无法解析的 JSON：") + error.what());
         }
@@ -398,7 +599,7 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
             const std::string trimmed_acc = trim(text_acc);
             if (!json_nesting_safe(trimmed_acc)) throw AgentError("搜索响应格式异常：JSON 嵌套过深。");
             const json payload = json::parse(trimmed_acc);
-            collect_search_payload(payload, candidates, answer, text_acc, need_content);
+            collect_search_payload(payload, candidates, answer, text_acc, need_content, fallback_url_prefix);
         } catch (const AgentError&) {
             throw;
         } catch (const json::exception&) {
@@ -418,6 +619,7 @@ json execute_web_search(const AppConfig& config, const SearchRequest& request) {
     json output = {
         {"ok", true},
         {"provider", provider},
+        {"provider_name", tpl->display_name},
         {"query", query},
         {"results", std::move(results)},
         {"count", 0},

@@ -1,8 +1,8 @@
-# CMDAgent Native 0.5.1 完整 QA 测试文档
+# CMDAgent Native 0.5.1-Pre2 完整 QA 测试文档
 
-- 被测版本：`CMDAgent Native 0.5.1`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64；新增 HTTP/SSE 搜索 API 与 SSRF/头注入安全加固）
-- 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，32 位，含 pip）
-- 文档更新：2026-12-27
+- 被测版本：`CMDAgent Native 0.5.1-Pre2`（发布文件：`native\bin\CMDAgent.exe`，64 位 x64；Search 运营商模板/免 Key、MCP 每轮连通性巡检与 15 秒节流重连、角色 Minimal 与数字编号、`/Update` 独立窗口更新）
+- 随包运行时：`native\bin\Python\python.exe`（Python 3.15.3，64 位，含 pip）
+- 文档更新：2027-01-02
 - 适用范围：原生 Windows 版 CMDAgent（`native` 目录）；不包含仓库根目录旧版 Python 实现
 - QA 辅助工具：`native\qa\mock_server.py`（模型 API + HTTP MCP 模拟）、`native\qa\mock_mcp_stdio.py`（stdio MCP 模拟）
 
@@ -223,6 +223,13 @@ QA mock server 已启动：
 | SEARCH-03 | 搜索端点返回 302 重定向、HTTP 500、超深嵌套 JSON、非 http(s) 结果链接；配置请求头含 CRLF 或 `Host` | 302 被拒绝且错误中不出现 API Key；500/深嵌套返回明确错误；非 http(s) 链接被过滤；配置阶段拒绝非法请求头 |
 | SEC-01 | 默认配置下 `web_fetch` / `download_file` 访问 `127.0.0.1`、`localhost`、`169.254.169.254`、`10.x`、`192.168.x`、`[::1]`、带用户名密码 URL | 返回 SSRF/URL 安全错误且不发起请求、不落盘；设置 `safety.allow_private_network=true` 才允许内网测试服务器 |
 | SEC-02 | 向 `http_request` 传入含 `\r\n` 的请求头或 `Host`/`Content-Length`/`Transfer-Encoding` | 直接报“请求头包含非法字符或受保护头”，不发送请求 |
+| PRE2-01 | `/search templates` 与配置 `search.provider="DeepSeek 搜索"` / “深度求索” / “维基百科” | 列出 9 个模板；别名解析为 deepseek/wikipedia 并写回规范 ID；未知服务商报错并列出模板 |
+| PRE2-02 | 配置免 Key 模板（维基百科默认端点、SearXNG 自建端点、DuckDuckGo）不设置任何 API Key 执行 `/search` 或 `web_search` | `search_is_configured` 为 true，直接请求成功并解析对应响应格式（维基 query.search/清理 HTML、SearXNG /search JSON、DuckDuckGo RelatedTopics） |
+| PRE2-03 | 配置 Serper / Brave / Exa 模板执行 `web_search` | Serper 用 X-API-KEY + q/num；Brave 用 GET + X-Subscription-Token 并解析 web.results；Exa 用 x-api-key + numResults/contents；均不混用 Bearer |
+| PRE2-04 | MCP 服务 `ping` 正常/失败；失败后 15 秒内再次调用 `refresh_connectivity()`；再手动 restart | 正常保持 running；失败标记“连通性检测失败”并清空工具；15 秒内不重复 initialize；restart 可立即恢复 |
+| PRE2-05 | MCP 服务名填“文件系统”“数据库”及工具名“读取”；配置非法名称（双向控制字符、斜杠、换行）或受保护头 Host | 中文名称合法并生成互不碰撞的 ASCII 工具名（英文 mcp__hub__echo 保持不变）；非法名称/头被 ConfigError 拒绝；HTTP 拒绝非本机带请求头的明文地址 |
+| PRE2-06 | `/role` 列表、`/role 2`、`/role remove <编号>`；旧 `Prompt\roles\极简模式` 目录与旧配置 active；创建 `.hidden`、`CON.txt`、`123`、`bad\u202Erole`、`日本語ロール` | 列表带 [1][2] 编号；编号切换/删除正常；旧目录迁移为 Minimal 并保留修改；旧名映射 Minimal；非法名称拒绝；中文/日文等其他语言名称可用 |
+| PRE2-07 | 在副本目录运行 `CMDAgent panel update --check` / mock feed 更新；正常 `/Update` | 跳过 draft、包含 prerelease、优先 win64 zip；下载校验大小、zip 防路径遍历、x64 PE 校验；保留 Data/Temp/Prompt；替换主程序后 `--version` 自检、失败回滚；`/Update` 始终在独立新窗口运行 |
 
 ### 4.5 AG：Agent 核心、流式、输出规范、取消
 

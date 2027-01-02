@@ -30,6 +30,7 @@ set(CMDAGENT_SOURCES
     src/mcp.cpp
     src/http.cpp
     src/search.cpp
+    src/update.cpp
 )
 
 add_library(cmdagent_native_lib ${CMDAGENT_SOURCES})

@@ -15,6 +15,7 @@
 #include "cmdagent/reasoning.hpp"
 #include "cmdagent/roles.hpp"
 #include "cmdagent/search.hpp"
+#include "cmdagent/update.hpp"
 #include "cmdagent/session.hpp"
 #include "cmdagent/skills.hpp"
 
@@ -712,7 +713,7 @@ const std::vector<std::string>& slash_completions() {
         "/help", "/status", "/usage", "/cost", "/models", "/model", "/provider", "/mode", "/settings", "/prefs",
         "/effort", "/dealful", "/default", "/reasoning", "/permissions", "/add-dir", "/sessions", "/resume", "/new", "/clear",
         "/history", "/context", "/compact", "/export", "/copy", "/undo", "/init", "/doctor",
-        "/skills", "/skill", "/role", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window",
+        "/skills", "/skill", "/role", "/prompt", "/mcp", "/reload", "/setup", "/aux-window", "/window", "/update",
         "/clear-data", "/exit", "/quit"
     };
     return commands;
@@ -2811,7 +2812,7 @@ const char* repl_help() {
            "  /status                      查看当前会话、模型、权限、工作区与用量\n"
            "  /usage | /cost               查看本次运行与最近一轮的 token 用量明细\n"
            "  /models [关键词]             分页浏览全部供应商模型并切换（默认在新窗口打开）\n"
-           "  /search [关键词|status]      查看或直接测试已配置的搜索 API（默认 DeepSeek Search API，支持 SSE 流式响应）\n"
+           "  /search [关键词|status|templates|setup|use|endpoint|key]  搜索模板/配置/测试（含 DeepSeek、Tavily、Serper、Brave、Exa、维基百科、SearXNG 等免 Key/需 Key 模板）\n"
            "  /model [序号|模型]           查看当前与最近使用的模型，或直接切换（支持 [供应商] 模型名 / 供应商:模型名）\n"
            "  /provider [名称|序号]        查看/切换已配置的多个模型供应商；无参数面板支持 ↑/↓ 选择、Enter 编辑；add 新增、edit 编辑、remove 删除、rename 重命名\n"
            "  /mode [ask|smart|full]       查看或切换权限模式\n"
@@ -2838,12 +2839,13 @@ const char* repl_help() {
            "  /skill new [名称]            在 Data\\skills 新建 SKILL.md 模板\n"
            "  /skill remove <名称>         删除用户 Skill\n"
            "  /skill path                  查看用户 Skill 目录（Data\\skills）\n"
-           "  /role [名称|add|remove|reload] 查看/切换角色；add 新建角色、remove 删除、reload 刷新（system.md 进系统提示，tone.md 随用户消息发送）\n"
+           "  /role [编号|名称|add|remove|reload] 查看/切换角色（支持输入列表数字编号）；add 新建角色、remove 按编号或名称删除、reload 刷新\n"
            "  /prompt [reload]             查看/重新加载可编辑提示词目录 Prompt（system.md 等）\n"
            "  /mcp [list|tools|add|remove|enable|disable|restart]  管理 MCP 服务与工具（stdio 或 HTTP/HTTPS 流式；/mcp help 查看详情）\n"
            "  /reload                      重新扫描 Skill 与项目说明文件\n"
            "  /setup                       设置当前供应商名称/地址/Key 与模型（在新窗口打开）\n"
            "  /aux-window [on|off]         查看或切换辅助命令是否在新窗口打开\n"
+           "  /Update                      从 GitHub Release 检查并更新 CMDAgent（始终在独立新窗口执行，保留 Data/Temp/Prompt）\n"
            "  /window                      在新窗口中启动另一个 CMDAgent\n"
            "  /clear-data | /wipe          清空所有用户数据（Data 与 Temp；三层核验 + 英文打字确认）\n"
            "  /exit | /quit                退出（会话会自动保存）\n\n"
@@ -2906,6 +2908,7 @@ struct Options {
     bool accept_eula = false;
     bool no_bootstrap = false;
     bool force = false;
+    bool check = false;
     bool select = false;
     bool non_interactive = false;
     bool no_color = false;
@@ -2945,6 +2948,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
             if (options.command.empty()) options.command = item;
             else options.positional.push_back(item);
         } else if (item == "--force") options.force = true;
+        else if (item == "--check") options.check = true;
         else if (item == "--select") options.select = true;
         else if (item == "--non-interactive") options.non_interactive = true;
         else if (item == "--no-color") options.no_color = true;
@@ -3070,7 +3074,7 @@ std::optional<McpServerConfig> prompt_mcp_add_wizard(const McpManager& mcp, cons
     std::string input;
 
     out_line(dim("第 1 步 · 服务名称"));
-    out_line(dim("  用于显示工具名：mcp__<服务名>__<工具名>；建议只用英文、数字、短横线或下划线。"));
+    out_line(dim("  支持中文、英文、其他语言（工具名会自动转为合法 ASCII 并带哈希防碰撞）；不能包含空格、斜杠/反斜杠或控制字符。"));
     std::string candidate_name = trim(initial_name);
     for (;;) {
         if (!candidate_name.empty()) {
@@ -3089,7 +3093,12 @@ std::optional<McpServerConfig> prompt_mcp_add_wizard(const McpManager& mcp, cons
             out_line(yellow("已存在同名 MCP 服务：" + input + "。请换一个名称，或先执行 /mcp remove " + input + " 删除旧服务。"));
             continue;
         }
-        server.name = input;
+        try {
+            server.name = normalize_mcp_server_name(input);
+        } catch (const ConfigError& error) {
+            out_line(yellow(error.what()));
+            continue;
+        }
         break;
     }
 
@@ -4086,23 +4095,178 @@ int repl(AppConfig& config, const ReplOptions& options) {
             return true;
         }
         if (command == "/search") {
-            if (trim(argument).empty() || iequals(trim(argument), "status")) {
+            const auto& all_templates = search_provider_templates();
+            auto usage = [&]() {
+                out_line(bold("搜索命令"));
+                out_line("  /search | /search status              查看当前搜索服务商、端点与 Key 状态");
+                out_line("  /search templates                     列出内置搜索运营商模板（含免 Key 模板）");
+                out_line("  /search setup                         向导选择模板、填写端点/Key 并保存");
+                out_line("  /search use <编号|模板名>             切换搜索服务商模板（切换会清空旧 API Key，避免串用）");
+                out_line("  /search endpoint <URL>                修改当前模板的搜索接口地址");
+                out_line("  /search key                           隐藏输入并更新当前搜索服务的 API Key");
+                out_line("  /search <关键词>                      直接测试搜索；模型对话中通过 web_search 调用");
+            };
+            auto resolve_template = [&](const std::string& raw) -> const SearchProviderTemplate* {
+                const std::string value = strip_outer_quotes(trim(raw));
+                if (value.empty()) return nullptr;
+                bool digits = true;
+                for (unsigned char c : value) if (!std::isdigit(c)) { digits = false; break; }
+                if (digits) {
+                    const std::size_t index = selection_index(value, all_templates.size());
+                    return index ? &all_templates[index - 1] : nullptr;
+                }
+                return find_search_provider_template(value);
+            };
+            auto print_templates = [&]() {
+                out_line(bold("Search 运营商模板") + dim("（用 /search use <编号> 或 /search setup 选择）"));
+                for (std::size_t index = 0; index < all_templates.size(); ++index) {
+                    const SearchProviderTemplate& item = all_templates[index];
+                    std::string tags;
+                    tags += item.requires_key ? yellow("需要 Key") : green("免 Key");
+                    if (item.requires_endpoint) tags += dim(" · 需填端点");
+                    if (item.supports_stream) tags += dim(" · 支持流式");
+                    out_line("  [" + std::to_string(index + 1) + "] " + bold(item.display_name) + dim(" (" + item.id + ")") + "  [" + tags + "]");
+                    out_line(dim("      " + item.description));
+                    if (!item.endpoint.empty()) out_line(dim("      默认端点：" + item.endpoint));
+                    if (!item.api_key_env.empty()) out_line(dim("      环境变量：" + item.api_key_env));
+                }
+            };
+            auto persist_search = [&]() -> bool {
+                const bool saved = config.persist();
+                out_line(dim(saved ? "" : "（配置保存失败，本次会话仍生效）"));
+                return saved;
+            };
+            const std::vector<std::string> parts = split_shell_words(argument);
+            const std::string head = parts.empty() ? "" : lower_ascii(parts[0]);
+            if (trim(argument).empty() || head == "status") {
+                const SearchProviderTemplate* tpl = find_search_provider_template(config.search.provider);
+                const std::string display = tpl ? tpl->display_name : config.search.provider;
                 const std::string key = search_resolve_api_key(config);
-                out_line(bold("搜索接口") + dim("（" + config.search.provider + "）") + "：" + config.search.endpoint);
-                out_line(dim("状态：") + (search_is_configured(config) ? green("已配置") : yellow("未配置 API Key 或已禁用")) +
+                const std::string endpoint = trim(config.search.endpoint).empty() ? (tpl ? tpl->endpoint : "") : config.search.endpoint;
+                out_line(bold("搜索接口") + dim("（" + display + " / " + config.search.provider + "）：") + endpoint);
+                out_line(dim("状态：") + (search_is_configured(config) ? green("已配置") : yellow("未配置（可能需要 API Key、端点或已禁用）")) +
                          dim(" · Key=" + std::string(key.empty() ? "未设置" : "已设置（值隐藏）") +
+                             " · 需要 Key=" + std::string(tpl && tpl->requires_key ? "是" : "否") +
                              " · 最多返回=" + std::to_string(config.search.max_results) +
                              " · need_content=" + std::string(config.search.need_content ? "true" : "false") +
                              " · stream=" + std::string(config.search.stream ? "true" : "false")));
-                out_line(dim("用法：/search <关键词> 直接测试搜索；模型可在对话中通过 web_search 工具调用。"));
+                if (!config.search.api_key_env.empty()) out_line(dim("API Key 环境变量：" + config.search.api_key_env));
+                if (tpl) out_line(dim("模板说明：" + tpl->description));
+                out_line(dim("用法：/search templates 查看模板 · /search setup 向导配置 · /search <关键词> 测试"));
+                return true;
+            }
+            if (head == "templates" || head == "list" || head == "providers") {
+                print_templates();
+                return true;
+            }
+            if (head == "help" || head == "?") {
+                usage();
+                return true;
+            }
+            if (head == "use" || head == "provider" || head == "template") {
+                const std::string choice = trim(argument.substr(head.size()));
+                const SearchProviderTemplate* tpl = resolve_template(choice);
+                if (!tpl) {
+                    out_line(red("未知搜索模板：") + choice + dim("；输入 /search templates 查看编号与名称。"));
+                    return true;
+                }
+                const bool changed = !iequals(config.search.provider, tpl->id);
+                config.search.enabled = true;
+                config.search.provider = tpl->id;
+                config.search.endpoint = tpl->endpoint;
+                config.search.api_key_env = tpl->api_key_env;
+                if (changed) config.search.api_key.clear(); // 防止旧服务商的 Key 被发送给新服务商
+                out_line(green("✓ ") + "已切换搜索模板：" + bold(tpl->display_name) + dim(" (" + tpl->id + ")"));
+                if (changed && !tpl->api_key_env.empty()) out_line(dim("旧 API Key 已清空；可设置环境变量 " + tpl->api_key_env + " 或执行 /search key。"));
+                if (tpl->requires_endpoint && tpl->endpoint.empty()) out_line(yellow("该模板需要填写接口地址：") + "/search endpoint <URL> 或 /search setup");
+                if (tpl->requires_key && search_resolve_api_key(config).empty()) out_line(yellow("该模板需要 API Key：") + "/search key 或设置环境变量 " + (tpl->api_key_env.empty() ? std::string("search.api_key") : tpl->api_key_env));
+                if (!tpl->requires_key) out_line(dim("该模板无需 API Key，可直接 /search <关键词> 测试。"));
+                persist_search();
+                return true;
+            }
+            if (head == "endpoint" || head == "url") {
+                const std::string value = strip_outer_quotes(trim(argument.substr(head.size())));
+                if (value.empty()) { out_line("用法：/search endpoint <URL>"); return true; }
+                try {
+                    const std::string normalized = normalize_base_url(value, "search.endpoint");
+                    const std::size_t sep = normalized.find("://");
+                    const std::size_t end = normalized.find_first_of("/?#", sep + 3);
+                    const std::string authority = normalized.substr(sep + 3, (end == std::string::npos ? normalized.size() : end) - (sep + 3));
+                    if (authority.find('@') != std::string::npos) throw ConfigError("search.endpoint 不允许包含用户名或密码。");
+                    config.search.endpoint = normalized;
+                    out_line(green("✓ ") + "搜索接口地址已更新：" + bold(normalized));
+                    persist_search();
+                } catch (const std::exception& error) {
+                    out_line(red("设置搜索地址失败：") + error.what());
+                }
+                return true;
+            }
+            if (head == "key" || head == "set-key") {
+                std::string value;
+                if (!prompt_secret("搜索 API Key（输入隐藏；留空保留当前值，输入 - 清空）：", value)) { out_line("已取消。"); return true; }
+                value = trim(value);
+                if (value == "-") config.search.api_key.clear();
+                else if (!value.empty()) config.search.api_key = value;
+                out_line(green("✓ ") + "搜索 API Key 已更新" + dim("（值已隐藏）"));
+                persist_search();
+                return true;
+            }
+            if (head == "setup" || head == "wizard" || head == "add") {
+                print_templates();
+                std::string choice;
+                if (!prompt_line(cyan("选择模板编号或名称（回车取消）："), choice) || trim(choice).empty()) { out_line("已取消。"); return true; }
+                const SearchProviderTemplate* tpl = resolve_template(choice);
+                if (!tpl) { out_line(red("未知搜索模板：") + choice); return true; }
+                std::string endpoint_value;
+                while (true) {
+                    const std::string hint = tpl->endpoint.empty() ? std::string("必填，例如 https://searx.example/search") : ("回车默认 " + tpl->endpoint);
+                    if (!prompt_line(cyan("搜索接口地址（" + hint + "）："), endpoint_value)) { out_line("已取消。"); return true; }
+                    endpoint_value = trim(endpoint_value);
+                    if (endpoint_value.empty()) endpoint_value = tpl->endpoint;
+                    if (!endpoint_value.empty()) break;
+                    out_line(yellow("该模板必须填写接口地址。"));
+                }
+                std::string normalized_endpoint;
+                try {
+                    normalized_endpoint = normalize_base_url(endpoint_value, "search.endpoint");
+                    const std::size_t sep = normalized_endpoint.find("://");
+                    const std::size_t end = normalized_endpoint.find_first_of("/?#", sep + 3);
+                    const std::string authority = normalized_endpoint.substr(sep + 3, (end == std::string::npos ? normalized_endpoint.size() : end) - (sep + 3));
+                    if (authority.find('@') != std::string::npos) throw ConfigError("search.endpoint 不允许包含用户名或密码。");
+                } catch (const std::exception& error) {
+                    out_line(red("搜索接口地址无效：") + error.what());
+                    return true;
+                }
+                std::string key_value;
+                if (tpl->requires_key) {
+                    const std::string env_hint = tpl->api_key_env.empty() ? std::string() : ("（留空则使用环境变量 " + tpl->api_key_env + "）");
+                    const std::string existing = search_resolve_api_key(config);
+                    const std::string prompt = existing.empty() ? ("搜索 API Key（输入隐藏；" + (env_hint.empty() ? std::string("可留空稍后设置") : env_hint.substr(1, env_hint.size() - 2) + "，可留空") + "）：")
+                                                               : "搜索 API Key（输入隐藏；留空保留当前值）：";
+                    if (!prompt_secret(prompt, key_value)) { out_line("已取消。"); return true; }
+                    key_value = trim(key_value);
+                }
+                config.search.enabled = true;
+                config.search.provider = tpl->id;
+                config.search.endpoint = normalized_endpoint;
+                config.search.api_key_env = tpl->api_key_env;
+                config.search.api_key = tpl->requires_key ? key_value : std::string();
+                out_line(green("✓ ") + "搜索配置已保存：" + bold(tpl->display_name) + dim(" (" + tpl->id + ") · " + normalized_endpoint));
+                if (tpl->requires_key && search_resolve_api_key(config).empty()) {
+                    out_line(yellow("尚未配置 API Key；请执行 /search key 或设置环境变量 ") + (tpl->api_key_env.empty() ? "search.api_key" : tpl->api_key_env) + "。");
+                } else {
+                    out_line(dim("现在可用 /search <关键词> 测试搜索。"));
+                }
+                persist_search();
                 return true;
             }
             try {
                 SearchRequest request;
                 request.query = argument;
                 const json result = execute_web_search(config, request);
-                out_line(green("✓ ") + "搜索完成：" + result.value("provider", "") + dim(" · 流式=" + std::string(result.value("streamed", false) ? "是" : "否") +
-                         " · " + std::to_string(result.value("count", 0)) + " 条结果"));
+                out_line(green("✓ ") + "搜索完成：" + result.value("provider_name", result.value("provider", "")) +
+                         dim(" · 流式=" + std::string(result.value("streamed", false) ? "是" : "否") +
+                             " · " + std::to_string(result.value("count", 0)) + " 条结果"));
                 const json& results = result.contains("results") && result.at("results").is_array() ? result.at("results") : json::array();
                 for (std::size_t index = 0; index < results.size(); ++index) {
                     const json& item = results[index];
@@ -4225,10 +4389,10 @@ int repl(AppConfig& config, const ReplOptions& options) {
             auto current_role_label = [&]() { return config.roles.active.empty() ? std::string("default（默认）") : config.roles.active; };
             auto role_usage = [&]() {
                 out_line(bold("角色命令") + dim("（角色目录：" + path_text(roles_directory()) + "）"));
-                out_line("  /role list                          查看全部角色与当前角色（内置：default、极简模式）");
-                out_line("  /role <名称>                        切换角色（/role default 回到默认角色）");
+                out_line("  /role list                          查看全部角色（带编号）与当前角色（内置：default、Minimal）");
+                out_line("  /role <编号|名称>                   按列表编号或名称切换角色（/role 1 或 /role default 回到默认角色）");
                 out_line("  /role add <名称>                    新建角色模板并立即切换");
-                out_line("  /role remove <名称>                 删除用户角色（默认角色不可删除）");
+                out_line("  /role remove <编号|名称>            按编号或名称删除用户角色（默认角色与 Minimal 不可删除）");
                 out_line("  /role reload                        修改角色文件后立即刷新系统提示词");
                 out_line("  /role path                          显示角色目录");
                 out_line(dim("  每个角色：system.md 为系统提示词（追加到 system 消息）；tone.md 为语气要求（随当前 user 消息发送，不写入会话历史）。"));
@@ -4238,12 +4402,22 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 if (separator == std::string::npos) return "";
                 return strip_outer_quotes(trim(text.substr(separator + 1)));
             };
+            auto is_number_text = [](const std::string& text) {
+                if (text.empty()) return false;
+                for (unsigned char c : text) if (!std::isdigit(c)) return false;
+                return true;
+            };
             auto switch_role = [&](const std::string& raw_target) {
                 const std::string target = strip_outer_quotes(trim(raw_target));
-                if (target.empty()) { out_line(red("请指定角色名称；/role 查看已存在的角色。")); return; }
-                const std::string canonical = resolve_role_name(target);
+                if (target.empty()) { out_line(red("请指定角色编号或名称；/role 查看已存在的角色。")); return; }
+                const std::vector<RoleInfo> roles = list_roles();
+                const std::string canonical = resolve_role_choice(target, roles);
                 if (canonical.empty()) {
-                    out_line(red("未找到角色：") + target + dim("；/role 查看全部角色，或 /role add <名称> 新建。"));
+                    if (is_number_text(target)) {
+                        out_line(red("无效角色编号：") + target + dim("；请输入 1-" + std::to_string(roles.size()) + "，/role 查看编号列表。"));
+                    } else {
+                        out_line(red("未找到角色：") + target + dim("；/role 查看全部角色，或 /role add <名称> 新建。"));
+                    }
                     return;
                 }
                 if (is_default_role(canonical)) config.roles.active.clear();
@@ -4260,10 +4434,12 @@ int repl(AppConfig& config, const ReplOptions& options) {
             const std::vector<std::string> tokens = split_shell_words(argument);
             const std::string action = tokens.empty() ? "list" : lower_ascii(tokens[0]);
             if (argument.empty() || action == "list" || action == "ls") {
-                out_line(bold("角色") + dim("（当前：" + current_role_label() + "）"));
-                for (const RoleInfo& role : list_roles()) {
+                const std::vector<RoleInfo> roles = list_roles();
+                out_line(bold("角色") + dim("（当前：" + current_role_label() + "；输入 /role <编号> 即可切换）"));
+                for (std::size_t index = 0; index < roles.size(); ++index) {
+                    const RoleInfo& role = roles[index];
                     const bool active = role.is_default ? config.roles.active.empty() : iequals(role.name, config.roles.active);
-                    std::string row = (active ? green("● ") : dim("○ ")) + (active ? bold(role.name) : role.name);
+                    std::string row = dim("[" + std::to_string(index + 1) + "] ") + (active ? green("● ") : dim("○ ")) + (active ? bold(role.name) : role.name);
                     if (role.is_default) {
                         row += dim("  使用 Prompt\\system.md，无附加语气");
                     } else {
@@ -4274,7 +4450,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                     }
                     out_line(row);
                 }
-                out_line(dim("用法：/role <名称> 切换 · /role add <名称> 新建并切换 · /role remove <名称> 删除 · /role help 查看全部命令"));
+                out_line(dim("用法：/role <编号|名称> 切换 · /role add <名称> 新建并切换 · /role remove <编号|名称> 删除 · /role help 查看全部命令"));
                 return true;
             }
             if (action == "help" || action == "?" || action == "h") { role_usage(); return true; }
@@ -4304,9 +4480,22 @@ int repl(AppConfig& config, const ReplOptions& options) {
             }
             if (action == "remove" || action == "delete" || action == "rm") {
                 std::string target = first_rest(argument);
-                if (target.empty()) { out_line("用法：/role remove <名称>；/role 查看全部角色。"); return true; }
-                const std::string canonical = resolve_role_name(target);
-                if (canonical.empty()) { out_line(red("未找到角色：") + target); return true; }
+                const std::vector<RoleInfo> roles = list_roles();
+                if (target.empty()) {
+                    out_line(bold("可删除的角色") + dim("（输入编号或名称，留空取消）："));
+                    for (std::size_t index = 0; index < roles.size(); ++index) {
+                        const RoleInfo& role = roles[index];
+                        out_line("  [" + std::to_string(index + 1) + "] " + role.name + (role.is_default || role.builtin ? dim("（内置，不可删除）") : ""));
+                    }
+                    if (!prompt_line(cyan("要删除的角色编号或名称："), target) || trim(target).empty()) { out_line("已取消。"); return true; }
+                    target = strip_outer_quotes(trim(target));
+                }
+                const std::string canonical = resolve_role_choice(target, roles);
+                if (canonical.empty()) {
+                    if (is_number_text(target)) out_line(red("无效角色编号：") + target + dim("；请输入 1-" + std::to_string(roles.size()) + "，/role 查看编号列表。"));
+                    else out_line(red("未找到角色：") + target);
+                    return true;
+                }
                 try {
                     const bool was_active = !config.roles.active.empty() && iequals(config.roles.active, canonical);
                     remove_role(canonical);
@@ -4368,6 +4557,7 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 out_line("  /mcp remove <名称>                删除 MCP 服务并停止连接/进程");
                 out_line("  /mcp enable|disable <名称>        启用/禁用 MCP 服务（保存到配置）");
                 out_line("  /mcp restart [名称]               重启指定或全部已启用的 MCP 服务");
+                out_line("  /mcp check                        立即检测所有 MCP 连通性（会话每轮发送前也会自动检测；失联服务 15 秒节流重连）");
                 out_line(dim("  配置文件：" + path_text(config.path) + "（mcp.servers）"));
             };
             if (action == "list") {
@@ -4595,6 +4785,19 @@ int repl(AppConfig& config, const ReplOptions& options) {
                 agent.refresh_system_prompt();
                 return true;
             }
+            if (action == "check") {
+                out_line(dim("正在检测全部已启用的 MCP 服务连通性…"));
+                mcp.refresh_connectivity();
+                agent.refresh_system_prompt();
+                const std::vector<McpServerStatus> checked = mcp.statuses();
+                if (checked.empty()) { out_line(dim("没有已配置的 MCP 服务。")); return true; }
+                for (const McpServerStatus& item : checked) {
+                    if (!item.enabled) out_line("  " + dim("已禁用 ") + bold(item.name));
+                    else if (item.running) out_line("  " + green("✓ ") + bold(item.name) + dim(" · 可联通 · " + std::to_string(item.tool_count) + " 个工具"));
+                    else out_line("  " + red("✗ ") + bold(item.name) + dim(" · 未联通") + (trim(item.error).empty() ? "" : dim(" · " + item.error)));
+                }
+                return true;
+            }
             if (action == "help" || action == "?") {
                 mcp_usage();
                 return true;
@@ -4729,6 +4932,39 @@ int repl(AppConfig& config, const ReplOptions& options) {
             if (launch_aux_panel({"setup"})) return true;
             interactive_setup(config);
             agent.reload_skills();
+            return true;
+        }
+        if (command == "/update") {
+            std::vector<std::string> update_args;
+            for (const std::string& token : split_shell_words(argument)) {
+                if (iequals(token, "--check") || iequals(token, "-c") || iequals(token, "--force") || iequals(token, "-f")) {
+                    update_args.push_back(lower_ascii(token));
+                } else {
+                    out_line(red("未知 /update 参数：") + token + dim("（可用 --check 只检查、--force 强制重装）"));
+                    return true;
+                }
+            }
+            if (!stdin_is_console() || !stdout_is_console()) {
+                out_line(red("请在交互式终端中使用 /Update；更新必须在独立窗口执行。"));
+                return true;
+            }
+            std::wstring command_line = quote_windows_arg(current_executable_path().wstring()) + L" --no-bootstrap --config " +
+                                        quote_windows_arg(config.path.wstring()) + L" panel update";
+            for (const std::string& item : update_args) command_line += L" " + quote_windows_arg(wide_from_utf8(item));
+            if (!g_color) command_line += L" --no-color";
+            out_line(dim("已在新窗口打开更新程序（独立进程执行；不会修改 Data / Temp / Prompt）…"));
+            DWORD exit_code = 0;
+            if (!run_in_new_window(command_line, workspace.primary_root().path, exit_code)) {
+                out_line(red("无法打开独立更新窗口，已取消更新（未改动任何文件）。"));
+                return true;
+            }
+            if (exit_code == STILL_ACTIVE) {
+                out_line(yellow("已离开等待，更新窗口仍在后台独立运行；可稍后查看该窗口结果。"));
+            } else if (exit_code == 0) {
+                out_line(green("✓ ") + "更新窗口已结束；若已安装新版本，请退出当前旧窗口并重新启动 CMDAgent。");
+            } else {
+                out_line(yellow("更新窗口已关闭（退出码 ") + std::to_string(exit_code) + "）；请查看更新窗口内的提示。");
+            }
             return true;
         }
         if (command == "/window") {
@@ -5090,8 +5326,15 @@ int panel_command(AppConfig& config, const Options& options) {
         const int code = run_doctor(config);
         pause_before_close();
         return code;
+    } else if (name == "update") {
+        std::vector<std::string> update_args = args;
+        if (options.force) update_args.push_back("--force");
+        if (options.check) update_args.push_back("--check");
+        const int code = run_update_panel(config, update_args);
+        pause_before_close();
+        return code;
     } else {
-        err_line("未知面板：" + name + "；可用：model、provider、models、sessions、skills、help、setup、doctor");
+        err_line("未知面板：" + name + "；可用：model、provider、models、sessions、skills、help、setup、doctor、update");
         pause_before_close();
         return 1;
     }

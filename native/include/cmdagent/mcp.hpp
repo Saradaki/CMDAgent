@@ -33,6 +33,8 @@ public:
     McpManager& operator=(const McpManager&) = delete;
 
     void start_all();
+    // 每轮发送前调用：对已运行服务执行 MCP ping，对失联/未连通服务按 15 秒节流自动重连并刷新工具列表。
+    void refresh_connectivity();
     bool start_server(const std::string& name, std::string* error = nullptr);
     void stop_server(const std::string& name);
     bool restart_server(const std::string& name, std::string* error = nullptr);
@@ -58,7 +60,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// 把服务名 / 工具名清洗为模型可接受的工具名片段。
+// 校验并返回规范 MCP 服务名称：支持中文与其他语言，拒绝控制字符、双向控制字符、路径分隔符等；非法时抛出 ConfigError。
+std::string normalize_mcp_server_name(const std::string& raw);
+// 校验并规范化 MCP HTTP 端点；拒绝 URL 内嵌凭据；非回环 http 且带自定义请求头时强制 https。
+std::string normalize_mcp_server_url(const std::string& raw, const std::string& server_name, bool has_custom_headers);
+// 校验 MCP 自定义请求头（名称 token、拒绝 CRLF/控制字符与受保护头）；非法时抛出 ConfigError。
+std::string validate_mcp_header(const std::string& name, const std::string& value);
+// 把服务名 / 工具名清洗为模型可接受的工具名片段（ASCII 安全字符；含非 ASCII/特殊字符时附带稳定哈希防碰撞）。
 std::string mcp_sanitize_identifier(const std::string& value);
 std::string mcp_exposed_tool_name(const std::string& server, const std::string& tool);
 
